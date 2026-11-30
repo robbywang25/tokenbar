@@ -27,7 +27,6 @@ struct CodingOnlyPillToggle: View {
 struct QuotaInsightsView: View {
     @ObservedObject var store: AppStore
     @State private var settings = false
-    @State private var inbox = false
     @State private var thresholds = "20, 10"
     @State private var expiryHours = 24
     @State private var quietStart = 22
@@ -36,25 +35,18 @@ struct QuotaInsightsView: View {
     @State private var error: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Picker("账号筛选", selection: Binding(get: { store.insightPreferences.filter }, set: { filter in
-                    var value = store.insightPreferences; value.filter = filter; store.updateInsightPreferences(value)
-                })) {
-                    ForEach(QuotaAccountFilter.allCases, id: \.rawValue) { filter in Text(filter.title).tag(filter) }
-                }
-                .pickerStyle(.segmented).labelsHidden()
-                CodingOnlyPillToggle(isOn: Binding(get: { store.insightPreferences.codingOnly }, set: { codingOnly in
-                    var value = store.insightPreferences; value.codingOnly = codingOnly; store.updateInsightPreferences(value)
-                }))
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("提醒记录").font(.subheadline.weight(.semibold))
+                Spacer()
                 Button {
-                    inbox.toggle(); if inbox { store.markInsightsRead() }
+                    if !settings { loadDraft() }
+                    settings.toggle()
                 } label: {
-                    Label(store.unreadInsightCount > 0 ? String(store.unreadInsightCount) : "提醒", systemImage: "bell")
+                    Label("提醒设置", systemImage: "slider.horizontal.3")
                 }
-                .help("提醒记录")
-                Button { if !settings { loadDraft() }; settings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
-                    .accessibilityLabel("关注与提醒设置")
+                .buttonStyle(.borderless)
+                .accessibilityValue(settings ? "已展开" : "已收起")
             }
             if settings {
                 VStack(alignment: .leading, spacing: 8) {
@@ -74,21 +66,25 @@ struct QuotaInsightsView: View {
                 }
                 .font(.system(size: 11)).padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
             }
-            if inbox {
-                VStack(alignment: .leading, spacing: 8) {
-                    if store.insightState.events.isEmpty { Text("暂无提醒").foregroundStyle(.secondary) }
-                    ForEach(store.insightState.events.reversed()) { event in
-                        if let account = store.accounts.first(where: { $0.id == event.accountID }) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(store.insightMessage(event)).fontWeight(.medium)
-                                Text(store.accountIdentityLabel(account) + " · " + account.displayService)
-                                    .foregroundStyle(.secondary).lineLimit(2)
-                                Text(event.createdAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.tertiary)
-                            }
-                            .font(.system(size: 10)).frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                        }
+            let events = store.visibleInsightEvents.reversed()
+            if events.isEmpty {
+                Label("暂无提醒", systemImage: "bell")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 100)
+            }
+            ForEach(events) { event in
+                if let account = store.accounts.first(where: { $0.id == event.accountID }) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(store.insightMessage(event)).font(.subheadline.weight(.medium))
+                        Text(store.accountIdentityLabel(account) + " · " + account.displayService)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        Text(event.createdAt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption2).foregroundStyle(.secondary)
                     }
+                    .accessibilityElement(children: .combine)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                 }
             }
         }

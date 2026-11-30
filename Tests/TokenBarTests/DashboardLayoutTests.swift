@@ -60,6 +60,88 @@ final class DashboardLayoutTests: XCTestCase {
         XCTAssertEqual(host.fittingSize.height, size.height, accuracy: 1)
     }
 
+    @MainActor
+    func testCardExposesIndependentReadingsAndPinsOnlyTheChosenMetric() throws {
+        let fixture = try DashboardLayoutFixture()
+        defer { fixture.remove() }
+        // SwiftUI builds its semantic tree on demand. Enable it only for the
+        // test host process, including in CI where no VoiceOver client is attached.
+        let app = NSApplication.shared
+        let axKey = "accessibilityEnhancedUserInterface"
+        try XCTSkipUnless(app.responds(to: NSSelectorFromString("isAccessibilityEnhancedUserInterface"))
+                          && app.responds(to: NSSelectorFromString("setAccessibilityEnhancedUserInterface:")),
+                          "This AppKit test host cannot enable its accessibility tree.")
+        let original = app.value(forKey: axKey)
+        app.setValue(true, forKey: axKey)
+        defer { app.setValue(original, forKey: axKey) }
+        let store = fixture.makeStore()
+        fixture.populate(store, crowded: false, stale: false)
+        let account = try XCTUnwrap(store.accounts.first)
+        store.accounts = [account]
+        var reading = try XCTUnwrap(store.readings[account.id])
+        reading.windows = [
+            QuotaWindow(id: "five", label: "5 小时", remainingPercent: 7),
+            QuotaWindow(id: "week", label: "每周", remainingPercent: 81),
+            QuotaWindow(id: "messages", label: "消息", remainingPercent: nil, remaining: 123, unit: "messages"),
+            QuotaWindow(id: "unlimited", label: "无限计划", remainingPercent: nil, unlimited: true),
+            QuotaWindow(id: "unknown", label: "未知窗口", remainingPercent: nil),
+            QuotaWindow(id: "reserve", label: "隐藏窗口", remainingPercent: 9, group: "reserve")
+        ]
+        reading.credits = 48
+        store.readings = [account.id: reading]
+        let host = NSHostingView(rootView: DashboardView(store: store))
+        let window = hiddenWindow(hosting: host)
+        defer { window.contentView = nil; window.close() }
+        _ = try layout(host)
+        // SwiftUI accessibility nodes implement the Objective-C selectors
+        // without necessarily conforming to NSAccessibilityProtocol.
+        func elements(_ root: AnyObject) -> [AnyObject] {
+            guard let object = root as? NSObject, object.responds(to: NSSelectorFromString("accessibilityChildren")) else { return [root] }
+            let children = object.value(forKey: "accessibilityChildren") as? [NSObject] ?? []
+            return [root] + children.flatMap(elements)
+        }
+        func name(_ node: AnyObject) -> String {
+            guard let object = node as? NSObject else { return "" }
+            return ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"].compactMap { key in
+                object.responds(to: NSSelectorFromString(key)) ? object.value(forKey: key) as? String : nil
+            }.joined(separator: " ")
+        }
+        func find(_ text: String) -> AnyObject? {
+            elements(window).first { name($0).contains(text) }
+        }
+
+        XCTAssertNotNil(find("5 小时，剩余 7%"))
+        XCTAssertNotNil(find("每周，剩余 81%"))
+        XCTAssertNotNil(find("消息，剩余 123 messages"))
+        XCTAssertNotNil(find("无限计划，不限量"))
+        XCTAssertNotNil(find("未知窗口，未提供"))
+        XCTAssertNil(find("隐藏窗口"))
+        reading.status = .stale
+        store.readings[account.id] = reading
+        _ = try layout(host)
+        XCTAssertNotNil(find("每周，上次记录，剩余 81%"))
+
+        let disclosure = try XCTUnwrap(find("已折叠"))
+        XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
+        _ = try layout(host)
+        let pin = try XCTUnwrap(elements(window).first {
+            let title = name($0)
+            return title.contains("在菜单栏显示 ") && title.contains(" 每周")
+        })
+        let previous = store.selectedMenuMetricIDs
+        let selected = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "week")
+        XCTAssertFalse(previous.contains(selected))
+        XCTAssertEqual(pin.accessibilityPerformPress?(), true)
+        XCTAssertEqual(store.selectedMenuMetricIDs, previous.union([selected]))
+        _ = try layout(host)
+        let unpin = try XCTUnwrap(elements(window).first {
+            let title = name($0)
+            return title.contains("从菜单栏移除 ") && title.contains(" 每周")
+        })
+        XCTAssertEqual(unpin.accessibilityPerformPress?(), true)
+        XCTAssertEqual(store.selectedMenuMetricIDs, previous)
+    }
+
     func testDistinctBrandPresentationsForGoogleGeminiAntigravityAndTodayAI() {
         func account(_ id: String, _ service: String) -> AccountConfig {
             AccountConfig(provider: .snapshot, name: service, method: .snapshotFile,

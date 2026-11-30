@@ -106,6 +106,49 @@ final class QuotaInsightsTests: XCTestCase {
     }
 
     @MainActor
+    func testDemoAndEmptyInboxLeaveRealUnreadRemindersUntouched() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "QuotaInsights.Inbox." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let observed = Date().addingTimeInterval(-5)
+        var removed = account
+        removed.id = UUID()
+        var state = QuotaInsightState()
+        let low = reading(5, at: observed)
+        state.update(accounts: [account, removed], readings: [account.id: low, removed.id: low],
+                     preferences: QuotaInsightPreferences(), now: observed)
+        XCTAssertEqual(state.events.count, 2)
+        let file = root.appendingPathComponent("quota-insights.json")
+        let saved = try JSONEncoder().encode(state)
+        try saved.write(to: file)
+        try JSONEncoder().encode([account]).write(to: root.appendingPathComponent("accounts.json"))
+
+        let store = AppStore(directory: root, startTimers: false, defaults: defaults)
+        XCTAssertEqual(store.visibleInsightEvents.map(\.accountID), [account.id])
+        XCTAssertEqual(store.unreadInsightCount, 1)
+        store.loadDemo()
+        XCTAssertTrue(store.visibleInsightEvents.isEmpty)
+        XCTAssertEqual(store.unreadInsightCount, 0)
+        store.markInsightsRead()
+        store.exitDemo()
+        XCTAssertEqual(store.unreadInsightCount, 1)
+
+        store.accounts = []
+        store.markInsightsRead()
+        XCTAssertNil(store.insightState.readAt)
+        XCTAssertEqual(try Data(contentsOf: file), saved)
+        store.accounts = [account]
+        store.markInsightsRead()
+        XCTAssertEqual(store.unreadInsightCount, 0)
+        let restored = AppStore(directory: root, startTimers: false, defaults: defaults)
+        XCTAssertEqual(restored.unreadInsightCount, 0)
+        XCTAssertEqual(restored.visibleInsightEvents.map(\.accountID), [account.id])
+    }
+
+    @MainActor
     func testCommonPopupGateHonorsQuietTimeAndFavoritesStayIndependentOfEnabled() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = "QuotaInsights." + UUID().uuidString
@@ -136,6 +179,55 @@ final class QuotaInsightsTests: XCTestCase {
         var state = QuotaInsightState()
         state.update(accounts: [account], readings: [account.id: reading(5, at: now)], preferences: prefs, now: now)
         XCTAssertEqual(state.events.count, 1)
+    }
+
+    @MainActor
+    func testDashboardGroupsRetainCatalogOrderAndFilterCountsFollowTheCodingScope() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "QuotaInsights.Dashboard." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+        let store = AppStore(directory: root, startTimers: false, defaults: defaults)
+        store.now = now
+
+        func snapshot(_ slot: String, _ label: String) -> AccountConfig {
+            AccountConfig(provider: .snapshot, name: label, method: .snapshotFile, location: "/fixture.json",
+                          sourceAccountID: slot, serviceLabel: label)
+        }
+        let codex = snapshot("codex-1", "Codex")
+        var web = snapshot("gemini-web", "Gemini Web")
+        var cli = snapshot("gemini-cli", "Gemini CLI")
+        web.displayOrder = .init(providerKey: "google", providerWeight: 50, accountWeight: 20)
+        cli.displayOrder = .init(providerKey: "google", providerWeight: 50, accountWeight: 10)
+        store.accounts = [web, codex, cli]
+        store.readings = [web.id: reading(40, at: now), cli.id: reading(15, at: now)]
+        var prefs = QuotaInsightPreferences(favorites: [web.id, UUID()])
+        store.updateInsightPreferences(prefs)
+
+        let all = store.dashboardAccountList
+        XCTAssertEqual(all.groups.map(\.id), ["google", "openai"])
+        XCTAssertEqual(all.groups.map(\.title), ["Google", "OpenAI"])
+        XCTAssertEqual(all.groups.map { $0.accounts.map(\.id) }, [[cli.id, web.id], [codex.id]])
+        XCTAssertEqual(all.count(for: .all), 3)
+        XCTAssertEqual(all.count(for: .attention), 2) // Low quota and no first reading.
+        XCTAssertEqual(all.count(for: .favorites), 1) // The saved UUID of a removed account is excluded.
+
+        prefs.filter = .attention
+        store.updateInsightPreferences(prefs)
+        XCTAssertEqual(store.visibleDashboardAccounts.map(\.id), [cli.id, codex.id])
+
+        prefs.codingOnly = true
+        prefs.filter = .favorites
+        store.updateInsightPreferences(prefs)
+        let codingFavorites = store.dashboardAccountList
+        XCTAssertTrue(codingFavorites.groups.isEmpty)
+        XCTAssertEqual(codingFavorites.count(for: .all), 2)
+        XCTAssertEqual(codingFavorites.count(for: .attention), 2)
+        XCTAssertEqual(codingFavorites.count(for: .favorites), 0)
+
+        prefs.codingOnly = false
+        store.updateInsightPreferences(prefs)
+        XCTAssertEqual(store.visibleDashboardAccounts.map(\.id), [web.id])
     }
 
     @MainActor

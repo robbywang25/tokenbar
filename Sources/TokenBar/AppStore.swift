@@ -154,14 +154,7 @@ final class AppStore: ObservableObject {
     }
 
     var visibleDashboardAccounts: [AccountConfig] {
-        orderedAccounts.filter { account in
-            if insightPreferences.codingOnly && !account.isCoding(reading: readings[account.id]) { return false }
-            switch insightPreferences.filter {
-            case .all: return true
-            case .favorites: return insightPreferences.favorites.contains(account.id)
-            case .attention: return QuotaInsightState.attentionReason(readings[account.id], now: now, threshold: insightPreferences.thresholds.max() ?? 20) != nil
-            }
-        }
+        dashboardAccountList.groups.flatMap(\.accounts)
     }
 
     func updateInsightPreferences(_ value: QuotaInsightPreferences) {
@@ -176,9 +169,22 @@ final class AppStore: ObservableObject {
         updateInsightPreferences(value)
     }
 
-    func markInsightsRead() { insightState.readAt = Date(); persistInsights() }
+    var visibleInsightEvents: [QuotaInsightEvent] {
+        guard !isDemo, !insightState.events.isEmpty else { return [] }
+        let accountIDs = Set(accounts.map(\.id))
+        return insightState.events.filter { accountIDs.contains($0.accountID) }
+    }
 
-    var unreadInsightCount: Int { insightState.events.filter { $0.createdAt > (insightState.readAt ?? .distantPast) }.count }
+    var unreadInsightCount: Int {
+        let readAt = insightState.readAt ?? .distantPast
+        return visibleInsightEvents.filter { $0.createdAt > readAt }.count
+    }
+
+    func markInsightsRead() {
+        guard unreadInsightCount > 0 else { return }
+        insightState.readAt = Date()
+        persistInsights()
+    }
 
     func insightMessage(_ event: QuotaInsightEvent) -> String {
         let window = readings[event.accountID]?.windows.first { $0.id == event.windowID }
