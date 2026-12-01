@@ -88,10 +88,10 @@ struct QuotaAnalysisView: View {
     private var controls: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .bottom, spacing: 14) {
-                accountPicker.frame(minWidth: 200)
-                windowPicker.frame(minWidth: 130)
+                accountPicker.frame(minWidth: 250, maxWidth: .infinity, alignment: .leading)
+                windowPicker.frame(minWidth: 110, maxWidth: 175, alignment: .leading)
                 rangePicker.fixedSize()
-                comparisonPicker.frame(minWidth: 165)
+                comparisonPicker.frame(minWidth: 165, maxWidth: 220, alignment: .leading)
             }
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                 GridRow { accountPicker; windowPicker }
