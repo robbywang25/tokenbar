@@ -64,16 +64,8 @@ final class DashboardLayoutTests: XCTestCase {
     func testCardExposesIndependentReadingsAndPinsOnlyTheChosenMetric() throws {
         let fixture = try DashboardLayoutFixture()
         defer { fixture.remove() }
-        // SwiftUI builds its semantic tree on demand. Enable it only for the
-        // test host process, including in CI where no VoiceOver client is attached.
-        let app = NSApplication.shared
-        let axKey = "accessibilityEnhancedUserInterface"
-        try XCTSkipUnless(app.responds(to: NSSelectorFromString("isAccessibilityEnhancedUserInterface"))
-                          && app.responds(to: NSSelectorFromString("setAccessibilityEnhancedUserInterface:")),
-                          "This AppKit test host cannot enable its accessibility tree.")
-        let original = app.value(forKey: axKey)
-        app.setValue(true, forKey: axKey)
-        defer { app.setValue(original, forKey: axKey) }
+        let restoreAccessibility = try enableAccessibility()
+        defer { restoreAccessibility() }
         let store = fixture.makeStore()
         fixture.populate(store, crowded: false, stale: false)
         let account = try XCTUnwrap(store.accounts.first)
@@ -81,7 +73,8 @@ final class DashboardLayoutTests: XCTestCase {
         var reading = try XCTUnwrap(store.readings[account.id])
         reading.windows = [
             QuotaWindow(id: "five", label: "5 小时", remainingPercent: 7),
-            QuotaWindow(id: "week", label: "每周", remainingPercent: 81),
+            QuotaWindow(id: "week", label: "每周", remainingPercent: 81,
+                        resetsAt: store.now.addingTimeInterval(453_600), startsAt: store.now.addingTimeInterval(-151_200)),
             QuotaWindow(id: "messages", label: "消息", remainingPercent: nil, remaining: 123, unit: "messages"),
             QuotaWindow(id: "unlimited", label: "无限计划", remainingPercent: nil, unlimited: true),
             QuotaWindow(id: "unknown", label: "未知窗口", remainingPercent: nil),
@@ -93,25 +86,12 @@ final class DashboardLayoutTests: XCTestCase {
         let window = hiddenWindow(hosting: host)
         defer { window.contentView = nil; window.close() }
         _ = try layout(host)
-        // SwiftUI accessibility nodes implement the Objective-C selectors
-        // without necessarily conforming to NSAccessibilityProtocol.
-        func elements(_ root: AnyObject) -> [AnyObject] {
-            guard let object = root as? NSObject, object.responds(to: NSSelectorFromString("accessibilityChildren")) else { return [root] }
-            let children = object.value(forKey: "accessibilityChildren") as? [NSObject] ?? []
-            return [root] + children.flatMap(elements)
-        }
-        func name(_ node: AnyObject) -> String {
-            guard let object = node as? NSObject else { return "" }
-            return ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"].compactMap { key in
-                object.responds(to: NSSelectorFromString(key)) ? object.value(forKey: key) as? String : nil
-            }.joined(separator: " ")
-        }
         func find(_ text: String) -> AnyObject? {
             elements(window).first { name($0).contains(text) }
         }
 
         XCTAssertNotNil(find("5 小时，剩余 7%"))
-        XCTAssertNotNil(find("每周，剩余 81%"))
+        XCTAssertNotNil(find("每周，剩余 81%，刻度为采样时的匀速余量 75%，实际多 6 个百分点"))
         XCTAssertNotNil(find("消息，剩余 123 messages"))
         XCTAssertNotNil(find("无限计划，不限量"))
         XCTAssertNotNil(find("未知窗口，未提供"))
@@ -120,6 +100,7 @@ final class DashboardLayoutTests: XCTestCase {
         store.readings[account.id] = reading
         _ = try layout(host)
         XCTAssertNotNil(find("每周，上次记录，剩余 81%"))
+        XCTAssertNil(find("匀速余量"))
 
         let disclosure = try XCTUnwrap(find("已折叠"))
         XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
@@ -140,6 +121,102 @@ final class DashboardLayoutTests: XCTestCase {
         })
         XCTAssertEqual(unpin.accessibilityPerformPress?(), true)
         XCTAssertEqual(store.selectedMenuMetricIDs, previous)
+    }
+
+    @MainActor
+    func testOpeningAWindowAnalysisPreservesTheSourceListAndManualSelection() throws {
+        let fixture = try DashboardLayoutFixture()
+        defer { fixture.remove() }
+        let restoreAccessibility = try enableAccessibility()
+        defer { restoreAccessibility() }
+        let store = fixture.makeStore()
+        fixture.populate(store, crowded: false, stale: false)
+        store.accounts = Array(store.orderedAccounts.prefix(8))
+        let account = try XCTUnwrap(store.accounts.last)
+        let now = store.now
+        let trend = QuotaUsageTrend(status: "ready", from: now.addingTimeInterval(-3600), to: now, bucketSeconds: 300,
+            balancePoints: [QuotaBalancePoint(at: now.addingTimeInterval(-600), remaining: 91, connect: false),
+                            QuotaBalancePoint(at: now, remaining: 71, connect: true)],
+            totalUsed: 20, coverageSeconds: 600, observedAt: now)
+        let first = QuotaWindow(id: "first", label: "每周", remainingPercent: 89, model: "Alpha")
+        let target = QuotaWindow(id: "second", label: "每周", remainingPercent: 71, model: "Beta", usageTrend: trend)
+        var reading = try XCTUnwrap(store.readings[account.id])
+        reading.windows = [first, target]
+        store.readings[account.id] = reading
+        let saved = QuotaAnalysisSelection(accountID: store.accounts[0].id.uuidString, windowKey: "prior-window")
+        saved.save(to: store.preferences)
+
+        var hostWindow: NSWindow?
+        let host = NSHostingView(rootView: DashboardView(store: store, onPanelSizeChange: { size in
+            hostWindow?.setContentSize(size)
+        }))
+        let window = hiddenWindow(hosting: host)
+        hostWindow = window
+        defer { hostWindow = nil; window.contentView = nil; window.close() }
+        func settle() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.035))
+            host.layoutSubtreeIfNeeded()
+        }
+        func find(_ text: String) -> AnyObject? {
+            elements(window).first { name($0).contains(text) }
+        }
+        func press(_ text: String, line: UInt = #line) throws {
+            let button = try XCTUnwrap(find(text), text, line: line)
+            XCTAssertEqual(button.accessibilityPerformPress?(), true, text, line: line)
+            settle()
+        }
+        settle()
+        let sourceScroll = try XCTUnwrap(descendants(of: host).compactMap { $0 as? NSScrollView }.first)
+        let document = try XCTUnwrap(sourceScroll.documentView)
+        sourceScroll.contentView.scroll(to: CGPoint(x: 0, y: document.frame.height - sourceScroll.contentSize.height))
+        sourceScroll.reflectScrolledClipView(sourceScroll.contentView)
+        settle()
+        let offset = sourceScroll.documentVisibleRect.minY
+        XCTAssertGreaterThan(offset, 50)
+        try press("每周 · Beta，剩余 71%")
+        XCTAssertEqual(host.fittingSize.width, DashboardSection.analysis.panelSize().width, accuracy: 1)
+        XCTAssertNotNil(find("每周 · Beta，1 小时剩余额度趋势"))
+        XCTAssertEqual(QuotaAnalysisSelection.load(from: store.preferences), saved)
+        reading.windows = [first]
+        store.readings[account.id] = reading
+        settle()
+        XCTAssertNotNil(find("这个账号或额度窗口当前未提供读数"))
+        // A refresh can return the same window in a different array position.
+        reading.windows = [target, first]
+        store.readings[account.id] = reading
+        settle()
+        XCTAssertNotNil(find("每周 · Beta，1 小时剩余额度趋势"))
+        try press("返回账号")
+        XCTAssertEqual(host.fittingSize.width, DashboardSection.accounts.panelSize().width, accuracy: 1)
+        XCTAssertTrue(descendants(of: host).contains { $0 === sourceScroll })
+        XCTAssertEqual(sourceScroll.documentVisibleRect.minY, offset, accuracy: 1)
+
+        let disclosure = try XCTUnwrap(elements(window).first {
+            name($0).contains(store.accountIdentityLabel(account)) && name($0).contains("已折叠")
+        })
+        XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
+        settle()
+        try press("分析 每周 · Beta")
+        XCTAssertNotNil(find("每周 · Beta，1 小时剩余额度趋势"))
+        try press(store.accountIdentityLabel(account) + "，每周 · Alpha，查看用量分析")
+        let manualSelection = QuotaAnalysisSelection(accountID: account.id.uuidString,
+                                                    windowKey: try XCTUnwrap(QuotaWindowSemantics(first)).selectionKey)
+        XCTAssertEqual(QuotaAnalysisSelection.load(from: store.preferences), manualSelection)
+        try press("返回账号")
+        XCTAssertNotNil(find("分析 每周 · Beta"))
+
+        store.now = Date()
+        store.loadDemo()
+        settle()
+        sourceScroll.contentView.scroll(to: .zero)
+        sourceScroll.reflectScrolledClipView(sourceScroll.contentView)
+        settle()
+        try press("每周，剩余 32%")
+        let demoAccount = try XCTUnwrap(store.accounts.first { $0.provider == .claude })
+        try press(store.accountIdentityLabel(demoAccount) + "，5 小时，查看用量分析")
+        XCTAssertEqual(QuotaAnalysisSelection.load(from: store.preferences), manualSelection,
+                       "Exploring a demo window must leave the real profile's manual choice intact.")
     }
 
     func testDistinctBrandPresentationsForGoogleGeminiAntigravityAndTodayAI() {
@@ -237,6 +314,36 @@ final class DashboardLayoutTests: XCTestCase {
             }
         }
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.state.path).isEmpty)
+    }
+
+    @MainActor
+    private func enableAccessibility() throws -> () -> Void {
+        // SwiftUI builds its semantic tree on demand. Enable it only for the
+        // test host process, including in CI where no VoiceOver client is attached.
+        let app = NSApplication.shared
+        let axKey = "accessibilityEnhancedUserInterface"
+        try XCTSkipUnless(app.responds(to: NSSelectorFromString("isAccessibilityEnhancedUserInterface"))
+                          && app.responds(to: NSSelectorFromString("setAccessibilityEnhancedUserInterface:")),
+                          "This AppKit test host cannot enable its accessibility tree.")
+        let original = app.value(forKey: axKey)
+        app.setValue(true, forKey: axKey)
+        return { app.setValue(original, forKey: axKey) }
+    }
+
+    // SwiftUI accessibility nodes implement the Objective-C selectors
+    // without necessarily conforming to NSAccessibilityProtocol.
+    @MainActor
+    private func elements(_ root: AnyObject) -> [AnyObject] {
+        guard let object = root as? NSObject, object.responds(to: NSSelectorFromString("accessibilityChildren")) else { return [root] }
+        let children = object.value(forKey: "accessibilityChildren") as? [NSObject] ?? []
+        return [root] + children.flatMap(elements)
+    }
+    @MainActor
+    private func name(_ node: AnyObject) -> String {
+        guard let object = node as? NSObject else { return "" }
+        return ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"].compactMap { key in
+            object.responds(to: NSSelectorFromString(key)) ? object.value(forKey: key) as? String : nil
+        }.joined(separator: " ")
     }
 
     private static let panelSize = CGSize(width: 440, height: 620)

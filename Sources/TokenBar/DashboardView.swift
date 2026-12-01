@@ -13,8 +13,26 @@ enum DashboardSection: String {
     }
 }
 
+private struct WindowAnalysisTarget: Hashable {
+    let accountID: UUID
+    let window: QuotaWindowSemantics
+
+    var selection: QuotaAnalysisSelection {
+        QuotaAnalysisSelection(accountID: accountID.uuidString, windowKey: window.selectionKey)
+    }
+}
+
 private enum DashboardDestination {
     case settings, reminders
+    case windowAnalysis(WindowAnalysisTarget)
+
+    var title: String {
+        switch self {
+        case .settings: return "设置"
+        case .reminders: return "提醒"
+        case .windowAnalysis: return "用量分析"
+        }
+    }
 }
 
 struct DashboardView: View {
@@ -24,6 +42,7 @@ struct DashboardView: View {
     var onPanelSizeChange: (CGSize) -> Void
     @State private var showingConnection = false
     @State private var destination: DashboardDestination?
+    @FocusState private var focusedWindow: WindowAnalysisTarget?
     @State private var expandedAccounts: Set<UUID> = []
     @State private var selectedTab: DashboardSection
     @State private var calendarDate = Date()
@@ -40,24 +59,50 @@ struct DashboardView: View {
     }
 
     var body: some View {
+        let baseSize = selectedTab.panelSize()
+        let presentedSize = analysisIsOpen ? DashboardSection.analysis.panelSize() : baseSize
         ZStack {
             dashboard
+                // Keep the account list's scroll view and its original wrapping
+                // width while a window analysis uses the larger panel.
+                .frame(width: baseSize.width, height: baseSize.height)
                 .disabled(destination != nil)
+                .allowsHitTesting(destination == nil)
                 .accessibilityHidden(destination != nil)
             if let destination {
                 destinationView(destination)
             }
         }
-        .frame(width: selectedTab.panelSize().width, height: selectedTab.panelSize().height)
+        .frame(width: presentedSize.width, height: presentedSize.height)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: selectedTab) { _, section in
-            panel?.section = section
-            onPanelSizeChange(section.panelSize())
-        }
+        .onChange(of: presentedSize, initial: true) { _, size in onPanelSizeChange(size) }
+        .onChange(of: selectedTab) { _, section in panel?.section = section }
+        .onChange(of: store.isDemo) { _, _ in destination = nil }
         .onChange(of: expandedAccounts) { _, _ in panel?.expandedAccounts = expandedAccounts }
         .sheet(isPresented: $showingConnection) {
             ConnectView(store: store)
         }
+    }
+
+    private var analysisIsOpen: Bool {
+        if case .windowAnalysis = destination { return true }
+        return false
+    }
+
+    private func openWindowAnalysis(_ target: WindowAnalysisTarget) {
+        focusedWindow = nil
+        destination = .windowAnalysis(target)
+    }
+
+    private func returnFromDestination() {
+        let previous = destination
+        destination = nil
+        guard case let .windowAnalysis(target) = previous,
+              store.visibleDashboardAccounts.contains(where: { $0.id == target.accountID && $0.enabled }),
+              let reading = store.readings[target.accountID],
+              let window = reading.windows.first(where: { $0.id == target.window.id }),
+              QuotaAnalysisRow.semantics(for: window, in: reading) == target.window else { return }
+        focusedWindow = target
     }
 
     private var dashboard: some View {
@@ -73,7 +118,7 @@ struct DashboardView: View {
                         if selectedTab == .calendar {
                             ResetCalendarView(store: store, selectedDate: $calendarDate)
                         } else {
-                            QuotaAnalysisView(store: store)
+                            QuotaAnalysisView(store: store).id(store.isDemo)
                         }
                     }
                     .padding(16)
@@ -244,21 +289,25 @@ struct DashboardView: View {
     private func destinationView(_ page: DashboardDestination) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Button { destination = nil } label: {
-                    Label("返回", systemImage: "chevron.backward")
+                Button(action: returnFromDestination) {
+                    Label(analysisIsOpen ? "返回账号" : "返回", systemImage: "chevron.backward")
                 }
                 .buttonStyle(.borderless)
+                .keyboardShortcut("[", modifiers: .command)
                 Spacer()
-                Text(page == .settings ? "设置" : "提醒").font(.headline)
+                Text(page.title).font(.headline)
             }
             .padding(.horizontal, 16).frame(height: 48)
             Divider()
             errorNotice
             ScrollView {
-                if page == .settings {
+                switch page {
+                case .settings:
                     settings.frame(maxWidth: 520).padding(16)
-                } else {
+                case .reminders:
                     QuotaInsightsView(store: store).frame(maxWidth: 520).padding(16)
+                case let .windowAnalysis(target):
+                    QuotaAnalysisView(store: store, initialSelection: target.selection).padding(16)
                 }
             }
         }
@@ -375,7 +424,7 @@ struct DashboardView: View {
                         VStack(spacing: 12) {
                             ForEach(reading.visibleWindows) { window in
                                 let metric = menuMetrics.first { $0.kind != .credits && $0.windowID == window.id }
-                                quotaRow(window, reading: reading, fresh: fresh, menuMetric: metric, pinnedIDs: pinnedIDs)
+                                quotaRow(window, account: account, reading: reading, fresh: fresh, menuMetric: metric, pinnedIDs: pinnedIDs)
                             }
                         }
                     }
@@ -393,7 +442,7 @@ struct DashboardView: View {
                         smallMetric("重置卡", value: "\(count) 张", fresh: fresh)
                     }
                 } else {
-                    compactSummary(reading, fresh: fresh)
+                    compactSummary(account: account, reading: reading, fresh: fresh)
                     ForEach(ClaudeResetDeadline.rows(account: account, reading: reading)) { deadline in
                         HStack(alignment: .firstTextBaseline) {
                             Text((fresh ? "" : "上次预计 · ") + deadline.label).foregroundStyle(.secondary)
@@ -430,7 +479,7 @@ struct DashboardView: View {
         }
     }
 
-    private func compactSummary(_ reading: AccountReading, fresh: Bool) -> some View {
+    private func compactSummary(account: AccountConfig, reading: AccountReading, fresh: Bool) -> some View {
         let windows = reading.visibleWindows
         let count = ResetCardAvailability(reading: reading, at: store.now).availableCount
         let hasCredits = reading.credits != nil || reading.unlimitedCredits
@@ -440,9 +489,9 @@ struct DashboardView: View {
             // own window and gives long labels a bounded width to wrap into.
             ForEach(Array(stride(from: 0, to: windows.count, by: 2)), id: \.self) { index in
                 HStack(alignment: .top, spacing: 16) {
-                    compactWindow(windows[index], fresh: fresh)
+                    compactWindow(windows[index], account: account, reading: reading, fresh: fresh)
                     if index + 1 < windows.count {
-                        compactWindow(windows[index + 1], fresh: fresh)
+                        compactWindow(windows[index + 1], account: account, reading: reading, fresh: fresh)
                     } else if windows.count > 1 {
                         Color.clear.frame(height: 0).frame(maxWidth: .infinity)
                             .accessibilityHidden(true)
@@ -472,16 +521,25 @@ struct DashboardView: View {
         }
     }
 
-    private func compactWindow(_ window: QuotaWindow, fresh: Bool) -> some View {
+    @ViewBuilder
+    private func compactWindow(_ window: QuotaWindow, account: AccountConfig, reading: AccountReading, fresh: Bool) -> some View {
+        let target = analysisTarget(for: window, account: account, reading: reading)
         let name = shortWindowTitle(window)
-        let title = Text((fresh ? "" : "上次 ") + name).font(.system(size: 11)).foregroundStyle(.secondary)
+        let title = HStack(spacing: 4) {
+            Text((fresh ? "" : "上次 ") + name).font(.system(size: 11)).foregroundStyle(.secondary)
+            if target != nil {
+                Image(systemName: "chart.xyaxis.line").font(.system(size: 10)).foregroundStyle(.tint)
+            }
+        }
         let value = Text(window.displayValue)
             .font(.system(size: 14, weight: .semibold, design: .rounded)).monospacedDigit()
             .foregroundStyle(fresh ? quotaColor(window.remainingPercent) : .secondary)
         let hasBalance = !window.unlimited && (window.remainingPercent != nil || window.remaining != nil)
+        let pace = QuotaUsageAnalysis.cyclePace(window: window, reading: reading, now: store.now)
         let spoken = (fresh ? "" : "上次记录，") + (hasBalance ? "剩余 " : "") + window.displayValue
+            + (pace.map { "，" + $0.markerDescription } ?? "")
         let fullTitle = window.title + (window.model.map { " · " + $0 } ?? "")
-        return VStack(alignment: .leading, spacing: 4) {
+        let content = VStack(alignment: .leading, spacing: 4) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     title
@@ -494,24 +552,27 @@ struct DashboardView: View {
                 }
             }
             if !window.unlimited, let percent = window.remainingPercent {
-                quotaTrack(percent, fresh: fresh)
+                QuotaPaceTrack(remainingPercent: percent, tint: fresh ? quotaColor(percent) : .secondary, pace: pace)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .help(fullTitle + "，" + spoken)
-        .accessibilityRepresentation { Text(fullTitle + "，" + spoken) }
+        .contentShape(Rectangle())
+        let label = fullTitle + "，" + spoken
+        if let target {
+            Button { openWindowAnalysis(target) } label: { content }
+                .buttonStyle(.plain)
+                .focused($focusedWindow, equals: target)
+                .help(label + "，查看用量分析")
+                .accessibilityLabel(label)
+                .accessibilityHint("查看此窗口的用量分析")
+        } else {
+            content.help(label).accessibilityRepresentation { Text(label) }
+        }
     }
 
-    private func quotaTrack(_ percent: Double, fresh: Bool) -> some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule().fill(.primary.opacity(0.09))
-                Capsule().fill(fresh ? quotaColor(percent) : .secondary)
-                    .frame(width: proxy.size.width * min(max(percent, 0), 100) / 100)
-            }
-        }
-        .frame(height: 4)
-        .accessibilityHidden(true)
+    private func analysisTarget(for window: QuotaWindow, account: AccountConfig, reading: AccountReading) -> WindowAnalysisTarget? {
+        guard account.enabled, let semantics = QuotaAnalysisRow.semantics(for: window, in: reading) else { return nil }
+        return WindowAnalysisTarget(accountID: account.id, window: semantics)
     }
 
     private func compactSupplement(_ label: String, value: String, fresh: Bool) -> some View {
@@ -562,9 +623,10 @@ struct DashboardView: View {
         .accessibilityValue(pinned ? "已显示" : "未显示")
     }
 
-    private func quotaRow(_ window: QuotaWindow, reading: AccountReading, fresh: Bool,
+    private func quotaRow(_ window: QuotaWindow, account: AccountConfig, reading: AccountReading, fresh: Bool,
                           menuMetric: MenuQuotaMetric?, pinnedIDs: Set<String>) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let pace = QuotaUsageAnalysis.cyclePace(window: window, reading: reading, now: store.now)
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(window.title).font(.system(size: 12, weight: .medium))
@@ -580,12 +642,26 @@ struct DashboardView: View {
                     .font(.system(size: fresh ? 19 : 13, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(fresh ? quotaColor(window.remainingPercent) : .secondary)
+                    .accessibilityLabel((fresh ? window.displayValue : "当前未知") + (pace.map { "，" + $0.markerDescription } ?? ""))
+                if let target = analysisTarget(for: window, account: account, reading: reading) {
+                    Button { openWindowAnalysis(target) } label: {
+                        Image(systemName: "chart.xyaxis.line").frame(width: 25, height: 25)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.tint)
+                    .focused($focusedWindow, equals: target)
+                    .help("查看此窗口的用量分析")
+                    .accessibilityLabel("分析 " + window.title + (window.model.map { " · " + $0 } ?? ""))
+                }
                 if let menuMetric, window.remainingPercent != nil {
                     menuPinButton(menuMetric, pinned: pinnedIDs.contains(menuMetric.id))
                 }
             }
             if fresh, !window.unlimited, let percent = window.remainingPercent {
-                quotaTrack(percent, fresh: true)
+                QuotaPaceTrack(remainingPercent: percent, tint: quotaColor(percent), pace: pace)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                    .help(pace?.markerDescription ?? window.title + "，剩余 " + window.displayValue)
             }
             HStack {
                 if !fresh {

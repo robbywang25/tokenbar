@@ -35,14 +35,19 @@ struct QuotaAnalysisRow: Identifiable {
     let semantics: QuotaWindowSemantics
 
     init?(account: AccountConfig, reading: AccountReading, window: QuotaWindow, accountLabel: String, product: String?) {
-        guard let semantics = QuotaWindowSemantics(window),
-              reading.windows.filter({ $0.id == window.id }).count == 1 else { return nil }
+        guard let semantics = Self.semantics(for: window, in: reading) else { return nil }
         self.account = account
         self.reading = reading
         self.window = window
         self.accountLabel = accountLabel
         self.product = product
         self.semantics = semantics
+    }
+
+    static func semantics(for window: QuotaWindow, in reading: AccountReading) -> QuotaWindowSemantics? {
+        guard let semantics = QuotaWindowSemantics(window),
+              reading.windows.filter({ $0.id == window.id }).count == 1 else { return nil }
+        return semantics
     }
 
     var id: String { account.id.uuidString + "/" + semantics.selectionKey }

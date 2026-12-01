@@ -100,6 +100,24 @@ final class QuotaUsageTrendTests: XCTestCase {
         XCTAssertNil(QuotaUsageAnalysis.cyclePace(window: w, reading: r, now: now.addingTimeInterval(121)))
     }
 
+    func testPaceMarkerUsesTheRemainingScaleOfEachWindowAtItsReading() throws {
+        let observed = now.addingTimeInterval(-90)
+        let session = QuotaWindow(id: "session", label: "会话", remainingPercent: 80,
+                                  resetsAt: observed.addingTimeInterval(5_400),
+                                  startsAt: observed.addingTimeInterval(-1_800))
+        let weekly = QuotaWindow(id: "weekly", label: "周", remainingPercent: 10,
+                                 resetsAt: observed.addingTimeInterval(151_200),
+                                 startsAt: observed.addingTimeInterval(-453_600))
+        var r = reading([session, weekly])
+        r.lastSuccessAt = observed
+        let short = try XCTUnwrap(QuotaUsageAnalysis.cyclePace(window: session, reading: r, now: now))
+        let long = try XCTUnwrap(QuotaUsageAnalysis.cyclePace(window: weekly, reading: r, now: now))
+        XCTAssertEqual(short.expectedRemainingPercent, 75)
+        XCTAssertTrue(short.markerDescription.contains("实际多 5 个百分点"))
+        XCTAssertEqual(long.expectedRemainingPercent, 25)
+        XCTAssertTrue(long.markerDescription.contains("实际少 15 个百分点"))
+    }
+
     func testHistoryIsCachedLocallyButExcludedFromStrictGodSyncSchema() throws {
         let trend = try XCTUnwrap(QuotaUsageTrend.parse(rawTrend()))
         let r = reading([window(trend: trend)])

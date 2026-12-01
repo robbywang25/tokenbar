@@ -12,11 +12,11 @@ struct QuotaAnalysisView: View {
     @State private var exportFilename = "TokenBar.csv"
     @State private var exportMessage: String?
 
-    init(store: AppStore) {
+    init(store: AppStore, initialSelection: QuotaAnalysisSelection? = nil) {
         self.store = store
-        let saved = QuotaAnalysisSelection.load(from: store.preferences)
-        _selection = State(initialValue: saved ?? QuotaAnalysisSelection())
-        _hasStoredSelection = State(initialValue: saved != nil)
+        let initial = initialSelection ?? (store.isDemo ? nil : QuotaAnalysisSelection.load(from: store.preferences))
+        _selection = State(initialValue: initial ?? QuotaAnalysisSelection())
+        _hasStoredSelection = State(initialValue: initial != nil)
     }
 
     private var rows: [QuotaAnalysisRow] {
@@ -59,15 +59,20 @@ struct QuotaAnalysisView: View {
         .onChange(of: exporting) { _, active in
             if !active { store.isPresentingFileExporter = false }
         }
-        .onChange(of: selection) { _, value in value.save(to: store.preferences) }
         .onChange(of: store.trendRange) { _, _ in inspectionAt = nil }
         .onChange(of: store.accounts.map(\.id)) { _, ids in
             // Failed reads do not remove account records. Do not discard a
             // remembered window merely because a transient response omitted it.
+            let previous = selection
             if !selection.accountID.isEmpty && !ids.contains(where: { $0.uuidString == selection.accountID }) {
                 selection = QuotaAnalysisSelection(); inspectionAt = nil
             } else if !selection.comparisonID.isEmpty && !ids.contains(where: { $0.uuidString == selection.comparisonID }) {
                 selection.comparisonID = ""
+            }
+            // Opening a card is transient. If its account disappears, keep
+            // any independent choice made in the main analysis tab.
+            if selection != previous, !store.isDemo, QuotaAnalysisSelection.load(from: store.preferences) == previous {
+                selection.save(to: store.preferences)
             }
         }
         .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .commaSeparatedText,
@@ -81,20 +86,22 @@ struct QuotaAnalysisView: View {
     }
 
     private var controls: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 12) {
-                    accountPicker.frame(minWidth: 220)
-                    windowPicker.frame(minWidth: 190)
-                }
-                VStack(alignment: .leading, spacing: 10) { accountPicker; windowPicker }
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .bottom, spacing: 14) {
+                accountPicker.frame(minWidth: 200)
+                windowPicker.frame(minWidth: 130)
+                rangePicker.fixedSize()
+                comparisonPicker.frame(minWidth: 165)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .bottom, spacing: 12) {
-                    rangePicker.frame(width: 260)
-                    comparisonPicker.frame(minWidth: 210)
-                }
-                VStack(alignment: .leading, spacing: 10) { rangePicker; comparisonPicker }
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                GridRow { accountPicker; windowPicker }
+                GridRow { rangePicker; comparisonPicker }
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                accountPicker
+                windowPicker
+                rangePicker
+                comparisonPicker
             }
         }
         .controlSize(.regular)
@@ -123,7 +130,7 @@ struct QuotaAnalysisView: View {
             Picker("分析额度窗口", selection: Binding(get: {
                 choices.contains(where: { $0.semantics.selectionKey == selection.windowKey }) ? selection.windowKey : ""
             }, set: { value in
-                selection.windowKey = value; selection.comparisonID = ""; inspectionAt = nil
+                select(QuotaAnalysisSelection(accountID: selection.accountID, windowKey: value))
             })) {
                 Text("选择窗口").tag("")
                 ForEach(choices) { row in Text(row.displayWindowTitle).tag(row.semantics.selectionKey) }
@@ -148,7 +155,11 @@ struct QuotaAnalysisView: View {
     private var comparisonPicker: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("对比同产品、同窗口账号").font(.caption).foregroundStyle(.secondary)
-            Picker("对比账号", selection: Binding(get: { comparison?.account.id.uuidString ?? "" }, set: { selection.comparisonID = $0 })) {
+            Picker("对比账号", selection: Binding(get: { comparison?.account.id.uuidString ?? "" }, set: { id in
+                var next = selection
+                next.comparisonID = id
+                select(next, resetInspection: false)
+            })) {
                 Text("不对比").tag("")
                 ForEach(comparisonCandidates) { row in
                     Text(row.accountLabel).lineLimit(1).truncationMode(.middle).tag(row.account.id.uuidString)
@@ -166,7 +177,6 @@ struct QuotaAnalysisView: View {
             if !result.points.isEmpty {
                 summary(row, value: row.summary(for: store.trendRange, now: store.now))
                 plot(row, trend: trend, result: result, comparison: comparison)
-                inspection(result.points)
                 if let other = comparison {
                     let otherResult = other.summary(for: store.trendRange, now: store.now)
                     HStack(spacing: 16) {
@@ -217,39 +227,17 @@ struct QuotaAnalysisView: View {
         let otherPoints: [QuotaBalancePoint] = secondary?.points.filter { $0.at >= trend.from && $0.at <= trend.to } ?? []
         // calendarModel applies account-epoch guards and unifies source
         // observations with the local durable archive before deduplication.
-        let markers = row.resetMarkers(in: store.calendarModel(at: store.now).events,
+        let events = store.calendarModel(at: store.now).events
+        let markers = row.resetMarkers(in: events,
             from: trend.from, to: trend.to, now: store.now)
         let chartLabel = "\(row.displayWindowTitle)，\(store.trendRange.title)剩余额度趋势，\(result.points.count) 个真实采样点，缺口保持断线。"
-        let primaryStale: Bool = result.status == "stale"
-        let comparisonStale: Bool = secondary?.status == "stale"
-        return VStack(spacing: 5) {
-            HStack { Text("剩余额度"); Spacer(); Text("0–100%") }.font(.caption).foregroundStyle(.secondary)
-            QuotaAnalysisPlot(primary: result.points, secondary: otherPoints, resetDates: markers,
-                from: trend.from, to: trend.to, primaryStale: primaryStale, secondaryStale: comparisonStale)
-            .frame(height: 200).padding(.vertical, 3)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(chartLabel))
-            HStack {
-                Text(dateText(trend.from)); Spacer(); Text(dateText(trend.to))
-            }
-            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-            if !markers.isEmpty {
-                Text("竖线为这个额度窗口已记录的重置时点。").font(.caption2).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func inspection(_ points: [QuotaBalancePoint]) -> some View {
-        let index = inspectionIndex(points)
-        let point = points[index]
-        return VStack(alignment: .leading, spacing: 4) {
-            Text("采样 " + dateText(point.at) + " · 剩余 " + number(point.remaining) + "%")
-                .font(.caption).monospacedDigit().accessibilityLabel("采样点，" + dateText(point.at) + "，剩余 " + number(point.remaining) + "%")
-            Slider(value: Binding(get: { Double(inspectionIndex(points)) }, set: { value in
-                inspectionAt = points[min(points.count - 1, max(0, Int(value.rounded())))].at
-            }), in: 0...Double(max(1, points.count - 1)), step: 1)
-            .accessibilityLabel("查看真实采样点").disabled(points.count < 2)
-        }
+        let comparisonResets = comparison?.resetMarkers(in: events, from: trend.from, to: trend.to, now: store.now) ?? []
+        return QuotaAnalysisChart(primary: QuotaSampleLookup.splitAtResets(result.points, resets: markers),
+            secondary: QuotaSampleLookup.splitAtResets(otherPoints, resets: comparisonResets), resetDates: markers,
+            from: trend.from, to: trend.to, primaryStale: result.status == "stale",
+            secondaryStale: secondary?.status == "stale", chartLabel: chartLabel,
+            dateText: dateText, inspectionAt: $inspectionAt)
+            .id(row.id + store.trendRange.rawValue)
     }
 
     private var recap: some View {
@@ -269,8 +257,7 @@ struct QuotaAnalysisView: View {
     private func recapRow(_ row: QuotaAnalysisRow) -> some View {
         let value = row.summary(for: store.trendRange, now: store.now)
         return Button {
-            selection.accountID = row.account.id.uuidString; selection.windowKey = row.semantics.selectionKey
-            selection.comparisonID = ""; inspectionAt = nil
+            select(QuotaAnalysisSelection(accountID: row.account.id.uuidString, windowKey: row.semantics.selectionKey))
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 Text(row.account.displayService + " · " + row.displayWindowTitle).font(.system(size: 12, weight: .semibold))
@@ -297,16 +284,17 @@ struct QuotaAnalysisView: View {
         if let row = rows.first {
             selection.accountID = row.account.id.uuidString; selection.windowKey = row.semantics.selectionKey
         }
-        selection.save(to: store.preferences)
+        if !store.isDemo { selection.save(to: store.preferences) }
     }
     private func selectAccount(_ id: String) {
-        selection.accountID = id
-        selection.windowKey = rows.first(where: { $0.account.id.uuidString == id })?.semantics.selectionKey ?? ""
-        selection.comparisonID = ""; inspectionAt = nil
+        let key = rows.first(where: { $0.account.id.uuidString == id })?.semantics.selectionKey ?? ""
+        select(QuotaAnalysisSelection(accountID: id, windowKey: key))
     }
-    private func inspectionIndex(_ points: [QuotaBalancePoint]) -> Int {
-        guard let inspectionAt else { return points.count - 1 }
-        return points.indices.min(by: { abs(points[$0].at.timeIntervalSince(inspectionAt)) < abs(points[$1].at.timeIntervalSince(inspectionAt)) }) ?? points.count - 1
+
+    private func select(_ next: QuotaAnalysisSelection, resetInspection: Bool = true) {
+        selection = next
+        if resetInspection { inspectionAt = nil }
+        if !store.isDemo { next.save(to: store.preferences) }
     }
     private func prepareExport() {
         let snapshot = rows, range = store.trendRange, now = store.now
@@ -341,74 +329,5 @@ private struct QuotaCSVDocument: FileDocument {
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: Data(text.utf8))
-    }
-}
-
-private struct QuotaAnalysisGrid: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let y = rect.minY + rect.height * part
-            path.move(to: CGPoint(x: rect.minX, y: y)); path.addLine(to: CGPoint(x: rect.maxX, y: y))
-        }
-        return path
-    }
-}
-private struct QuotaAnalysisResetLines: Shape {
-    let dates: [Date]
-    let from: Date
-    let to: Date
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        guard to > from else { return path }
-        for date in dates {
-            let x = rect.minX + rect.width * date.timeIntervalSince(from) / to.timeIntervalSince(from)
-            path.move(to: CGPoint(x: x, y: rect.minY)); path.addLine(to: CGPoint(x: x, y: rect.maxY))
-        }
-        return path
-    }
-}
-private struct QuotaAnalysisDots: Shape {
-    let points: [QuotaBalancePoint]
-    let from: Date
-    let to: Date
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        guard to > from else { return path }
-        for (index, point) in points.enumerated() {
-            if index > 0 && point.connect && index < points.count - 1 && points[index + 1].connect { continue }
-            let center = QuotaTrendLine.position(point, from: from, to: to, in: rect)
-            path.addEllipse(in: CGRect(x: center.x - 2, y: center.y - 2, width: 4, height: 4))
-        }
-        return path
-    }
-}
-
-private struct QuotaAnalysisPlot: View {
-    let primary: [QuotaBalancePoint]
-    let secondary: [QuotaBalancePoint]
-    let resetDates: [Date]
-    let from: Date
-    let to: Date
-    let primaryStale: Bool
-    let secondaryStale: Bool
-    var body: some View {
-        Canvas { context, size in
-            let rect = CGRect(origin: .zero, size: size)
-            let grid = QuotaAnalysisGrid().path(in: rect)
-            context.stroke(grid, with: .color(Color.primary.opacity(0.08)), lineWidth: 1)
-            let resets = QuotaAnalysisResetLines(dates: resetDates, from: from, to: to).path(in: rect)
-            context.stroke(resets, with: .color(Color.secondary.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [2, 4]))
-            let secondaryColor = secondaryStale ? Color.secondary.opacity(0.65) : Color.orange
-            let primaryColor = primaryStale ? Color.secondary : Color.accentColor
-            let secondaryLine = QuotaTrendLine(points: secondary, from: from, to: to).path(in: rect)
-            let secondaryDots = QuotaAnalysisDots(points: secondary, from: from, to: to).path(in: rect)
-            context.stroke(secondaryLine, with: .color(secondaryColor), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [5, 4]))
-            context.fill(secondaryDots, with: .color(secondaryColor))
-            let primaryLine = QuotaTrendLine(points: primary, from: from, to: to).path(in: rect)
-            let primaryDots = QuotaAnalysisDots(points: primary, from: from, to: to).path(in: rect)
-            context.stroke(primaryLine, with: .color(primaryColor), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-            context.fill(primaryDots, with: .color(primaryColor))
-        }
     }
 }
