@@ -168,6 +168,22 @@ final class DashboardLayoutTests: XCTestCase {
         }
         settle()
         let sourceScroll = try XCTUnwrap(descendants(of: host).compactMap { $0 as? NSScrollView }.first)
+        func pressRecap(_ title: String, line: UInt = #line) throws {
+            // The account list stays mounted underneath. Scroll the analysis
+            // document to its final recap rows so LazyVGrid materializes the
+            // actual buttons on macOS versions that omit offscreen AX nodes.
+            let scroll = try XCTUnwrap(descendants(of: host).compactMap { $0 as? NSScrollView }
+                .filter { $0 !== sourceScroll }.max { $0.contentSize.height < $1.contentSize.height }, line: line)
+            let document = try XCTUnwrap(scroll.documentView, line: line)
+            let deadline = Date().addingTimeInterval(2)
+            repeat {
+                let y = document.isFlipped ? max(0, document.bounds.maxY - scroll.contentSize.height) : 0
+                scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                settle()
+            } while find(title) == nil && Date() < deadline
+            try press(title, line: line)
+        }
         let document = try XCTUnwrap(sourceScroll.documentView)
         sourceScroll.contentView.scroll(to: CGPoint(x: 0, y: document.frame.height - sourceScroll.contentSize.height))
         sourceScroll.reflectScrolledClipView(sourceScroll.contentView)
@@ -199,7 +215,7 @@ final class DashboardLayoutTests: XCTestCase {
         settle()
         try press("分析 每周 · Beta")
         XCTAssertNotNil(find("每周 · Beta，1 小时剩余额度趋势"))
-        try press(store.accountIdentityLabel(account) + "，每周 · Alpha，查看用量分析")
+        try pressRecap(store.accountIdentityLabel(account) + "，每周 · Alpha，查看用量分析")
         let manualSelection = QuotaAnalysisSelection(accountID: account.id.uuidString,
                                                     windowKey: try XCTUnwrap(QuotaWindowSemantics(first)).selectionKey)
         XCTAssertEqual(QuotaAnalysisSelection.load(from: store.preferences), manualSelection)
@@ -214,7 +230,7 @@ final class DashboardLayoutTests: XCTestCase {
         settle()
         try press("每周，剩余 32%")
         let demoAccount = try XCTUnwrap(store.accounts.first { $0.provider == .claude })
-        try press(store.accountIdentityLabel(demoAccount) + "，5 小时，查看用量分析")
+        try pressRecap(store.accountIdentityLabel(demoAccount) + "，5 小时，查看用量分析")
         XCTAssertEqual(QuotaAnalysisSelection.load(from: store.preferences), manualSelection,
                        "Exploring a demo window must leave the real profile's manual choice intact.")
     }
