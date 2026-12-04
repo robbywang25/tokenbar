@@ -276,6 +276,19 @@ final class AccountRegistry {
             store.rememberMenuChoices()
             if !store.isDemo {
                 if config.method == .snapshotURL && config.snapshotSourceID == nil { CredentialStore.delete(account: config.id.uuidString) }
+                if [.claude, .codex].contains(config.provider), let location = Self.credentialLocation(of: config) {
+                    let recoveryKey = OAuthCredentialCoordinator.recoveryAccount(kind: config.provider, location: location)
+                    let stillShared = updated.contains { other in
+                        other.provider == config.provider &&
+                        Self.credentialLocation(of: other).map {
+                            OAuthCredentialCoordinator.recoveryAccount(kind: other.provider, location: $0) == recoveryKey
+                        } == true
+                    }
+                    if !stillShared {
+                        let keychain = store.client.credentialKeychain
+                        Task { await OAuthCredentialCoordinator.shared.removeRecovery(kind: config.provider, location: location, keychain: keychain) }
+                    }
+                }
                 store.resetCalendarHistory.removeAccount(config.id)
                 store.persistReadings()
                 store.persistResetCalendarHistoryIfNeeded()
@@ -287,11 +300,32 @@ final class AccountRegistry {
             return error
         }
     }
+
+    private static func credentialLocation(of config: AccountConfig) -> CredentialLocation? {
+        guard let connection = try? config.connection else { return nil }
+        switch connection {
+        case .codex(let location), .claude(let location): return location
+        default: return nil
+        }
+    }
+
     func connectLocalAccounts() async {
         let store = self.store
         let generation = store.profileGeneration
-        for kind in [ProviderKind.codex, .grok] {
+        for kind in [ProviderKind.codex, .claude, .grok] {
             guard store.profileGeneration == generation, !store.isStopped else { return }
+            if kind == .claude && !FileManager.default.fileExists(atPath: kind.defaultPath) {
+                let service = "Claude Code-credentials"
+                guard !store.accounts.contains(where: { $0.provider == .claude && $0.method == .keychain && $0.location == service }),
+                      (try? store.client.credentialReader(service, nil)) != nil else { continue }
+                let config = AccountConfig(provider: .claude, name: kind.title, method: .keychain, location: service)
+                do { try await connect(config) }
+                catch {
+                    guard store.profileGeneration == generation else { return }
+                    store.setIssue(.localConnectionFailed, "\(kind.title)：\((error as? ProviderError ?? .unavailable).message)")
+                }
+                continue
+            }
             guard FileManager.default.fileExists(atPath: kind.defaultPath), !store.accounts.contains(where: { $0.provider == kind && $0.location == kind.defaultPath }) else { continue }
             let config = AccountConfig(provider: kind, name: kind.title, method: kind == .grok ? .grokCLI : .localFile, location: kind.defaultPath)
             do { try await connect(config) }

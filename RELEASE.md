@@ -6,7 +6,7 @@
 
 GitHub Actions 在默认分支 `codex/tokenbar-macos` 的 push、以该分支为目标的 PR，以及手动运行时执行。工作分支 push 和版本 tag push 不单独触发；同一 PR 或分支的新运行会取消同一触发类型下尚未完成的旧运行。PR 检查与合入后默认分支检查分别验证候选和实际合入结果。
 
-CI 固定使用 `macos-14` 上的 Xcode 15.4，并在日志中输出 Xcode、Swift 和 SDK 版本。它运行测试、WidgetKit 双架构类型检查、Universal 预览打包及签名结构检查；CI 预览产物仍为 ad-hoc 菜单栏版。更新 runner 时应同时检查并更新固定的 Xcode 路径。
+CI 固定使用 `macos-15` 上的 Xcode 16.4，并在日志中输出 Xcode、Swift 和 SDK 版本。它运行测试、WidgetKit 双架构类型检查、Universal 预览打包及签名结构检查；CI 预览产物仍为 ad-hoc 菜单栏版。更新 runner 时应同时检查并更新固定的 Xcode 路径。
 
 在 macOS 上安装 Xcode Command Line Tools，确认使用支持 macOS 14 的 SDK，然后执行：
 
@@ -18,14 +18,14 @@ scripts/package-release.sh --universal
 默认生成的 Universal 菜单栏版包含 Apple silicon 和 Intel 架构，不内嵌桌面小组件；产物位于 `dist/`：
 
 - `TokenBar.app`
-- `TokenBar-0.2.4-universal.zip`
-- `TokenBar-0.2.4-universal.dmg`
-- `TokenBar-0.2.4-universal-SHA256SUMS.txt`
+- `TokenBar-0.6.0-universal.zip`
+- `TokenBar-0.6.0-universal.dmg`
+- `TokenBar-0.6.0-universal-SHA256SUMS.txt`
 
 可使用 `TOKENBAR_VERSION` 和 `TOKENBAR_BUILD_NUMBER` 设置版本，例如：
 
 ```sh
-TOKENBAR_VERSION=0.2.4 TOKENBAR_BUILD_NUMBER=14 scripts/package-release.sh --universal
+TOKENBAR_VERSION=0.6.0 TOKENBAR_BUILD_NUMBER=33 scripts/package-release.sh --universal
 ```
 
 每次正式发布应递增版本和 build number。`TOKENBAR_DIST_DIR` 可指定输出目录；默认只写入本仓库的 `dist/` 和 `.build/`。脚本不会上传文件或创建公开 release。
@@ -47,7 +47,7 @@ TOKENBAR_SIGN_IDENTITY='Apple Development: Example Developer (CERTIFICATE_SUFFIX
 
 WidgetKit 扩展直接由本机 macOS SDK 编译，不需要生成 Xcode 工程。脚本采用 Xcode app-extension 产品类型的 `_NSExtensionMain` 链接入口，并设置 `com.apple.widgetkit-extension` 扩展点；普通 Swift 可执行程序的入口不是可替代的扩展打包设置。
 
-安装到 Applications 并打开主应用后，在 macOS 的“编辑小组件”中添加 TokenBar。数据更新由系统 WidgetKit 调度，不承诺与菜单栏相同的 30 秒刷新频率。主应用没有新快照时，已经过期的额度应显示为上次读数或待更新。
+安装到 Applications 并打开主应用后，在 macOS 的“编辑小组件”中添加 TokenBar。数据更新由系统 WidgetKit 调度，不承诺与菜单栏相同的 10 秒刷新频率。主应用没有新快照时，已经过期的额度应显示为上次读数或待更新。
 
 如需保留本机开发包，可以执行：
 
@@ -80,10 +80,10 @@ scripts/package-release.sh --skip-build --with-widget --no-dmg
 
 维护者通过既有安全输入流程配置 `notarytool` Keychain profile，例如 `TokenBar-Notary`。验证脚本不读取 Keychain、不接收认证参数、不创建凭据，也不自动提交或上传任何文件；构建和打包中的签名由 `codesign` 使用系统管理的既有签名身份完成。
 
-以下命令以当前 `0.2.4` Universal 小组件版为例；版本变化时对应调整文件名。保持上一节导出的 `TOKENBAR_SIGN_IDENTITY`，先提交含 Developer ID 应用的初始 ZIP：
+以下命令以当前 `0.6.0` Universal 小组件版为例；版本变化时对应调整文件名。保持上一节导出的 `TOKENBAR_SIGN_IDENTITY`，先提交含 Developer ID 应用的初始 ZIP：
 
 ```sh
-xcrun notarytool submit dist/TokenBar-0.2.4-universal-widget.zip \
+xcrun notarytool submit dist/TokenBar-0.6.0-universal-widget.zip \
   --keychain-profile TokenBar-Notary --wait
 ```
 
@@ -100,20 +100,20 @@ scripts/package-release.sh --skip-build --with-widget
 接着公证新 DMG，只有其结果也为 `Accepted` 才装订 DMG。装订改变 DMG 字节，因此最终校验文件必须在这一步之后生成：
 
 ```sh
-xcrun notarytool submit dist/TokenBar-0.2.4-universal-widget.dmg \
+xcrun notarytool submit dist/TokenBar-0.6.0-universal-widget.dmg \
   --keychain-profile TokenBar-Notary --wait
-xcrun stapler staple dist/TokenBar-0.2.4-universal-widget.dmg
-xcrun stapler validate dist/TokenBar-0.2.4-universal-widget.dmg
+xcrun stapler staple dist/TokenBar-0.6.0-universal-widget.dmg
+xcrun stapler validate dist/TokenBar-0.6.0-universal-widget.dmg
 (
   cd dist
-  shasum -a 256 TokenBar-0.2.4-universal-widget.zip TokenBar-0.2.4-universal-widget.dmg \
-    > TokenBar-0.2.4-universal-widget-SHA256SUMS.txt
+  shasum -a 256 TokenBar-0.6.0-universal-widget.zip TokenBar-0.6.0-universal-widget.dmg \
+    > TokenBar-0.6.0-universal-widget-SHA256SUMS.txt
 )
 scripts/verify-release.sh \
   --app dist/TokenBar.app --team-id TEAMID \
-  --zip dist/TokenBar-0.2.4-universal-widget.zip \
-  --dmg dist/TokenBar-0.2.4-universal-widget.dmg \
-  --checksums dist/TokenBar-0.2.4-universal-widget-SHA256SUMS.txt
+  --zip dist/TokenBar-0.6.0-universal-widget.zip \
+  --dmg dist/TokenBar-0.6.0-universal-widget.dmg \
+  --checksums dist/TokenBar-0.6.0-universal-widget-SHA256SUMS.txt
 ```
 
 最终验证先核对恰好对应 ZIP/DMG 的两个 SHA-256，强制检查 app/DMG 装订票据、Gatekeeper 和现代 macOS `syspolicy_check distribution`；这里不接受 `notarization-pending`，缺少工具或任何一步失败都会拒绝发布。之后校验 ZIP 路径、文件类型和解压上限，再解到临时目录；DMG 只读挂载且不打开 Finder。两种归档里的应用必须与独立已验证应用逐文件一致，内含签名和票据也必须通过；结束时卸载并清理临时目录，再复核交付文件的 SHA。整个过程不运行应用、不修改原产物，不签名、装订或提交公证；系统的信任和票据验证可能访问 Apple 服务。
@@ -128,7 +128,7 @@ scripts/verify-release.sh \
 codesign --verify --deep --strict --verbose=2 dist/TokenBar.app
 spctl --assess --type execute --verbose=2 dist/TokenBar.app
 spctl --assess --type open --context context:primary-signature --verbose=2 \
-  dist/TokenBar-0.2.4-universal-widget.dmg
+  dist/TokenBar-0.6.0-universal-widget.dmg
 lipo -verify_arch arm64 x86_64 dist/TokenBar.app/Contents/MacOS/TokenBar
 ```
 
@@ -141,7 +141,7 @@ lipo -verify_arch arm64 x86_64 dist/TokenBar.app/Contents/MacOS/TokenBar
 - 多账号分别显示，同一身份不会重复计数；移除账号后不再查询，并清除专用 Bearer。
 - JSON 的本地文件、HTTPS 和 SSH 三种接入均保留真实源时间。SSH 只访问显式指定的主机别名及绝对路径；未知主机、需要交互登录或缺少读取权限时清楚失败。
 - 验证 SSH 读取的 20 秒和 2 MiB 限制、同一来源 5 秒内读取合并，以及可选 `sudo -n` 只使用已有授权；连接和退出均不安装额外 LaunchAgent、修改 SSH 配置或启停远端采集器。
-- 多账号滚动与展开流畅，秒级倒计时只更新展开详情；全局时效检查与默认 30 秒数据轮询按各自频率工作。
+- 多账号滚动与展开流畅，秒级倒计时只更新展开详情；全局时效检查与默认 10 秒数据轮询按各自频率工作，屏幕休眠期间暂停后台轮询。
 - 反复打开/关闭设置、滚动到两端、展开/收起账号，并跨越至少两次自动刷新。操作停止后检查 CPU 是否回落及多轮内存是否趋于稳定；出现假死时先保留进程采样和系统诊断报告，不能仅用重启或测试通过认定修复。
 - “登录时启动”可启用和关闭；卸载说明可执行。
 - 对小组件版验证系统图库可找到 TokenBar，实际添加小、中、大尺寸后可读取共享快照；登录失败、断网和超过快照新鲜期限时正确显示未知或上次读数。点击小组件返回菜单栏界面，更新主应用后再次检查扩展签名和图库行为。

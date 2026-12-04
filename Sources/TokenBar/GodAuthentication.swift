@@ -4,6 +4,7 @@ import CryptoKit
 import Foundation
 
 struct GodConnection: Codable, Equatable {
+    static let defaultOrigin = "https://god.robby.wang"
     var origin: String
     var preferredBrowserBundleID: String?
     var migrationSourceIDs: [UUID]? = nil
@@ -140,16 +141,30 @@ final class GodAuthentication: ObservableObject {
     var hasSession: Bool { user != nil && token != nil }
     var needsAuthenticationMigration: Bool { hasSession && token?.configuration.issuer == GodIssuerPolicy.legacy }
     private var keychainAccount: String? { connection.map { Self.digest($0.origin) } }
-    nonisolated static func digest(_ value: String) -> String { SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined() }
+    nonisolated static func digest(_ value: String) -> String { SHA256.hash(data: Data(value.utf8)).hexString }
 
     func configure(_ origin: String) throws {
         guard !isSigningIn, user == nil else { throw GodError.denied }
         let url = try GodHTTP.origin(origin.trimmingCharacters(in: .whitespacesAndNewlines))
         var value = url.absoluteString; if value.hasSuffix("/") { value.removeLast() }
+        let oldKey = connection?.origin != value ? keychainAccount : nil
         let next = GodConnection(origin: value, preferredBrowserBundleID: connection?.preferredBrowserBundleID,
                                  migrationSourceIDs: connection?.origin == value ? connection?.migrationSourceIDs : nil)
         try Self.savePrivate(JSONEncoder().encode(next), to: directory.appendingPathComponent("god-connection.json"))
+        if let oldKey { storage.delete(oldKey) }
         connection = next
+        message = nil
+    }
+
+    func clearConnection() throws {
+        guard !isSigningIn, user == nil else { throw GodError.denied }
+        let file = directory.appendingPathComponent("god-connection.json")
+        if FileManager.default.fileExists(atPath: file.path) {
+            try FileManager.default.removeItem(at: file)
+        }
+        if let key = keychainAccount { storage.delete(key) }
+        connection = nil
+        message = nil
     }
 
     func restore() async {

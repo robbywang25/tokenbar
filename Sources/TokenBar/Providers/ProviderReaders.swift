@@ -97,13 +97,33 @@ extension ProviderClient {
               value.range(of: "^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,63}$", options: .regularExpression) != nil else { return nil }
         return value
     }
+    private static let isoFormatterLock = NSLock()
+    private static let fractionalISOFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let plainISOFormatter = ISO8601DateFormatter()
+    fileprivate static let retryAfterLock = NSLock()
+    fileprivate static let retryAfterFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter
+    }()
+
     static func date(_ raw: Any?) -> Date? {
         let result: Date?
         if let epoch = number(raw) { result = Date(timeIntervalSince1970: epoch > 1e12 ? epoch / 1_000 : epoch) }
         else if let value = raw as? String {
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            result = formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+            if let fast = QuotaUsageTrend.instant(value) {
+                result = fast
+            } else {
+                isoFormatterLock.lock()
+                result = fractionalISOFormatter.date(from: value) ?? plainISOFormatter.date(from: value)
+                isoFormatterLock.unlock()
+            }
         } else { result = nil }
         guard let result, result.timeIntervalSince1970 >= 1_577_836_800, result.timeIntervalSince1970 <= 4_102_444_800 else { return nil }
         return result
@@ -140,7 +160,7 @@ extension ProviderClient {
         }
     }
     static func identity(provider: String, accountID: String) -> String {
-        SHA256.hash(data: Data((provider.lowercased() + "\u{0}" + accountID).utf8)).map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: Data((provider.lowercased() + "\u{0}" + accountID).utf8)).hexString
     }
     static func jwtSubject(_ token: String) -> String? {
         let parts = token.split(separator: ".")
@@ -152,18 +172,112 @@ extension ProviderClient {
     }
 }
 
-/// Each request owns an ephemeral session; redirects cannot forward credentials.
-final class BoundedHTTPReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let configuration: URLSessionConfiguration
+protocol PooledHTTPTaskHandler: AnyObject, Sendable {
+    func didReceive(response: URLResponse, task: URLSessionDataTask, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void)
+    func didReceive(data: Data, task: URLSessionDataTask)
+    func didComplete(error: Error?, task: URLSessionTask)
+    func willRedirect(task: URLSessionTask, completionHandler: @escaping (URLRequest?) -> Void)
+}
+
+/// Shares HTTP/2 & TLS connections within one configured boundary while keeping
+/// cookie/cache isolation, redirect blocking, and per-task streaming byte caps.
+/// The delegate multiplexer is a separate object so `URLSession`'s strong
+/// delegate reference never creates a retain cycle with `HTTPSessionPool`.
+final class HTTPSessionPool: @unchecked Sendable {
+    private final class Multiplexer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var handlers: [Int: any PooledHTTPTaskHandler] = [:]
+
+        func register(_ handler: any PooledHTTPTaskHandler, for identifier: Int) {
+            lock.lock()
+            handlers[identifier] = handler
+            lock.unlock()
+        }
+
+        func unregister(_ identifier: Int) {
+            lock.lock()
+            handlers.removeValue(forKey: identifier)
+            lock.unlock()
+        }
+
+        private func handler(for identifier: Int) -> (any PooledHTTPTaskHandler)? {
+            lock.lock()
+            defer { lock.unlock() }
+            return handlers[identifier]
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard let handler = handler(for: dataTask.taskIdentifier) else { completionHandler(.cancel); return }
+            handler.didReceive(response: response, task: dataTask, completionHandler: completionHandler)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            handler(for: dataTask.taskIdentifier)?.didReceive(data: data, task: dataTask)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            let handler = handlers.removeValue(forKey: task.taskIdentifier)
+            lock.unlock()
+            handler?.didComplete(error: error, task: task)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            guard let handler = handler(for: task.taskIdentifier) else { completionHandler(nil); return }
+            handler.willRedirect(task: task, completionHandler: completionHandler)
+        }
+    }
+
+    private let multiplexer = Multiplexer()
+    private let session: URLSession
+
+    init(configuration: URLSessionConfiguration, requestTimeout: TimeInterval, resourceTimeout: TimeInterval) {
+        let copy = configuration.copy() as! URLSessionConfiguration
+        copy.timeoutIntervalForRequest = requestTimeout
+        copy.timeoutIntervalForResource = resourceTimeout
+        copy.httpCookieStorage = nil
+        copy.httpShouldSetCookies = false
+        copy.urlCache = nil
+        copy.urlCredentialStorage = nil
+        session = URLSession(configuration: copy, delegate: multiplexer, delegateQueue: nil)
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
+    }
+
+    func startTask(for request: URLRequest, handler: any PooledHTTPTaskHandler) -> URLSessionDataTask {
+        let task = session.dataTask(with: request)
+        multiplexer.register(handler, for: task.taskIdentifier)
+        task.resume()
+        return task
+    }
+
+    func detach(_ task: URLSessionDataTask?) {
+        guard let task else { return }
+        multiplexer.unregister(task.taskIdentifier)
+        task.cancel()
+    }
+}
+
+/// Enforces redirect blocking and streaming byte caps on top of a pooled session.
+final class BoundedHTTPReader: NSObject, PooledHTTPTaskHandler, @unchecked Sendable {
+    private let pool: HTTPSessionPool
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Data, Error>?
-    private var session: URLSession?
     private var task: URLSessionDataTask?
     private var buffer = Data()
     private var cancelled = false
     private var oauthRequest = false
     private var responseStatus = 200
-    init(configuration: URLSessionConfiguration) { self.configuration = configuration.copy() as! URLSessionConfiguration }
+
+    init(pool: HTTPSessionPool) {
+        self.pool = pool
+    }
+
+    convenience init(configuration: URLSessionConfiguration) {
+        self.init(pool: HTTPSessionPool(configuration: configuration, requestTimeout: 15, resourceTimeout: 15))
+    }
 
     func read(_ request: URLRequest) async throws -> Data {
         try await withTaskCancellationHandler {
@@ -172,74 +286,85 @@ final class BoundedHTTPReader: NSObject, URLSessionDataDelegate, @unchecked Send
                 if cancelled { lock.unlock(); continuation.resume(throwing: ProviderError.unavailable); return }
                 self.continuation = continuation
                 oauthRequest = request.httpMethod == "POST" && ["auth.openai.com", "console.anthropic.com"].contains(request.url?.host ?? "")
-                configuration.timeoutIntervalForRequest = 15
-                configuration.timeoutIntervalForResource = 15
-                configuration.httpCookieStorage = nil
-                configuration.urlCache = nil
-                configuration.urlCredentialStorage = nil
-                let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-                self.session = session
-                let task = session.dataTask(with: request)
+                let task = pool.startTask(for: request, handler: self)
                 self.task = task
                 lock.unlock()
-                task.resume()
             }
         } onCancel: { self.cancel() }
     }
+
     static func retryAfter(_ response: HTTPURLResponse, now: Date = Date()) -> TimeInterval? {
         guard let raw = response.value(forHTTPHeaderField: "Retry-After"), raw.utf8.count <= 128 else { return nil }
         if let seconds = TimeInterval(raw), seconds.isFinite, seconds >= 0 { return seconds }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        return formatter.date(from: raw).map { max(0, $0.timeIntervalSince(now)) }
+        ProviderClient.retryAfterLock.lock()
+        let parsed = ProviderClient.retryAfterFormatter.date(from: raw)
+        ProviderClient.retryAfterLock.unlock()
+        return parsed.map { max(0, $0.timeIntervalSince(now)) }
     }
 
     private func cancel() {
         lock.lock(); cancelled = true; lock.unlock()
-        finish(.failure(ProviderError.unavailable))
+        finish(.failure(ProviderError.unavailable), abortTask: true)
     }
-    private func finish(_ result: Result<Data, Error>) {
+
+    private func finish(_ result: Result<Data, Error>, abortTask: Bool) {
         lock.lock()
         guard let continuation else { lock.unlock(); return }
         self.continuation = nil
-        let session = self.session
-        self.session = nil
+        let activeTask = self.task
+        self.task = nil
         buffer.removeAll(keepingCapacity: false)
         lock.unlock()
-        session?.invalidateAndCancel()
+        if abortTask { pool.detach(activeTask) }
         continuation.resume(with: result)
     }
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let response = response as? HTTPURLResponse else { completionHandler(.cancel); finish(.failure(ProviderError.invalidData)); return }
+
+    func didReceive(response: URLResponse, task: URLSessionDataTask, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let response = response as? HTTPURLResponse else {
+            completionHandler(.cancel); finish(.failure(ProviderError.invalidData), abortTask: true); return
+        }
+        lock.lock()
         responseStatus = response.statusCode
-        guard (200...299).contains(response.statusCode) || (oauthRequest && response.statusCode == 400) else {
+        let isOAuth = oauthRequest
+        lock.unlock()
+        guard (200...299).contains(response.statusCode) || (isOAuth && response.statusCode == 400) else {
             completionHandler(.cancel)
-            finish(.failure(response.statusCode == 401 ? ProviderError.unauthorized : response.statusCode == 403 ? ProviderError.needsAuth : response.statusCode == 429 || response.statusCode >= 500 ? ProviderError.rateLimited(retryAfter: Self.retryAfter(response)) : ProviderError.unavailable))
+            finish(.failure(response.statusCode == 401 ? ProviderError.unauthorized : response.statusCode == 403 ? ProviderError.needsAuth : response.statusCode == 429 || response.statusCode >= 500 ? ProviderError.rateLimited(retryAfter: Self.retryAfter(response)) : ProviderError.unavailable), abortTask: true)
             return
         }
-        guard response.expectedContentLength <= ProviderClient.maximumBytes else { completionHandler(.cancel); finish(.failure(ProviderError.invalidData)); return }
+        guard response.expectedContentLength <= ProviderClient.maximumBytes else {
+            completionHandler(.cancel); finish(.failure(ProviderError.invalidData), abortTask: true); return
+        }
         completionHandler(.allow)
     }
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+
+    func didReceive(data: Data, task: URLSessionDataTask) {
         lock.lock()
         guard continuation != nil else { lock.unlock(); return }
-        guard buffer.count + data.count <= ProviderClient.maximumBytes else { lock.unlock(); finish(.failure(ProviderError.invalidData)); return }
+        guard buffer.count + data.count <= ProviderClient.maximumBytes else {
+            lock.unlock()
+            finish(.failure(ProviderError.invalidData), abortTask: true)
+            return
+        }
         buffer.append(data)
         lock.unlock()
     }
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock(); let data = buffer; lock.unlock()
-        guard error == nil else { finish(.failure(ProviderError.unavailable)); return }
-        if responseStatus == 400 {
+
+    func didComplete(error: Error?, task: URLSessionTask) {
+        lock.lock()
+        let data = buffer
+        let status = responseStatus
+        lock.unlock()
+        guard error == nil else { finish(.failure(ProviderError.unavailable), abortTask: false); return }
+        if status == 400 {
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            finish(.failure(object?["error"] as? String == "invalid_grant" ? ProviderError.needsAuth : ProviderError.unavailable))
-        } else { finish(.success(data)) }
+            finish(.failure(object?["error"] as? String == "invalid_grant" ? ProviderError.needsAuth : ProviderError.unavailable), abortTask: false)
+        } else { finish(.success(data), abortTask: false) }
     }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+
+    func willRedirect(task: URLSessionTask, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
-        finish(.failure(ProviderError.invalidConfiguration))
+        finish(.failure(ProviderError.invalidConfiguration), abortTask: true)
     }
 }
 
@@ -272,7 +397,8 @@ final class GrokBillingReader: @unchecked Sendable {
                 process.terminationHandler = { [weak self] _ in self?.finish(.failure(ProviderError.unavailable)) }
                 do {
                     try process.run()
-                    send(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientCapabilities": [:], "clientInfo": ["name": "TokenBar", "version": "0.1"]]])
+                    let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0"
+                    send(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientCapabilities": [:], "clientInfo": ["name": "TokenBar", "version": version]]])
                     DispatchQueue.global().asyncAfter(deadline: .now() + 20) { [weak self] in self?.finish(.failure(ProviderError.unavailable)) }
                 } catch { finish(.failure(ProviderError.unavailable)) }
                 lock.unlock()

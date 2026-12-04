@@ -45,25 +45,17 @@ struct TokenBarWidgetProvider: TimelineProvider {
 
 enum TokenBarWidgetTimeline {
     static func dates(snapshot: TokenBarWidgetSnapshot, after now: Date, before nextRead: Date) -> [Date] {
-        // Display freshness and ranking retention are independent. Queue the
-        // exact one-hour ranking deadlines even beyond the next requested read:
-        // WidgetKit may delay that read, but can still apply this saved entry.
-        // Each account contributes at most one ranking deadline, not an hour of
-        // minute ticks. Live urgency keeps its original fresh-only cadence.
+        // Schedule only exact semantic transition instants (freshness expiry,
+        // urgency threshold crossings, ranking grace expiry, and card expiry).
+        // Nothing in TokenBarWidgetView renders relative elapsed minutes, so
+        // synthetic 60-second ticks only waste WidgetKit CPU.
         let liveAccounts = snapshot.accounts.filter { $0.freshnessLevel(at: now) == .fresh }
         let freshness = liveAccounts.compactMap(\.freshUntil).filter { $0 > now && $0 < nextRead }
         let urgency = snapshot.urgencyBoundaryDates(after: now, before: nextRead)
         let ranking = snapshot.accounts.filter { $0.isWithinRankingGrace(at: now) }
             .compactMap(\.rankingExpiresAt).filter { $0 > now }
         let cardExpirations = snapshot.resetCardBoundaryDates(after: now)
-        var dates = Set([now] + freshness + urgency + ranking + cardExpirations)
-        let lastFresh = min(nextRead, liveAccounts.compactMap(\.freshUntil).max() ?? now)
-        var tick = Date(timeIntervalSince1970: (floor(now.timeIntervalSince1970 / 60) + 1) * 60)
-        while tick < lastFresh {
-            dates.insert(tick)
-            tick = tick.addingTimeInterval(60)
-        }
-        return dates.sorted()
+        return Set([now] + freshness + urgency + ranking + cardExpirations).sorted()
     }
 }
 

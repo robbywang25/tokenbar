@@ -216,23 +216,26 @@ struct TokenBarWidgetView: View {
         guard let date else { return "—" }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .autoupdatingCurrent
-        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: entry.date)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar
-        formatter.timeZone = .autoupdatingCurrent
-        formatter.dateFormat = sameYear ? "M/d HH:mm" : "yyyy/M/d HH:mm"
-        return formatter.string(from: date)
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let nowYear = calendar.component(.year, from: entry.date)
+        let month = parts.month ?? 1
+        let day = parts.day ?? 1
+        let hour = parts.hour ?? 0
+        let minute = parts.minute ?? 0
+        if parts.year == nowYear {
+            return String(format: "%d/%d %02d:%02d", month, day, hour, minute)
+        }
+        return String(format: "%04d/%d/%d %02d:%02d", parts.year ?? nowYear, month, day, hour, minute)
     }
 
     private func resetAccessibility(_ metric: TokenBarWidgetMetric, account: TokenBarWidgetAccount) -> String {
         guard let date = metric.resetsAt else { return metric.label + "，重置时间未知" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = .autoupdatingCurrent
-        formatter.dateFormat = "yyyy年M月d日 HH:mm zzzz"
-        let value = account.freshnessLevel(at: entry.date).formattedValue(formatter.string(from: date), observedAt: account.observedAt)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let tzName = calendar.timeZone.localizedName(for: .standard, locale: Locale(identifier: "zh_CN")) ?? calendar.timeZone.identifier
+        let formatted = String(format: "%04d年%d月%d日 %02d:%02d %@", parts.year ?? 2026, parts.month ?? 1, parts.day ?? 1, parts.hour ?? 0, parts.minute ?? 0, tzName)
+        let value = account.freshnessLevel(at: entry.date).formattedValue(formatted, observedAt: account.observedAt)
         return metric.label + "，重置时间 " + value
     }
 

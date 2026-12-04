@@ -4,9 +4,13 @@ import SwiftUI
 struct GodAccountView: View {
     @ObservedObject var cloud: GodWorkspace
     @ObservedObject var authentication: GodAuthentication
-    @State private var origin = ""
+    @State private var origin: String
     @State private var configurationError: String?
-    init(cloud: GodWorkspace) { self.cloud = cloud; self.authentication = cloud.authentication }
+    init(cloud: GodWorkspace) {
+        self.cloud = cloud
+        self.authentication = cloud.authentication
+        self._origin = State(initialValue: cloud.authentication.connection?.origin ?? GodConnection.defaultOrigin)
+    }
     var body: some View {
         let generation = cloud.store.profileGeneration
         VStack(alignment: .leading, spacing: 9) {
@@ -59,14 +63,26 @@ struct GodAccountView: View {
                     Spacer(); Button("取消") { authentication.cancelSignIn() }
                 }
             } else if authentication.user == nil {
-                if authentication.connection == nil {
-                    TextField("工作台 HTTPS 地址", text: $origin).textFieldStyle(.roundedBorder)
+                HStack(spacing: 6) {
+                    TextField("工作台 HTTPS 地址", text: $origin)
+                        .textFieldStyle(.roundedBorder)
                         .accessibilityLabel("God 工作台地址")
+                    if authentication.connection != nil || origin.trimmingCharacters(in: .whitespacesAndNewlines) != GodConnection.defaultOrigin {
+                        Button("重置") {
+                            try? authentication.clearConnection()
+                            origin = GodConnection.defaultOrigin
+                            configurationError = nil
+                        }
+                        .buttonStyle(.link).font(.caption)
+                        .help("恢复默认工作台地址并清除未完成的配置")
+                    }
                 }
                 Button {
                     do {
-                        if authentication.connection == nil { try authentication.configure(origin) }
-                        configurationError = nil; authentication.signIn()
+                        try authentication.configure(origin)
+                        origin = authentication.connection?.origin ?? origin
+                        configurationError = nil
+                        authentication.signIn()
                     } catch { configurationError = (error as? GodError ?? .invalidResponse).localizedDescription }
                 } label: { Label("使用 God Passkey 登录", systemImage: "person.badge.key.fill") }
                 .buttonStyle(.borderedProminent)
@@ -74,6 +90,9 @@ struct GodAccountView: View {
             if let message = configurationError ?? authentication.message ?? cloud.syncMessage {
                 Text(message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+        }
+        .onChange(of: authentication.connection?.origin) { _, saved in
+            if let saved, !saved.isEmpty { origin = saved }
         }
     }
 }
@@ -86,8 +105,11 @@ struct GodAccountView: View {
 @MainActor
 final class DashboardPanelState: ObservableObject {
     @Published var isVisible = false
+    @Published var isPinned = false
+    @Published var availableScreenSize: CGSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
     var section: DashboardSection = .accounts
     var expandedAccounts: Set<UUID> = []
+    var onOpenStandaloneWindow: ((DashboardSection) -> Void)?
 }
 
 struct GodDashboardRoot: View {
@@ -98,7 +120,7 @@ struct GodDashboardRoot: View {
         if panel.isVisible {
             DashboardView(store: cloud.store, cloud: cloud, panel: panel, onPanelSizeChange: onPanelSizeChange)
         } else {
-            let size = panel.section.panelSize()
+            let size = panel.section.panelSize(available: panel.availableScreenSize)
             Color.clear.frame(width: size.width, height: size.height)
         }
     }

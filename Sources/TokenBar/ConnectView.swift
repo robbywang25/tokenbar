@@ -20,6 +20,7 @@ struct ConnectView: View {
     init(store: AppStore) {
         self.store = store
         self.generation = store.profileGeneration
+        self._location = State(initialValue: ProviderKind.codex.defaultPath)
     }
 
     var body: some View {
@@ -54,6 +55,23 @@ struct ConnectView: View {
                     Text(providerDescription)
                         .font(.subheadline).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    if provider != .snapshot {
+                        HStack(spacing: 8) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.caption).foregroundStyle(.tint)
+                            Text("已在本机登录客户端？")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("一键扫描接入") {
+                                Task { await autoConnectLocal() }
+                            }
+                            .buttonStyle(.link).font(.caption)
+                            .disabled(isConnecting)
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                    }
 
                     if provider == .claude {
                         Picker("接入方式", selection: $method) {
@@ -249,17 +267,47 @@ struct ConnectView: View {
         case .snapshot: method = .snapshotFile
         }
         clearSource()
+        switch provider {
+        case .codex, .grok: location = provider.defaultPath
+        case .claude: location = "Claude Code-credentials"
+        case .snapshot: location = ""
+        }
         sourceAccountID = ""
         serviceLabel = ""
         discoversAccounts = false
     }
 
     private func clearSource() {
-        location = ""
+        if method == .keychain && provider == .claude {
+            location = "Claude Code-credentials"
+        } else if method == .localFile && (provider == .codex || provider == .claude) {
+            location = provider.defaultPath
+        } else if method == .grokCLI {
+            location = ProviderKind.grok.defaultPath
+        } else {
+            location = ""
+        }
         secret = ""
         sshHost = ""
         sshUseSudo = false
         errorMessage = nil
+    }
+
+    @MainActor
+    private func autoConnectLocal() async {
+        guard store.profileGeneration == generation, !store.isStopped else { return }
+        isConnecting = true
+        errorMessage = nil
+        let before = Set(store.accounts.map(\.id))
+        await store.connectLocalAccounts()
+        guard store.profileGeneration == generation, !store.isStopped else { return }
+        isConnecting = false
+        let added = Set(store.accounts.map(\.id)).subtracting(before)
+        if !added.isEmpty {
+            dismiss()
+        } else {
+            errorMessage = "未发现尚未接入的本机 Codex / Claude / Grok 登录凭据。"
+        }
     }
 
     private func chooseFile() {

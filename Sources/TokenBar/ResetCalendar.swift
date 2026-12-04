@@ -33,12 +33,8 @@ struct ResetCalendarEvent: Identifiable, Equatable {
     var freshnessLevel: FreshnessLevel = .fresh
 
     func resetTime(calendar: Calendar) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "HH:mm"
-        let value = formatter.string(from: resetsAt)
+        let parts = calendar.dateComponents([.hour, .minute], from: resetsAt)
+        let value = String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
         // A remembered reset remains an observed date even without a legacy sample time.
         return status != .expired && freshnessLevel == .stale ? "~" + value : value
     }
@@ -149,5 +145,30 @@ enum ResetCalendarDates {
 
     static func movingMonth(_ date: Date, by amount: Int, calendar: Calendar) -> Date {
         calendar.date(byAdding: .month, value: amount, to: date) ?? date
+    }
+}
+
+enum ResetTimeZoneCatalog {
+    struct Option: Identifiable {
+        let id: String
+        let title: String
+    }
+
+    static let options: [Option] = [
+        Option(id: "local", title: "本机时间"),
+        Option(id: "UTC", title: "UTC"),
+        Option(id: "Asia/Shanghai", title: "北京时间"),
+        Option(id: "Asia/Singapore", title: "新加坡时间"),
+        Option(id: "Asia/Tokyo", title: "东京时间"),
+        Option(id: "Europe/London", title: "伦敦时间"),
+        Option(id: "America/New_York", title: "纽约时间"),
+        Option(id: "America/Los_Angeles", title: "洛杉矶时间"),
+        Option(id: "Pacific/Auckland", title: "奥克兰时间")
+    ]
+
+    static func displayTitle(for identifier: String) -> String {
+        if let match = options.first(where: { $0.id == identifier }) { return match.title }
+        let zone = TimeZone(identifier: identifier) ?? .autoupdatingCurrent
+        return zone.localizedName(for: .shortGeneric, locale: Locale(identifier: "zh_CN")) ?? zone.identifier
     }
 }

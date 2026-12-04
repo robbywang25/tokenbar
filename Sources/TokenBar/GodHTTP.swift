@@ -22,9 +22,16 @@ struct GodHTTPResponse: Sendable {
 }
 
 struct GodHTTP: @unchecked Sendable {
-    var configuration: URLSessionConfiguration = .ephemeral
+    let configuration: URLSessionConfiguration
+    private let pool: HTTPSessionPool
+
+    init(configuration: URLSessionConfiguration = .ephemeral) {
+        self.configuration = configuration
+        self.pool = HTTPSessionPool(configuration: configuration, requestTimeout: 20, resourceTimeout: 30)
+    }
+
     func send(_ request: URLRequest, limit: Int = 2 * 1024 * 1024) async throws -> GodHTTPResponse {
-        try await GodHTTPRequest(configuration: configuration, limit: limit).run(request)
+        try await GodHTTPRequest(pool: pool, limit: limit).run(request)
     }
     static func form(_ values: [String: String]) -> Data {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
@@ -43,64 +50,61 @@ struct GodHTTP: @unchecked Sendable {
     }
 }
 
-/// Data delegates keep large history documents off the main actor, bounded
-/// before allocation completes. Neither redirects nor cookies carry authority.
-private final class GodHTTPRequest: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let configuration: URLSessionConfiguration
+/// Pooled task handlers keep large history documents off the main actor, bounded
+/// before allocation completes, while reusing TLS/HTTP2 connections across polls.
+private final class GodHTTPRequest: NSObject, PooledHTTPTaskHandler, @unchecked Sendable {
+    private let pool: HTTPSessionPool
     private let limit: Int
     private let lock = NSLock()
     private var continuation: CheckedContinuation<GodHTTPResponse, Error>?
-    private var session: URLSession?
+    private var task: URLSessionDataTask?
     private var data = Data()
     private var status = 0
     private var retryAt: Date?
     private var cancelled = false
-    init(configuration: URLSessionConfiguration, limit: Int) { self.configuration = configuration; self.limit = limit }
+    init(pool: HTTPSessionPool, limit: Int) { self.pool = pool; self.limit = limit }
     func run(_ request: URLRequest) async throws -> GodHTTPResponse {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
                 if cancelled { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
                 self.continuation = continuation
-                let config = configuration.copy() as! URLSessionConfiguration
-                config.httpCookieStorage = nil; config.httpShouldSetCookies = false; config.urlCache = nil
-                config.timeoutIntervalForRequest = 20; config.timeoutIntervalForResource = 30
-                let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-                self.session = session
-                let task = session.dataTask(with: request)
-                lock.unlock(); task.resume()
+                self.task = pool.startTask(for: request, handler: self)
+                lock.unlock()
             }
         } onCancel: {
             self.lock.lock(); self.cancelled = true; self.lock.unlock()
-            self.finish(.failure(CancellationError()))
+            self.finish(.failure(CancellationError()), abortTask: true)
         }
     }
-    private func finish(_ result: Result<GodHTTPResponse, Error>) {
+    private func finish(_ result: Result<GodHTTPResponse, Error>, abortTask: Bool) {
         lock.lock()
         guard let pending = continuation else { lock.unlock(); return }
-        continuation = nil; let oldSession = session; session = nil; data = Data()
-        lock.unlock(); oldSession?.invalidateAndCancel(); pending.resume(with: result)
+        continuation = nil; let activeTask = task; task = nil; data = Data()
+        lock.unlock()
+        if abortTask { pool.detach(activeTask) }
+        pending.resume(with: result)
     }
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+    func didReceive(response: URLResponse, task: URLSessionDataTask, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let http = response as? HTTPURLResponse, http.expectedContentLength <= limit,
               http.mimeType == "application/json" || (http.expectedContentLength == 0 && (200...299).contains(http.statusCode)) else {
-            completionHandler(.cancel); finish(.failure(GodError.invalidResponse)); return
+            completionHandler(.cancel); finish(.failure(GodError.invalidResponse), abortTask: true); return
         }
         let receivedAt = Date()
         let deadline = BoundedHTTPReader.retryAfter(http, now: receivedAt).map { receivedAt.addingTimeInterval($0) }
         lock.lock(); status = http.statusCode; retryAt = deadline; lock.unlock(); completionHandler(.allow)
     }
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+    func didReceive(data chunk: Data, task: URLSessionDataTask) {
         lock.lock()
         guard continuation != nil else { lock.unlock(); return }
-        guard data.count + chunk.count <= limit else { lock.unlock(); finish(.failure(GodError.invalidResponse)); return }
+        guard data.count + chunk.count <= limit else { lock.unlock(); finish(.failure(GodError.invalidResponse), abortTask: true); return }
         data.append(chunk); lock.unlock()
     }
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    func didComplete(error: Error?, task: URLSessionTask) {
         lock.lock(); let response = GodHTTPResponse(status: status, data: data, retryAt: retryAt); lock.unlock()
-        finish(error == nil ? .success(response) : .failure(GodError.unavailable))
+        finish(error == nil ? .success(response) : .failure(GodError.unavailable), abortTask: false)
     }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil); finish(.failure(GodError.invalidResponse))
+    func willRedirect(task: URLSessionTask, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil); finish(.failure(GodError.invalidResponse), abortTask: true)
     }
 }

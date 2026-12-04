@@ -11,36 +11,88 @@ final class RefreshScheduler {
     private var pendingHistoryOnly = true
     private var clock: Timer?
     private var poll: Timer?
-    private var wakeObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var running = false
+    private var pausedForSleep = false
     var activeTimerCount: Int { [clock, poll].compactMap { $0 }.filter(\.isValid).count }
 
     func start() {
         stop()
         running = true
+        pausedForSleep = false
         let generation = store.profileGeneration
-        clock = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+        startClock(generation: generation)
+        schedulePoll()
+        let center = NSWorkspace.shared.notificationCenter
+        let wakeNames: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ]
+        let sleepNames: [Notification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ]
+        for name in sleepNames {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
+                    self.pauseForIdle()
+                }
+            }
+            workspaceObservers.append(token)
+        }
+        for name in wakeNames {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
+                    await self.resumeFromIdle()
+                }
+            }
+            workspaceObservers.append(token)
+        }
+    }
+
+    private func startClock(generation: Int) {
+        clock?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
                 self.store.now = Date()
             }
         }
-        schedulePoll()
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
-                await self.refresh(bypassBackoff: false)
-            }
+        timer.tolerance = 2.0
+        clock = timer
+    }
+
+    private func pauseForIdle() {
+        guard running, !pausedForSleep else { return }
+        pausedForSleep = true
+        poll?.invalidate(); poll = nil
+        clock?.invalidate(); clock = nil
+    }
+
+    private func resumeFromIdle() async {
+        guard running else { return }
+        if pausedForSleep {
+            pausedForSleep = false
+            startClock(generation: store.profileGeneration)
+            schedulePoll()
         }
+        await refresh(bypassBackoff: false)
     }
 
     func stop() {
         running = false
+        pausedForSleep = false
         pendingRefresh = false; pendingBypass = false; pendingHistoryOnly = true
         backoff = RefreshBackoff()
         poll?.invalidate(); poll = nil; clock?.invalidate(); clock = nil
-        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
-        wakeObserver = nil
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
     }
 
     init(store: AppStore) { self.store = store }
@@ -257,14 +309,16 @@ final class RefreshScheduler {
 
     func schedulePoll() {
         poll?.invalidate(); poll = nil
-        guard running, !store.isStopped else { return }
+        guard running, !pausedForSleep, !store.isStopped else { return }
         let generation = store.profileGeneration
-        poll = Timer.scheduledTimer(withTimeInterval: store.refreshSeconds, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: store.refreshSeconds, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
                 await self.refresh(bypassBackoff: false)
             }
         }
+        timer.tolerance = min(2.0, store.refreshSeconds * 0.15)
+        poll = timer
     }
 
 }

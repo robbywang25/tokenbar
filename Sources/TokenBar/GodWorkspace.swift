@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -26,6 +27,8 @@ final class GodWorkspace: ObservableObject {
     private var canonicalAccounts: [String: SyncJSON] = [:]
     private var sharedAccounts: [String: SyncJSON] = [:]
     private var syncTimer: Timer?
+    private var syncSleepObservers: [NSObjectProtocol] = []
+    private var syncPausedForSleep = false
     private var editTask: Task<Void, Never>?
     private static let godID = CloudQuotaSource.godID
     private static let sharedID = CloudQuotaSource.sharedID
@@ -70,7 +73,8 @@ final class GodWorkspace: ObservableObject {
                 try journal.remote.validate()
             } else { journal = GodSyncJournal() }
         } catch { journal = GodSyncJournal(); journalReadFailed = true }
-        syncTimer?.invalidate(); syncTimer = nil; editTask?.cancel(); editTask = nil
+        stopSyncSchedule()
+        editTask?.cancel(); editTask = nil
         profile = directory; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
         isSyncing = false; applying = false; lastSynced = nil; syncMessage = nil
         if journalReadFailed { syncMessage = "本机同步记录未能读取，原文件已保留。" }
@@ -92,13 +96,58 @@ final class GodWorkspace: ObservableObject {
         preparing = false
         await synchronize(seeds: seeds)
         if startTimers, run == epoch {
-            syncTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            startSyncSchedule(run: run)
+        }
+    }
+
+    private func startSyncSchedule(run: Int) {
+        stopSyncSchedule()
+        syncPausedForSleep = false
+        armSyncTimer(run: run)
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            syncSleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.epoch == run else { return }
+                    self.syncPausedForSleep = true
+                    self.syncTimer?.invalidate(); self.syncTimer = nil
+                }
+            })
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            syncSleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.epoch == run else { return }
+                    if self.syncPausedForSleep {
+                        self.syncPausedForSleep = false
+                        self.armSyncTimer(run: run)
+                    }
                     await self.synchronize()
                 }
+            })
+        }
+    }
+
+    private func armSyncTimer(run: Int) {
+        syncTimer?.invalidate()
+        guard !syncPausedForSleep else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.epoch == run else { return }
+                await self.synchronize()
             }
         }
+        timer.tolerance = 2.5
+        syncTimer = timer
+    }
+
+    private func stopSyncSchedule() {
+        syncPausedForSleep = false
+        syncTimer?.invalidate(); syncTimer = nil
+        for observer in syncSleepObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        syncSleepObservers.removeAll()
     }
 
     private struct MigrationBinding {
@@ -203,9 +252,17 @@ final class GodWorkspace: ObservableObject {
     }
     private func captureLocalEdits() {
         guard profile != nil, !journalReadFailed, !applying, !preparing, !store.isDemo else { return }
-        do { journal.capture(try localRecords(), switches: syncSwitches); try persistJournal() }
-        catch { syncMessage = GodError.storage.localizedDescription; return }
+        let previous = journal
+        do {
+            journal.capture(try localRecords(), switches: syncSwitches)
+            guard journal != previous else { return }
+            try persistJournal()
+        } catch { syncMessage = GodError.storage.localizedDescription; return }
         guard journal.initialized, !journal.pending.isEmpty else { return }
+        let hasImmediateIntent = !journal.enabledEdits.isEmpty || journal.pending.contains { key, value in
+            !key.hasPrefix("a:") || value == .null
+        }
+        guard hasImmediateIntent else { return }
         editTask?.cancel()
         editTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 1_000_000_000); try Task.checkCancellation(); self?.editTask = nil; await self?.synchronize() }
@@ -314,7 +371,7 @@ final class GodWorkspace: ObservableObject {
         try GodAuthentication.savePrivate(bytes, to: profile.appendingPathComponent("sync-journal.json"))
     }
     private func returnToLocal() {
-        epoch += 1; syncTimer?.invalidate(); syncTimer = nil; editTask?.cancel(); editTask = nil
+        epoch += 1; stopSyncSchedule(); editTask?.cancel(); editTask = nil
         profile = nil; journal = GodSyncJournal(); journalReadFailed = false; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
         isSyncing = false; preparing = false; applying = false; lastSynced = nil; syncMessage = nil; syncSwitches = true
         store.reloadProfile(StoreProfile(directory: base, defaults: localDefaults))
@@ -326,5 +383,5 @@ final class GodWorkspace: ObservableObject {
             }
         }
     }
-    func stop() { epoch += 1; store.stop(); syncTimer?.invalidate(); editTask?.cancel() }
+    func stop() { epoch += 1; store.stop(); stopSyncSchedule(); editTask?.cancel() }
 }

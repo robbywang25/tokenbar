@@ -17,7 +17,7 @@ struct ResetCalendarView: View {
         let eventsByDay = Dictionary(grouping: model.events) { calendar.startOfDay(for: $0.resetsAt) }
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(formatted(selectedDate, "yyyy 年 M 月")).font(.headline)
+                Text(monthTitle(selectedDate)).font(.headline)
                 Spacer()
                 Button { moveMonth(-1) } label: { Image(systemName: "chevron.left") }
                     .accessibilityLabel("上一个月").help("上一个月")
@@ -35,16 +35,13 @@ struct ResetCalendarView: View {
                 ))
                 Menu {
                     Picker("日历时区", selection: Binding(get: { store.calendarTimeZoneID }, set: { store.setCalendarTimeZone($0) })) {
-                        Text("本机时间").tag("local")
-                        Text("UTC").tag("UTC")
-                        Text("北京时间").tag("Asia/Shanghai")
-                        Text("新加坡时间").tag("Asia/Singapore")
-                        Text("奥克兰时间").tag("Pacific/Auckland")
-                        Text("洛杉矶时间").tag("America/Los_Angeles")
+                        ForEach(ResetTimeZoneCatalog.options) { option in
+                            Text(option.title).tag(option.id)
+                        }
                     }
                     .pickerStyle(.inline)
                 } label: {
-                    Text(timeZoneID == "local" ? "本机时间" : timeZoneLabel)
+                    Text(ResetTimeZoneCatalog.displayTitle(for: timeZoneID))
                         .font(.caption)
                 }
                 .menuStyle(.borderlessButton).fixedSize()
@@ -79,21 +76,24 @@ struct ResetCalendarView: View {
         }
     }
 
-    private var timeZoneLabel: String {
-        timeZone.localizedName(for: .shortGeneric, locale: Locale(identifier: "zh_CN")) ?? timeZone.identifier
-    }
-
     private func moveMonth(_ amount: Int) {
         selectedDate = ResetCalendarDates.movingMonth(selectedDate, by: amount, calendar: calendar)
     }
 
-    private func formatted(_ date: Date, _ pattern: String) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.timeZone = timeZone
-        formatter.dateFormat = pattern
-        return formatter.string(from: date)
+    private func monthTitle(_ date: Date) -> String {
+        let parts = calendar.dateComponents([.year, .month], from: date)
+        return "\(parts.year ?? 2026) 年 \(parts.month ?? 1) 月"
+    }
+
+    private func dayAccessibilityTitle(_ date: Date) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return "\(parts.year ?? 2026) 年 \(parts.month ?? 1) 月 \(parts.day ?? 1) 日"
+    }
+
+    private func eventHelpTimestamp(_ date: Date) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let abbr = timeZone.abbreviation(for: date) ?? timeZone.identifier
+        return String(format: "%04d-%02d-%02d %02d:%02d %@", parts.year ?? 2026, parts.month ?? 1, parts.day ?? 1, parts.hour ?? 0, parts.minute ?? 0, abbr)
     }
 
     private func dayCell(_ date: Date, events: [ResetCalendarEvent]) -> some View {
@@ -113,7 +113,7 @@ struct ResetCalendarView: View {
         .overlay(RoundedRectangle(cornerRadius: 6)
             .strokeBorder(today ? Color.accentColor.opacity(0.5) : Color.primary.opacity(0.08), lineWidth: 1))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(formatted(date, "yyyy 年 M 月 d 日") + (today ? "，今天" : ""))
+        .accessibilityLabel(dayAccessibilityTitle(date) + (today ? "，今天" : ""))
     }
 
     private func inlineEvent(_ event: ResetCalendarEvent) -> some View {
@@ -141,7 +141,7 @@ struct ResetCalendarView: View {
         .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
         .overlay(alignment: .leading) { RoundedRectangle(cornerRadius: 1).fill(color.opacity(0.7)).frame(width: 2) }
         .accessibilityElement(children: .combine)
-        .help([formatted(event.resetsAt, "yyyy-MM-dd HH:mm zzz"),
+        .help([eventHelpTimestamp(event.resetsAt),
                event.observationText(at: store.now, calendar: calendar)].compactMap { $0 }.joined(separator: " · "))
     }
 }

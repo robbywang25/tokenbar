@@ -153,6 +153,13 @@ final class StoreCloudSync {
         guard let source = store.snapshotSources.first(where: { $0.id == sourceID }) else { throw GodError.invalidResponse }
         guard source.discoversAccounts || store.accounts.contains(where: { $0.snapshotSourceID == sourceID && $0.enabled }) else { return }
         let catalog = try SnapshotCatalog.parse(data, source: SnapshotSource.locationKey(source.connection), at: Date())
+        try importCloudCatalog(catalog, sourceID: sourceID)
+    }
+
+    func importCloudCatalog(_ catalog: SnapshotCatalog, sourceID: UUID) throws {
+        try store.requireWritableAccounts()
+        guard let source = store.snapshotSources.first(where: { $0.id == sourceID }) else { throw GodError.invalidResponse }
+        guard source.discoversAccounts || store.accounts.contains(where: { $0.snapshotSourceID == sourceID && $0.enabled }) else { return }
         let owned = store.accounts.filter { $0.snapshotSourceID == sourceID }
         let existing = Set(owned.map(\.sourceAccountID))
         let added = catalog.entries.filter { source.discoversAccounts && $0.shouldDiscover && !source.excludedAccountIDs.contains($0.id) }.map(\.id)

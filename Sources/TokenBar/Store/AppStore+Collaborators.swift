@@ -67,6 +67,7 @@ extension AppStore {
     func applyCloudRecords(_ records: [String: SyncJSON], switches: Bool) throws { try storeCloudSync.applyCloudRecords(records, switches: switches) }
     func promoteSyncedGodAccounts(_ known: Set<String>, source: AccountConfig) throws { try storeCloudSync.promoteSyncedGodAccounts(known, source: source) }
     func importCloudSnapshot(_ data: Data, sourceID: UUID) throws { try storeCloudSync.importCloudSnapshot(data, sourceID: sourceID) }
+    func importCloudCatalog(_ catalog: SnapshotCatalog, sourceID: UUID) throws { try storeCloudSync.importCloudCatalog(catalog, sourceID: sourceID) }
     func updateInsightPreferences(_ value: QuotaInsightPreferences) { storeInsights.updateInsightPreferences(value) }
     func toggleFavorite(_ account: AccountConfig) { storeInsights.toggleFavorite(account) }
     var visibleInsightEvents: [QuotaInsightEvent] { storeInsights.visibleInsightEvents }

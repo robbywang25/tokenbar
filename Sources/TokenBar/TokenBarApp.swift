@@ -33,9 +33,11 @@ enum TokenBarMain {
 }
 
 @MainActor
-final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
+    private var standaloneWindow: NSWindow?
+    private let standalonePanel = DashboardPanelState()
     private let cloud = GodWorkspace()
     private var store: AppStore { cloud.store }
     private var observation: AnyCancellable?
@@ -45,6 +47,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     private var policyObservation: AnyCancellable?
     private var popoverPolicy = PopoverPolicy(signingInWithCode: false, fileExporterPresented: false)
     private var statusInteraction = StatusItemInteraction()
+    private var installedStatusState: (segments: [MenuBarTitle.Segment], accessibilityTitle: String, toolTip: String)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -59,22 +62,39 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.setAccessibilityIdentifier("tokenbar.status")
         }
+        panel.onOpenStandaloneWindow = { [weak self] section in
+            self?.openStandaloneWindow(section: section)
+        }
+        expiryNotice.onSelect = { [weak self] in
+            guard let self else { return }
+            if let window = self.standaloneWindow, window.isVisible {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+            } else if !self.popover.isShown {
+                self.togglePopover()
+            }
+        }
         popover.delegate = self
         popover.animates = true
-        setPopoverSize(panel.section.panelSize())
+        updateAvailableScreenSize()
+        setPopoverSize(panel.section.panelSize(available: panel.availableScreenSize))
         popover.contentViewController = NSHostingController(rootView: GodDashboardRoot(cloud: cloud, panel: panel) { [weak self] size in
             self?.setPopoverSize(size)
         })
-        policyObservation = Publishers.CombineLatest3(cloud.authentication.$isSigningIn, cloud.authentication.$userCode,
-                                                       store.$isPresentingFileExporter)
-            .map { signingIn, code, exporting in
-                PopoverPolicy(signingInWithCode: signingIn && !(code ?? "").isEmpty, fileExporterPresented: exporting)
-            }
-            .removeDuplicates()
-            .sink { [weak self] policy in
-                self?.popoverPolicy = policy
-                self?.popover.behavior = policy.dismissesOnFocusLoss ? .transient : .applicationDefined
-            }
+        policyObservation = Publishers.CombineLatest4(
+            cloud.authentication.$isSigningIn,
+            cloud.authentication.$userCode,
+            store.$isPresentingFileExporter,
+            panel.$isPinned
+        )
+        .map { signingIn, code, exporting, pinned in
+            PopoverPolicy(signingInWithCode: signingIn && !(code ?? "").isEmpty, fileExporterPresented: exporting, pinned: pinned)
+        }
+        .removeDuplicates()
+        .sink { [weak self] policy in
+            self?.popoverPolicy = policy
+            self?.popover.behavior = policy.dismissesOnFocusLoss ? .transient : .applicationDefined
+        }
         observeStore(store)
         Task {
             if CommandLine.arguments.contains("--demo") { store.loadDemo() }
@@ -87,16 +107,36 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     private func observeStore(_ store: AppStore) {
         store.onWidgetSnapshotChange = { [weak self] snapshot in self?.widgetPublisher.submit(snapshot) }
         store.publishWidgetSnapshot()
-        if let button = statusItem.button { store.menuBarTitle.install(on: button, accessibilityTitle: store.menuTitle) }
-        statusItem.button?.toolTip = store.menuTooltip
+        refreshStatusItemIfNeeded()
         observation = store.objectWillChange
             .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
             .sink { [weak self] in
                 guard let self else { return }
-                if let button = self.statusItem.button { self.store.menuBarTitle.install(on: button, accessibilityTitle: self.store.menuTitle) }
-                self.statusItem.button?.toolTip = self.store.menuTooltip
+                self.refreshStatusItemIfNeeded()
                 self.showExpiryNoticeIfNeeded()
             }
+    }
+
+    private func refreshStatusItemIfNeeded() {
+        guard let button = statusItem.button else { return }
+        let snapshot = store.menuBarPresenter.statusItemSnapshot()
+        if installedStatusState?.segments != snapshot.title.segments ||
+            installedStatusState?.accessibilityTitle != snapshot.accessibilityTitle {
+            snapshot.title.install(on: button, accessibilityTitle: snapshot.accessibilityTitle)
+        }
+        if installedStatusState?.toolTip != snapshot.toolTip {
+            button.toolTip = snapshot.toolTip
+        }
+        installedStatusState = (snapshot.title.segments, snapshot.accessibilityTitle, snapshot.toolTip)
+    }
+
+    private func updateAvailableScreenSize() {
+        let size = statusItem.button?.window?.screen?.visibleFrame.size
+            ?? NSScreen.main?.visibleFrame.size
+            ?? CGSize(width: 1440, height: 900)
+        if panel.availableScreenSize != size {
+            panel.availableScreenSize = size
+        }
     }
 
     private struct PresetMenuChoice {
@@ -122,16 +162,78 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             menu.addItem(item)
         }
         if !store.menuPresets.isEmpty { menu.addItem(.separator()) }
+        let openWindow = NSMenuItem(title: "在独立窗口打开", action: #selector(openStandaloneFromMenu), keyEquivalent: "")
+        openWindow.target = self
+        menu.addItem(openWindow)
+        menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出 TokenBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         menu.addItem(quit)
         menu.popUp(positioning: nil, at: StatusItemInteraction.menuAnchor(in: button), in: button)
     }
 
+    @objc private func openStandaloneFromMenu() {
+        openStandaloneWindow(section: panel.section)
+    }
+
     @objc private func selectStatusPreset(_ sender: NSMenuItem) {
         guard let choice = sender.representedObject as? PresetMenuChoice,
               choice.generation == store.profileGeneration, !store.isStopped else { return }
         store.selectMenuPreset(id: choice.id)
+    }
+
+    func openStandaloneWindow(section: DashboardSection) {
+        if popover.isShown { popover.close() }
+        expiryNotice.dismissImmediately()
+        let screenFrame = statusItem.button?.window?.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        standalonePanel.availableScreenSize = screenFrame.size
+        standalonePanel.section = section
+        standalonePanel.expandedAccounts = panel.expandedAccounts
+        standalonePanel.isVisible = true
+
+        let desiredSize: NSSize = section == .accounts
+            ? NSSize(width: min(520, screenFrame.width - 40), height: min(720, screenFrame.height - 60))
+            : NSSize(width: min(1020, screenFrame.width - 40), height: min(820, screenFrame.height - 60))
+
+        if let existing = standaloneWindow {
+            existing.contentViewController = NSHostingController(
+                rootView: StandaloneDashboardWindowRoot(cloud: cloud, panel: standalonePanel)
+            )
+            existing.setContentSize(desiredSize)
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let origin = NSPoint(
+            x: screenFrame.midX - desiredSize.width / 2,
+            y: screenFrame.midY - desiredSize.height / 2
+        )
+        let window = NSWindow(
+            contentRect: NSRect(origin: origin, size: desiredSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "TokenBar"
+        window.minSize = NSSize(width: 440, height: 500)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.contentViewController = NSHostingController(
+            rootView: StandaloneDashboardWindowRoot(cloud: cloud, panel: standalonePanel)
+        )
+        standaloneWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === standaloneWindow else { return }
+        standalonePanel.isVisible = false
+        panel.section = standalonePanel.section
+        panel.expandedAccounts = standalonePanel.expandedAccounts
     }
 
     @objc private func togglePopover() {
@@ -141,9 +243,10 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             popover.close()
         } else {
             expiryNotice.dismissImmediately()
+            updateAvailableScreenSize()
             NSApp.activate(ignoringOtherApps: true)
             panel.isVisible = true
-            setPopoverSize(panel.section.panelSize())
+            setPopoverSize(panel.section.panelSize(available: panel.availableScreenSize))
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if let window = popover.contentViewController?.view.window {
                 window.makeKey()
@@ -164,8 +267,14 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     func application(_ application: NSApplication, open urls: [URL]) {
         guard urls.contains(where: { $0.scheme == "tokenbar" && $0.host == "dashboard" }),
               statusItem != nil else { return }
-        if !popover.isShown { togglePopover() }
-        else { NSApp.activate(ignoringOtherApps: true) }
+        if let window = standaloneWindow, window.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        } else if !popover.isShown {
+            togglePopover()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     func popoverShouldClose(_ popover: NSPopover) -> Bool {
@@ -185,7 +294,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 
     private func showExpiryNoticeIfNeeded() {
-        guard !popover.isShown, !expiryNotice.isVisible, store.passiveNoticesAllowed,
+        guard !popover.isShown, standaloneWindow?.isVisible != true, !expiryNotice.isVisible, store.passiveNoticesAllowed,
               let button = statusItem?.button, let window = button.window,
               let screen = window.screen else { return }
         let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
@@ -196,7 +305,33 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !popover.isShown { togglePopover() }
+        if let window = standaloneWindow, window.isVisible {
+            window.makeKeyAndOrderFront(nil)
+        } else if !popover.isShown {
+            togglePopover()
+        }
         return false
+    }
+}
+
+private struct StandaloneDashboardWindowRoot: View {
+    @ObservedObject var cloud: GodWorkspace
+    @ObservedObject var panel: DashboardPanelState
+
+    var body: some View {
+        if panel.isVisible {
+            GeometryReader { geometry in
+                DashboardView(
+                    store: cloud.store,
+                    cloud: cloud,
+                    panel: panel,
+                    initialSection: panel.section,
+                    fillsWindow: true
+                )
+                .frame(width: geometry.size.width, height: geometry.size.height)
+            }
+        } else {
+            Color.clear
+        }
     }
 }

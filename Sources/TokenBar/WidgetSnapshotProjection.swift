@@ -8,34 +8,34 @@ extension AppStore {
         guard !isDemo else { return nil }
         // Resolve the initial default once. Rebuilding the full metric catalog
         // for each window makes a 30-account projection unnecessarily quadratic.
+        let currentReadings = readings
         let selection = selectedMenuMetricIDs
         let selected = Set(availableMenuMetrics.filter { selection.contains($0.id) }.map(\.accountID))
         let eligible = orderedAccounts.filter { account in
             guard account.enabled else { return false }
-            let reading = readings[account.id]
+            let reading = currentReadings[account.id]
             let priority = reading?.widgetPriority ?? .normal
             return priority.isEligibleForWidget(unsubscribed: reading?.unsubscribed)
         }
         let prioritized = eligible.enumerated().sorted { first, second in
-            let leftPriority = (readings[first.element.id]?.widgetPriority ?? .normal).priorityRank
-            let rightPriority = (readings[second.element.id]?.widgetPriority ?? .normal).priorityRank
+            let leftPriority = (currentReadings[first.element.id]?.widgetPriority ?? .normal).priorityRank
+            let rightPriority = (currentReadings[second.element.id]?.widgetPriority ?? .normal).priorityRank
             if leftPriority != rightPriority { return leftPriority < rightPriority }
             let leftSelected = selected.contains(first.element.id), rightSelected = selected.contains(second.element.id)
             if leftSelected != rightSelected { return leftSelected && !rightSelected }
             return first.offset < second.offset
         }.map(\.element)
         let capped = Array(prioritized.prefix(TokenBarWidgetConstants.maximumDisplayedAccounts))
-        let chosen = Dictionary(grouping: capped) { (readings[$0.id]?.widgetPriority ?? .normal).priorityRank }
+        let chosen = Dictionary(grouping: capped) { (currentReadings[$0.id]?.widgetPriority ?? .normal).priorityRank }
             .sorted { $0.key < $1.key }
             .flatMap { AccountDisplayOrder.sorted($0.value, order: { $0.accountDisplayOrder }, stableID: { $0.orderingSourceID }) }
         let rows = chosen.map { account in
-            widgetAccount(account, at: date, selection: selection)
+            widgetAccount(account, reading: currentReadings[account.id], at: date, selection: selection)
         }
         return TokenBarWidgetSnapshot(generatedAt: date, accounts: rows)
     }
 
-    private func widgetAccount(_ account: AccountConfig, at date: Date, selection: Set<String>) -> TokenBarWidgetAccount {
-        let reading = readings[account.id]
+    private func widgetAccount(_ account: AccountConfig, reading: AccountReading?, at date: Date, selection: Set<String>) -> TokenBarWidgetAccount {
         let observed = reading?.lastSuccessAt.flatMap { value in
             Self.widgetDate(value) && value <= date.addingTimeInterval(FreshnessLevel.futureTolerance) ? value : nil
         }

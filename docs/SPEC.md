@@ -25,7 +25,7 @@
 
 ## 3. 采集、退避与刷新队列
 
-1. 默认轮询间隔为 10 秒，可选 15、30、60、120 秒，沿用已有合法偏好；全局时效时钟约每 15 秒更新，系统唤醒触发自动刷新。退出应用后停止轮询。
+1. 默认轮询间隔为 10 秒，可选 15、30、60、120 秒，沿用已有合法偏好；全局时效时钟约每 15 秒更新。屏幕休眠或会话切出期间暂停周期性轮询，唤醒或屏幕亮起时立即恢复并刷新；退出应用后停止轮询。
 2. 账号和共享来源分别记录内存健康状态，键绑定 UUID 与连接配置签名。普通失败按 20、40、80、160、320、600 秒指数退避；登录或等待客户端续期状态使用 600 秒。成功且无重试指示的 `connected`/`stale` 清除退避。健康状态不持久化。
 3. `Retry-After` 与来源 `retryAt` 会延长到至少指定期限，可超过 10 分钟；显式限流/重试指示即使附在旧读数上仍有效。HTTP `Retry-After` 支持秒数或 HTTP 日期，God 额度请求的 429/503 也传递该期限。
 4. 自动轮询和唤醒遵守退避；手动刷新可跳过临时延迟。`invalidConfiguration` 为永久配置错误，无重试期限，自动和手动均不重复尝试未改动连接；修改连接后使用新健康键，并保留原配置错误说明而非替换成倒计时。
@@ -43,7 +43,7 @@
 5. 菜单缓存仅保留有效可见百分比与点数，接受具有可信观测时刻的 `connected`/`stale` 读数。`invalid_data`、重复身份、`notConfigured`、`unsupported` 阻断回退；授权隔离也阻止显示。来源或已确认身份改变不沿用旧值。
 6. 菜单历史可跨重启保留，没有 Widget 的一小时排序期限；它不提供实时提醒或 Widget 当前额度。菜单选择与停用或暂时缺失账号的选择均保留在资料偏好中；是否显示只由当前可见指标决定。
 7. 菜单栏“组合”为 `{id: UUID, name: String, selection: [菜单指标 ID]}` 列表，无需重排。升级首次缺少组合文件时，在账号及缓存加载后，从当前有效菜单选择建立“工作”“生活”，启用“工作”；显式空选择照旧为空。已保存的空组合列表不再次初始化，允许零个组合。
-8. 弹窗顶部组合菜单切换并提供“管理组合…”（从当前选择新建、重命名、确认删除）；右击状态项列出组合、活动勾选与“退出 TokenBar”，左击继续开关弹窗。选择组合替换菜单选择；后续固定/取消指标不自动覆盖组合。当前选择与活动组合的选择集合不同则显示“工作 • 已修改”及“保存到工作”，一键覆盖。切换组合丢弃未保存编辑；删除活动组合保留当前选择并取消活动组合。
+8. 面板头部导航置顶，账号页下方提供组合菜单切换及“管理组合…”（支持新建、放弃未保存修改，以及无需切换直接重命名或确认删除任意组合）；右击状态项列出组合、活动勾选、“在独立窗口打开”与“退出 TokenBar”，左击继续开关弹窗。面板支持一键固定（失焦不收起）及独立可缩放窗口打开；尺寸按当前状态栏图标所在屏幕计算。选择组合替换菜单选择；后续固定/取消指标不自动覆盖组合。当前选择与活动组合的选择集合不同则显示“工作 • 已修改”及“保存到工作”，一键覆盖。切换组合丢弃未保存编辑；删除活动组合保留当前选择并取消活动组合。
 9. 组合及活动 ID 保存在各资料独立的 `menu-presets.json`（schema 1、最多 1 MiB、100 个组合、每组合 1950 项、名称最多 80 字），沿用有界读取、不跟随符号链接、0700/0600 及原子写入。损坏/超限/未知 schema 不重新初始化或覆盖，显示独立保存问题。缺失或停用账号的指标 ID 留在组合内，只隐藏显示，不清理。
 
 实现：`Store/MenuBarPresenter.swift`、`Store/BrandLogo.swift`、`Store/MenuPresets.swift`、`Store/MenuPresetsSync.swift`、`MenuReadingCache.swift`、`Resources/BrandLogos/README.md`。
@@ -64,7 +64,7 @@
 2. 小尺寸按紧急程度选账号：真实观测距今不足一小时的一层在前，无可信时刻的居中，满一小时的在后；同层按等级、日均需用、更早重置、原顺序。短暂过期时按真实观测时刻冻结排序参考，重读同一旧来源不延长宽限。实时标签仍须新鲜。
 3. 中、大尺寸按 `pinned → normal → low` 层级，再按供应商/账号显示顺序排列，不按紧急程度重新穿插供应商。
 4. 每账号最多 3 个展示指标，可用点数保留位置，不被三个窗口挤掉；重置卡独立显示，已知 0 保留，不占指标槽。各窗口显示自身重置日期时分，使用 Mac 当前时区；点数不借用窗口重置时间。
-5. 百分比条为十格，末格按比例填充；≥50% 绿色、20% 至不足 50% 橙色、不足 20% 红色，旧数据灰色、数值加 `~`，时间行显示统一“上次 HH:mm / 上次 M/d HH:mm”。0% 为空条，未知、不限量和点数不画条。
+5. 百分比条为十格，末格按比例填充；主界面与 Widget 统一采用 ≥50% 绿色、20% 至不足 50% 橙色、不足 20% 红色，旧数据灰色、数值加 `~`，时间行显示统一“上次 HH:mm / 上次 M/d HH:mm”。0% 为空条，未知、不限量和点数不画条。
 6. 主程序向 App Group 写最小快照，扩展不读凭据、不联网、不执行 SSH。快照上限 128 KiB，解码最多 30 个账号；时效截止取读取/来源/API 指标观测时间加 120 秒及可见窗口重置的最早边界。可选 `valueObservedAt` 保存最早真实观测时刻；旧 App Group 快照缺少它时回退既有 `observedAt`，schemaVersion 保持 1，不改变持久化读数。时间线处理时效、紧急度、排序宽限和重置卡到期；常规下次读快照请求为 15 分钟，实际由 WidgetKit 调度，采集新数据需要主程序运行。
 
 实现：`WidgetSnapshotProjection.swift`、`Shared/WidgetSnapshot.swift`、`Shared/WidgetQuotaProgress.swift`、`WidgetExtension/TokenBarWidget.swift`、`WidgetExtension/TokenBarWidgetView.swift`。
@@ -117,7 +117,7 @@
 3. God 额度与同步副本直接经内存 `CloudQuotaSource` 目录送入 store，不再写再读 relay 文件。保留 God/同步来源两个稳定 UUID 与旧连接签名。缺少 `cloud-sources.json` 时，通过有界、不跟随符号链接的读取导入旧 `god-quotas.json`、`synced-quotas.json` 和描述配置；成功后用独立云来源设置记录迁移，原文件与旧描述保留。导入不完整不写成功记录。
 4. 同步账号资料、最近读数原始时间、到期重置历史、刷新间隔及日历时区。凭据、SSH 主机、文件路径、系统登录项不上云；其他设备仅有同步副本的本地来源显示历史，需当地接入才能采集。授权明确拒绝会隔离 God 当前读数与趋势缓存，成功授权读取后恢复，不删除独立本机来源或历史档案。
 5. 开关同步默认开启，包含菜单选择、菜单组合及活动组合 ID、前缀、统一提醒与账号 `enabled`。组合列表与活动 ID 在同一个 `s:menuPresets` 记录提交，当前选择仍由既有 `s:menuQuotaSelection` 记录保存，以兼容旧客户端并保留未保存编辑；跨设备通过云端稳定账号键映射本机 UUID，尚未出现的账号引用有界保留并在可用时解析。旧云端没有该记录时保留本机迁移组合，关闭开关同步不上传或采用组合更改。每账号字段优先，同时兼容旧 `enabledAccounts`。独立记录启停编辑意图，单纯读数更新不会覆盖云端启停；待提交编辑跨重启保留。关闭开关同步时清除未发出的开关意图，后续本机开关不上传；重新开启先采用云端布局。此选择仅影响当前设备。
-6. 同步按记录提交本机变化，版本冲突合并重试，历史按身份代次去重；本机 journal 保留已见版本与未提交记录，旧 journal 仍可解码。关注/收件筛选等本机选择不随账号同步。
+6. 同步按记录提交本机变化，版本冲突合并重试，历史按身份代次去重；仅 `checkedAt` 推进而观测余额与开关未变的读数不触发冗余同步提交。本机 journal 保留已见版本与未提交记录，旧 journal 仍可解码。演示模式退出后保留当前云资料来源，关注/收件筛选等本机选择不随账号同步。
 
 实现：`GodWorkspace.swift`、`GodSyncModels.swift`、`Store/StoreProfile.swift`、`Store/StoreCloudSync.swift`、`Cloud/CloudQuotaSource.swift`、`AppStore.swift`。
 
@@ -131,7 +131,7 @@
 
 4. Recovery re-reads the official credential. A refresh token different from both the old and returned tokens wins, regardless of journal-cleanup failure. Metadata-only official edits are merged without discarding the returned grant. Single-flight refreshes use canonical location plus provider/section; a separate location queue serializes writers, and each section re-evaluates after a peer's write. Startup only retries journals and never invokes a token endpoint. `AppStore` starts this pass only with normal application timers, keeping isolated test stores free of real Keychain operations.
 
-5. Startup recovery only processes Claude/Codex credential locations owned by currently enabled accounts. Disabled accounts' recovery records remain untouched. Local or remote re-enabling retries recovery for the affected location before quota refresh.
+5. Startup recovery only processes Claude/Codex credential locations owned by currently enabled accounts. Disabled accounts' recovery records remain untouched; explicitly removing the last account referencing a credential location deletes its recovery record. Local or remote re-enabling retries recovery for the affected location before quota refresh.
 
 6. Residual races remain: the official clients expose no shared compare-and-swap, so an official write can still occur between the final file inode/mtime/bytes or Keychain-data comparison and replacement. The repository/docs establish no Claude lockfile contract, so TokenBar invents none. Preflight and the durable journal reduce loss but cannot guarantee persistence if Keychain becomes unavailable after the endpoint returns. TokenBar retains that response in memory and retries saving on subsequent reads; if the process is lost before a successful save, the durable prepared journal blocks another exchange and waits for the official client. Likewise a response lost in transit cannot be reconstructed. Recovery never logs tokens, payloads, account emails or credential paths.
 

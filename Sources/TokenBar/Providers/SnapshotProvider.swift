@@ -7,26 +7,28 @@ struct SnapshotProvider: QuotaProvider {
 
     func fetch(_ config: AccountConfig, range: QuotaHistoryRange) async throws -> AccountReading {
         let (data, source) = try await snapshotDocument(config)
-        let reading = try ProviderClient.parseSnapshot(data, sourceAccountID: config.sourceAccountID, source: source, at: client.now())
         let root = try ProviderClient.object(data)
+        let now = client.now()
+        let reading = try ProviderClient.parseSnapshot(object: root, sourceAccountID: config.sourceAccountID, source: source, at: now)
         let row = (root["accounts"] as? [[String: Any]])?.first(where: {
             config.sourceAccountID.isEmpty || ProviderClient.accountID($0) == config.sourceAccountID
         }) ?? root
         guard let id = ProviderClient.accountID(row) else { return reading }
         let selected = SnapshotCatalog(entries: [.init(id: id, serviceLabel: config.displayService, reading: reading)])
-        return try await rangedHistory(selected, config: config, data: data, source: source, range: range).entries[0].reading
+        return try await rangedHistory(selected, config: config, root: root, source: source, range: range).entries[0].reading
     }
 
     func fetchCatalog(_ config: AccountConfig, range: QuotaHistoryRange = .hour) async throws -> SnapshotCatalog {
         guard config.provider == .snapshot else { throw ProviderError.invalidConfiguration }
         let (data, source) = try await snapshotDocument(config)
-        let catalog = try SnapshotCatalog.parse(data, source: source, at: client.now())
-        return try await rangedHistory(catalog, config: config, data: data, source: source, range: range)
+        let root = try ProviderClient.object(data)
+        let catalog = try SnapshotCatalog.parse(object: root, source: source, at: client.now())
+        return try await rangedHistory(catalog, config: config, root: root, source: source, range: range)
     }
 
-    func rangedHistory(_ catalog: SnapshotCatalog, config: AccountConfig, data: Data, source: String,
+    func rangedHistory(_ catalog: SnapshotCatalog, config: AccountConfig, root: [String: Any], source: String,
                                range: QuotaHistoryRange) async throws -> SnapshotCatalog {
-        guard range != .hour, let root = try? ProviderClient.object(data),
+        guard range != .hour,
               (root["historyRange"] as? String ?? "1h") == "1h",
               (root["historyRanges"] as? [String])?.contains(range.rawValue) == true,
               [.snapshotFile, .snapshotSSH].contains(config.method) else { return catalog }
@@ -43,7 +45,7 @@ struct SnapshotProvider: QuotaProvider {
         }
         guard let (historyData, _) = try? await snapshotDocument(sibling),
               let historyRoot = try? ProviderClient.object(historyData), historyRoot["historyRange"] as? String == range.rawValue,
-              let history = try? SnapshotCatalog.parse(historyData, source: source, at: client.now()) else { return catalog }
+              let history = try? SnapshotCatalog.parse(object: historyRoot, source: source, at: client.now()) else { return catalog }
         return catalog.mergingHistory(history, range: range)
     }
 
@@ -79,7 +81,10 @@ struct SnapshotProvider: QuotaProvider {
 extension ProviderClient {
     /// Source timestamps survive parsing; reopening a stale file never refreshes its age.
     static func parseSnapshot(_ data: Data, sourceAccountID: String = "", source: String = "snapshot", at now: Date) throws -> AccountReading {
-        let root = try object(data)
+        try parseSnapshot(object: try object(data), sourceAccountID: sourceAccountID, source: source, at: now)
+    }
+
+    static func parseSnapshot(object root: [String: Any], sourceAccountID: String = "", source: String = "snapshot", at now: Date) throws -> AccountReading {
         if let version = root["schemaVersion"], number(version) != 1 { throw ProviderError.invalidData }
         let account: [String: Any]
         if let accounts = root["accounts"] as? [[String: Any]] {
@@ -91,6 +96,18 @@ extension ProviderClient {
             guard sourceAccountID.isEmpty || accountID(root) == sourceAccountID else { throw ProviderError.invalidConfiguration }
             account = root
         }
+        return try parseSnapshotRow(
+            account,
+            collectedAt: root["collectedAt"],
+            hasCollectedAt: root.keys.contains("collectedAt"),
+            sourceAccountID: sourceAccountID,
+            source: source,
+            at: now
+        )
+    }
+
+    static func parseSnapshotRow(_ account: [String: Any], collectedAt: Any?, hasCollectedAt: Bool,
+                                 sourceAccountID: String = "", source: String = "snapshot", at now: Date) throws -> AccountReading {
         let statuses: [String: ReadingStatus] = ["connected": .connected, "stale": .stale, "needsAuth": .needsAuth, "needs_auth": .needsAuth, "unavailable": .unavailable, "notConfigured": .notConfigured, "not_configured": .notConfigured, "unsupported": .unsupported]
         guard let rawStatus = account["status"] as? String, let status = statuses[rawStatus] else { throw ProviderError.invalidData }
         let rawObserved = account["lastSuccessAt"]
@@ -98,7 +115,8 @@ extension ProviderClient {
         // Only absent/null success times may fall back to a document timestamp.
         // An explicitly malformed timestamp cannot turn an untrusted balance fresh.
         if let rawObserved, !(rawObserved is NSNull), observed == nil { throw ProviderError.invalidData }
-        let checked = date(account["checkedAt"]) ?? date(root["collectedAt"]) ?? observed ?? now
+        let documentCollected = hasCollectedAt ? date(collectedAt) : nil
+        let checked = date(account["checkedAt"]) ?? documentCollected ?? observed ?? now
         var result = AccountReading(status: status, checkedAt: checked, lastSuccessAt: observed)
         let orderID = accountID(account) ?? sourceAccountID
         let orderProvider = AccountDisplayOrder.providerKey(product: account["product"] as? String,
@@ -123,9 +141,9 @@ extension ProviderClient {
         if account.keys.contains("sourceCollectedAt") {
             result.sourceCollectedAtPresent = true
             result.sourceCollectedAt = date(account["sourceCollectedAt"])
-        } else if root.keys.contains("collectedAt") {
+        } else if hasCollectedAt {
             result.sourceCollectedAtPresent = true
-            result.sourceCollectedAt = date(root["collectedAt"])
+            result.sourceCollectedAt = documentCollected
         }
         if let items = account["windows"] {
             guard let windows = items as? [[String: Any]], windows.count <= 64 else { throw ProviderError.invalidData }
@@ -150,7 +168,7 @@ extension ProviderClient {
         }
         let hasQuota = !result.windows.isEmpty || result.credits != nil || result.unlimitedCredits || result.resetCardsAvailable != nil
         if result.lastSuccessAt == nil && (status == .connected || (status == .stale && hasQuota)) {
-            result.lastSuccessAt = date(root["collectedAt"])
+            result.lastSuccessAt = documentCollected
         }
         if let product = account["product"] as? String,
            product.range(of: "\\A[a-z][a-z0-9_-]{0,63}\\z", options: .regularExpression) != nil { result.product = product }

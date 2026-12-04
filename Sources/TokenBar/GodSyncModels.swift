@@ -56,7 +56,7 @@ struct GodSyncPatch: Codable { var baseRevision: Int; var operations: [GodSyncOp
 
 /// Persisted queue of only locally changed records. A 409 rebases this queue
 /// onto the latest revision, never uploading an entire stale device snapshot.
-struct GodSyncJournal: Codable {
+struct GodSyncJournal: Codable, Equatable {
     var remote = GodSyncDocument()
     var baseline: [String: SyncJSON] = [:]
     var pending: [String: SyncJSON] = [:]
@@ -105,10 +105,23 @@ struct GodSyncJournal: Codable {
         records[key]?["enabled"] ?? records["s:enabledAccounts"]?["value"]?[String(key.dropFirst(2))]
     }
 
+    private static func withoutCheckedAt(_ value: SyncJSON) -> SyncJSON {
+        guard var account = value.object, var reading = account["reading"]?.object else { return value }
+        reading.removeValue(forKey: "checkedAt")
+        account["reading"] = .object(reading)
+        return .object(account)
+    }
+
     mutating func capture(_ values: [String: SyncJSON], switches: Bool) {
         guard initialized else { return }
         for (key, value) in values where switches || !key.hasPrefix("s:") {
             if baseline[key] != value {
+                // Polling a cached upstream reading advances checkedAt without
+                // changing any observed quota, identity, or account switch.
+                if key.hasPrefix("a:"), let previous = baseline[key],
+                   Self.withoutCheckedAt(previous) == Self.withoutCheckedAt(value) {
+                    continue
+                }
                 if switches, key.hasPrefix("a:"), let enabled = value["enabled"]?.bool,
                    let previous = Self.enabledValue(in: baseline, key: key)?.bool, enabled != previous {
                     if Self.enabledValue(in: remote.records, key: key)?.bool == enabled { enabledEdits.remove(key) }

@@ -73,17 +73,44 @@ struct MenuBarTitle {
 }
 
 enum BrandLogo {
+    private struct ImageKey: Hashable {
+        let name: String
+        let millipoints: Int
+    }
+    private static let pathLock = NSLock()
+    private static var parsedPaths: [String: CGPath] = [:]
+    private static var renderedImages: [ImageKey: NSImage] = [:]
+
     static func path(_ name: String) throws -> CGPath {
         guard let data = BrandLogoPaths.data[name] else { throw SVGPathParser.ParseError.invalidPath }
-        return try SVGPathParser.parse(data)
+        pathLock.lock()
+        if let cached = parsedPaths[name] {
+            pathLock.unlock()
+            return cached
+        }
+        pathLock.unlock()
+        let parsed = try SVGPathParser.parse(data)
+        pathLock.lock()
+        parsedPaths[name] = parsed
+        pathLock.unlock()
+        return parsed
     }
 
     static func image(_ name: String, size: CGFloat) -> NSImage? {
+        guard size > 0 else { return nil }
+        let key = ImageKey(name: name, millipoints: Int((size * 1_000).rounded()))
+        pathLock.lock()
+        if let cached = renderedImages[key] {
+            pathLock.unlock()
+            return cached
+        }
+        pathLock.unlock()
+
         guard let path = try? path(name) else { return nil }
         guard let box = BrandLogoPaths.viewBoxes[name], box.count == 4 else { return nil }
         let viewBox = CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
         let bounds = path.boundingBoxOfPath.intersection(viewBox)
-        guard size > 0, !bounds.isNull, bounds.width > 0, bounds.height > 0 else { return nil }
+        guard !bounds.isNull, bounds.width > 0, bounds.height > 0 else { return nil }
         // Trim the source canvas so inset marks have the same visual cap height.
         let scale = size / bounds.height
         let image = NSImage(size: NSSize(width: bounds.width * scale, height: size), flipped: false) { _ in
@@ -97,6 +124,10 @@ enum BrandLogo {
             return true
         }
         image.isTemplate = true
+        pathLock.lock()
+        if renderedImages.count >= 64 { renderedImages.removeAll(keepingCapacity: true) }
+        renderedImages[key] = image
+        pathLock.unlock()
         return image
     }
 }

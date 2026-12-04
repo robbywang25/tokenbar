@@ -40,6 +40,7 @@ struct DashboardView: View {
     var cloud: GodWorkspace?
     var panel: DashboardPanelState?
     var initialSection: DashboardSection = .accounts
+    var fillsWindow: Bool = false
     var onPanelSizeChange: (CGSize) -> Void = { _ in }
 
     static func accountPresentation(for account: AccountConfig, product: String? = nil) -> (symbol: String, color: Color) {
@@ -48,7 +49,7 @@ struct DashboardView: View {
 
     var body: some View {
         ProfileDashboardView(store: store, cloud: cloud, panel: panel, initialSection: initialSection,
-                             onPanelSizeChange: onPanelSizeChange)
+                             fillsWindow: fillsWindow, onPanelSizeChange: onPanelSizeChange)
             // The store survives sign-in and logout; its drafts must not.
             .id(store.profileGeneration)
     }
@@ -58,6 +59,7 @@ private struct ProfileDashboardView: View {
     @ObservedObject var store: AppStore
     var cloud: GodWorkspace?
     var panel: DashboardPanelState?
+    var fillsWindow: Bool
     var onPanelSizeChange: (CGSize) -> Void
     private let generation: Int
     @State private var showingConnection = false
@@ -71,27 +73,40 @@ private struct ProfileDashboardView: View {
     @State private var editingPresetID: UUID?
     @State private var deletingPresetID: UUID?
     @State private var showingPresetDeletion = false
+    @State private var accountPendingRemoval: AccountConfig?
+    @State private var sourcePendingDisconnect: SnapshotSource?
+    @State private var thresholdDraftText = ""
+    @State private var thresholdDraftError: String?
 
     init(store: AppStore, cloud: GodWorkspace? = nil, panel: DashboardPanelState? = nil,
-         initialSection: DashboardSection = .accounts,
+         initialSection: DashboardSection = .accounts, fillsWindow: Bool = false,
          onPanelSizeChange: @escaping (CGSize) -> Void = { _ in }) {
         self.store = store
         self.generation = store.profileGeneration
         self.cloud = cloud
         self.panel = panel
+        self.fillsWindow = fillsWindow
         self._selectedTab = State(initialValue: panel?.section ?? initialSection)
         self._expandedAccounts = State(initialValue: panel?.expandedAccounts ?? [])
+        self._thresholdDraftText = State(initialValue: store.insightPreferences.thresholds.map(String.init).joined(separator: ", "))
         self.onPanelSizeChange = onPanelSizeChange
     }
 
     var body: some View {
-        let baseSize = selectedTab.panelSize()
-        let presentedSize = analysisIsOpen ? DashboardSection.analysis.panelSize() : baseSize
-        ZStack {
+        let available = panel?.availableScreenSize ?? NSScreen.main?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
+        let baseSize = selectedTab.panelSize(available: available)
+        let presentedSize: CGSize = switch destination {
+        case .windowAnalysis: DashboardSection.analysis.panelSize(available: available)
+        case .settings, .reminders: DashboardSection.accounts.panelSize(available: available)
+        case nil: baseSize
+        }
+        let backgroundSize = CGSize(width: min(baseSize.width, presentedSize.width), height: min(baseSize.height, presentedSize.height))
+        let content = ZStack {
             dashboard
                 // Keep the account list's scroll view and its original wrapping
                 // width while a window analysis uses the larger panel.
-                .frame(width: baseSize.width, height: baseSize.height)
+                .frame(width: fillsWindow ? nil : backgroundSize.width, height: fillsWindow ? nil : backgroundSize.height)
+                .frame(maxWidth: fillsWindow ? .infinity : nil, maxHeight: fillsWindow ? .infinity : nil)
                 .disabled(destination != nil)
                 .allowsHitTesting(destination == nil)
                 .accessibilityHidden(destination != nil)
@@ -99,9 +114,17 @@ private struct ProfileDashboardView: View {
                 destinationView(destination)
             }
         }
-        .frame(width: presentedSize.width, height: presentedSize.height)
+        Group {
+            if fillsWindow {
+                content.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                content.frame(width: presentedSize.width, height: presentedSize.height)
+            }
+        }
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: presentedSize, initial: true) { _, size in onPanelSizeChange(size) }
+        .onChange(of: presentedSize, initial: true) { _, size in
+            if !fillsWindow { onPanelSizeChange(size) }
+        }
         .onChange(of: selectedTab) { _, section in panel?.section = section }
         .onChange(of: store.isDemo) { _, _ in destination = nil }
         .onChange(of: expandedAccounts) { _, _ in panel?.expandedAccounts = expandedAccounts }
@@ -109,14 +132,16 @@ private struct ProfileDashboardView: View {
             ConnectView(store: store)
         }
         .alert(editingPresetID == nil ? "新建组合" : "重命名组合", isPresented: $showingPresetName) {
-            TextField("组合名称", text: $presetName)
+            TextField("组合名称（最多 80 字）", text: $presetName)
             Button("取消", role: .cancel) { }
             Button("保存") {
                 guard store.profileGeneration == generation, !store.isStopped else { return }
-                if let id = editingPresetID { store.renameMenuPreset(id: id, name: presetName) }
-                else { store.createMenuPreset(name: presetName) }
+                let trimmed = presetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isValidPresetName(trimmed, editingID: editingPresetID) else { return }
+                if let id = editingPresetID { store.renameMenuPreset(id: id, name: trimmed) }
+                else { store.createMenuPreset(name: trimmed) }
             }
-            .disabled(presetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(!isValidPresetName(presetName.trimmingCharacters(in: .whitespacesAndNewlines), editingID: editingPresetID))
         }
         .confirmationDialog("删除组合？", isPresented: $showingPresetDeletion, titleVisibility: .visible) {
             Button("删除组合", role: .destructive) {
@@ -128,6 +153,53 @@ private struct ProfileDashboardView: View {
         } message: {
             Text("当前菜单栏选择会保留。")
         }
+        .confirmationDialog(
+            "移除此账号？",
+            isPresented: Binding(get: { accountPendingRemoval != nil }, set: { if !$0 { accountPendingRemoval = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let account = accountPendingRemoval {
+                Button("移除账号", role: .destructive) {
+                    accountPendingRemoval = nil
+                    guard store.profileGeneration == generation, !store.isStopped else { return }
+                    store.remove(account)
+                }
+                Button("改为关闭此账号") {
+                    accountPendingRemoval = nil
+                    guard store.profileGeneration == generation, !store.isStopped else { return }
+                    store.setAccountEnabled(account, enabled: false)
+                }
+            }
+            Button("取消", role: .cancel) { accountPendingRemoval = nil }
+        } message: {
+            if let account = accountPendingRemoval {
+                Text("将从本机移除「\(store.accountIdentityLabel(account)) · \(account.displayService)」及对应重置历史。若只想暂停采集并隐藏，可选「改为关闭此账号」。")
+            }
+        }
+        .confirmationDialog(
+            "断开此数据来源？",
+            isPresented: Binding(get: { sourcePendingDisconnect != nil }, set: { if !$0 { sourcePendingDisconnect = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let source = sourcePendingDisconnect {
+                Button("断开来源并移除子账号", role: .destructive) {
+                    sourcePendingDisconnect = nil
+                    guard store.profileGeneration == generation, !store.isStopped else { return }
+                    store.disconnectSnapshotSource(source.id)
+                }
+            }
+            Button("取消", role: .cancel) { sourcePendingDisconnect = nil }
+        } message: {
+            if let source = sourcePendingDisconnect {
+                Text("将移除来自「\(source.connection.name)」的全部已接入账号及保存的访问凭据。")
+            }
+        }
+    }
+
+    private func isValidPresetName(_ trimmed: String, editingID: UUID?) -> Bool {
+        guard !trimmed.isEmpty, trimmed.count <= 80,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return false }
+        return !store.menuPresets.contains { $0.id != editingID && $0.name == trimmed }
     }
 
     private var analysisIsOpen: Bool {
@@ -153,11 +225,11 @@ private struct ProfileDashboardView: View {
 
     private var dashboard: some View {
         VStack(spacing: 0) {
-            presetSwitcher
-            Divider()
             header
             Divider()
             if selectedTab == .accounts {
+                presetSwitcher
+                Divider()
                 accountList
             } else {
                 ScrollView {
@@ -198,15 +270,39 @@ private struct ProfileDashboardView: View {
                         presetName = ""
                         showingPresetName = true
                     }
+                    if store.isMenuPresetModified, let active = store.activeMenuPreset {
+                        Button("放弃未保存修改") {
+                            guard store.profileGeneration == generation, !store.isStopped else { return }
+                            store.selectMenuPreset(id: active.id)
+                        }
+                    }
                     if let active = store.activeMenuPreset {
-                        Button("重命名") {
+                        Divider()
+                        Button("重命名「\(active.name)」") {
                             editingPresetID = active.id
                             presetName = active.name
                             showingPresetName = true
                         }
-                        Button("删除", role: .destructive) {
+                        Button("删除「\(active.name)」", role: .destructive) {
                             deletingPresetID = active.id
                             showingPresetDeletion = true
+                        }
+                    }
+                    let others = store.menuPresets.filter { $0.id != store.activeMenuPresetID }
+                    if !others.isEmpty {
+                        Divider()
+                        ForEach(others) { preset in
+                            Menu(preset.name) {
+                                Button("重命名…") {
+                                    editingPresetID = preset.id
+                                    presetName = preset.name
+                                    showingPresetName = true
+                                }
+                                Button("删除…", role: .destructive) {
+                                    deletingPresetID = preset.id
+                                    showingPresetDeletion = true
+                                }
+                            }
                         }
                     }
                 }
@@ -230,7 +326,7 @@ private struct ProfileDashboardView: View {
         .font(.caption)
         .controlSize(.small)
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
     }
 
     @ViewBuilder private var notices: some View {
@@ -374,6 +470,26 @@ private struct ProfileDashboardView: View {
             }
             .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
             Spacer(minLength: 0)
+            if !fillsWindow, selectedTab != .accounts, let openWindow = panel?.onOpenStandaloneWindow {
+                Button {
+                    openWindow(selectedTab)
+                } label: {
+                    Image(systemName: "macwindow.badge.plus").frame(width: 24, height: 24)
+                }
+                .help("在独立窗口打开，方便跨应用对照")
+                .accessibilityLabel("在独立窗口打开")
+            }
+            if !fillsWindow, let panel {
+                Button {
+                    panel.isPinned.toggle()
+                } label: {
+                    Image(systemName: panel.isPinned ? "pin.fill" : "pin")
+                        .foregroundStyle(panel.isPinned ? Color.accentColor : .secondary)
+                        .frame(width: 22, height: 24)
+                }
+                .help(panel.isPinned ? "取消固定面板（点击外部自动收起）" : "固定面板（切换其他应用时不自动收起）")
+                .accessibilityLabel(panel.isPinned ? "取消固定面板" : "固定面板")
+            }
             Button {
                 Task {
                     guard store.profileGeneration == generation, !store.isStopped else { return }
@@ -936,9 +1052,11 @@ private struct ProfileDashboardView: View {
     private func removeButton(_ account: AccountConfig) -> some View {
         HStack(spacing: 14) {
             Button("关闭此账号") { store.setAccountEnabled(account, enabled: false) }
-            Button("移除此账号", role: .destructive) { store.remove(account) }
+                .foregroundStyle(.secondary)
+            Button("移除此账号", role: .destructive) { accountPendingRemoval = account }
+                .foregroundStyle(.red.opacity(0.85))
         }
-        .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(.secondary)
+        .buttonStyle(.plain).font(.system(size: 10))
     }
 
     private var settings: some View {
@@ -993,8 +1111,8 @@ private struct ProfileDashboardView: View {
                                 store.restoreExcludedAccounts(source.id)
                             }.buttonStyle(.link).font(.caption)
                         }
-                        Button("断开此来源", role: .destructive) { store.disconnectSnapshotSource(source.id) }
-                            .buttonStyle(.link).font(.caption)
+                        Button("断开此来源", role: .destructive) { sourcePendingDisconnect = source }
+                            .buttonStyle(.link).font(.caption).foregroundStyle(.red)
                     }
                 }
                 Divider()
@@ -1022,8 +1140,38 @@ private struct ProfileDashboardView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("临近重置且仍有余量", isOn: noticeBinding(\.useBeforeReset))
                 Toggle("余量不足", isOn: noticeBinding(\.lowBalance))
+                HStack(spacing: 8) {
+                    Text("低余量阈值（%）").font(.caption).foregroundStyle(.secondary)
+                    TextField("20, 10", text: $thresholdDraftText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .frame(width: 108)
+                        .onSubmit { applyThresholdDraft() }
+                    if thresholdDraftText != store.insightPreferences.thresholds.map(String.init).joined(separator: ", ") {
+                        Button("应用") { applyThresholdDraft() }
+                            .buttonStyle(.link).font(.caption)
+                    }
+                }
+                if let thresholdDraftError {
+                    Text(thresholdDraftError).font(.caption2).foregroundStyle(.red)
+                }
                 Toggle("进入新周期", isOn: noticeBinding(\.newCycle))
                 Toggle("重置卡即将到期", isOn: noticeBinding(\.resetCardExpiry))
+                HStack {
+                    Text("重置卡提前提醒").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("重置卡提前提醒", selection: Binding(
+                        get: { store.insightPreferences.expiryHours },
+                        set: { hours in
+                            var prefs = store.insightPreferences
+                            prefs.expiryHours = hours
+                            store.updateInsightPreferences(prefs)
+                        }
+                    )) {
+                        ForEach([6, 12, 24, 48], id: \.self) { Text("\($0) 小时").tag($0) }
+                    }
+                    .labelsHidden().frame(width: 100)
+                }
                 Toggle("账号需要登录", isOn: noticeBinding(\.needsLogin))
                 HStack(spacing: 8) {
                     Picker("静默开始", selection: noticeBinding(\.quietStart)) {
@@ -1033,13 +1181,45 @@ private struct ProfileDashboardView: View {
                         ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) }
                     }
                 }
-                Text("使用日历时区；开始与结束相同表示不静默。")
+                HStack {
+                    Text("静默与日历时区").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("静默与日历时区", selection: Binding(
+                        get: { store.calendarTimeZoneID },
+                        set: { store.setCalendarTimeZone($0) }
+                    )) {
+                        ForEach(ResetTimeZoneCatalog.options) { option in
+                            Text(option.title).tag(option.id)
+                        }
+                    }
+                    .labelsHidden().frame(width: 120)
+                }
+                Text("开始与结束相同表示不静默。")
                     .font(.caption2).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .disabled(!store.noticePreferences.enabled)
         }
         .toggleStyle(.switch).controlSize(.small)
+        .onChange(of: store.insightPreferences.thresholds) { _, values in
+            thresholdDraftText = values.map(String.init).joined(separator: ", ")
+            thresholdDraftError = nil
+        }
+    }
+
+    private func applyThresholdDraft() {
+        guard store.profileGeneration == generation, !store.isStopped else { return }
+        let parts = thresholdDraftText.components(separatedBy: CharacterSet(charactersIn: ",， ")).filter { !$0.isEmpty }
+        let numbers = parts.compactMap(Int.init)
+        guard !numbers.isEmpty, numbers.count == parts.count, numbers.count <= 5,
+              numbers.allSatisfy({ (1...99).contains($0) }) else {
+            thresholdDraftError = "阈值请填 1–99 的整数，最多 5 个。"
+            return
+        }
+        var value = store.insightPreferences
+        value.thresholds = numbers
+        store.updateInsightPreferences(value)
+        thresholdDraftError = nil
     }
 
     private func noticeBinding<Value>(_ keyPath: WritableKeyPath<NoticePreferences, Value>) -> Binding<Value> {
@@ -1055,6 +1235,14 @@ private struct ProfileDashboardView: View {
             HStack {
                 Text("菜单栏显示").font(.system(size: 12, weight: .semibold))
                 Spacer()
+                if let active = store.activeMenuPreset {
+                    Text(active.name + (store.isMenuPresetModified ? " · 已修改" : ""))
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                    if store.isMenuPresetModified {
+                        Button("保存") { store.saveActiveMenuPreset() }
+                            .buttonStyle(.link).font(.system(size: 10))
+                    }
+                }
                 Text("已选 \(selectedMenuQuotaCount) 项")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
@@ -1124,6 +1312,10 @@ private struct ProfileDashboardView: View {
             .buttonStyle(.borderless).help("设置").accessibilityLabel("设置")
             .keyboardShortcut(",")
             Menu {
+                if !fillsWindow, let openWindow = panel?.onOpenStandaloneWindow {
+                    Button("在独立窗口打开") { openWindow(selectedTab) }
+                    Divider()
+                }
                 Button("关于 TokenBar") { NSApp.orderFrontStandardAboutPanel(nil) }
                 Divider()
                 Button("退出 TokenBar") { NSApp.terminate(nil) }.keyboardShortcut("q")
@@ -1166,7 +1358,7 @@ private struct ProfileDashboardView: View {
 
     private func quotaColor(_ percent: Double?) -> Color {
         guard let percent else { return .primary }
-        return percent <= 10 ? .red : percent <= 25 ? .orange : .accentColor
+        return percent < 20 ? .red : percent < 50 ? .orange : .green
     }
 
     private var emptyFilteredMessage: String {

@@ -144,6 +144,10 @@ struct SnapshotCatalog {
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ProviderError.invalidData
         }
+        return try parse(object: root, source: source, at: now)
+    }
+
+    static func parse(object root: [String: Any], source: String, at now: Date) throws -> SnapshotCatalog {
         if let version = root["schemaVersion"] {
             guard let number = version as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
                   number.doubleValue == 1 else { throw ProviderError.invalidData }
@@ -158,18 +162,25 @@ struct SnapshotCatalog {
         guard rows.count <= 1_000 else { throw ProviderError.invalidData }
         let parsedServerCatalog = ServerTokenCatalog.parse(root["catalog"])
         let catalogByID = Dictionary((parsedServerCatalog?.entries ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let collectedAt = root["collectedAt"]
+        let hasCollectedAt = root.keys.contains("collectedAt")
         var ids = Set<String>()
         var entries: [Entry] = []
+        entries.reserveCapacity(rows.count)
         for row in rows {
             guard let id = row["id"] as? String, id.count <= 120,
                   id.range(of: "\\A[A-Za-z0-9][A-Za-z0-9._:@+/-]*\\z", options: .regularExpression) != nil,
                   ids.insert(id).inserted else { throw ProviderError.invalidData }
-            var document: [String: Any] = ["schemaVersion": 1, "accounts": [row]]
-            if let timestamp = root["collectedAt"] { document["collectedAt"] = timestamp }
             var reading: AccountReading
             do {
-                reading = try ProviderClient.parseSnapshot(JSONSerialization.data(withJSONObject: document),
-                    sourceAccountID: id, source: source, at: now)
+                reading = try ProviderClient.parseSnapshotRow(
+                    row,
+                    collectedAt: collectedAt,
+                    hasCollectedAt: hasCollectedAt,
+                    sourceAccountID: id,
+                    source: source,
+                    at: now
+                )
             } catch {
                 // A broken balance must not erase healthy sibling accounts.
                 reading = AccountReading(status: .unavailable, checkedAt: now, lastSuccessAt: nil,

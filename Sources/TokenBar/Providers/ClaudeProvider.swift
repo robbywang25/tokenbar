@@ -20,6 +20,13 @@ struct ClaudeProvider: QuotaProvider {
         var reading = try ProviderClient.parseClaude(data, at: client.now())
         let oauth = (auth["claudeAiOauth"] as? [String: Any]) ?? auth
         let profile = auth["oauthAccount"] as? [String: Any]
+        if reading.email == nil {
+            let candidate = (profile?["emailAddress"] as? String)
+                ?? (profile?["email"] as? String)
+                ?? (oauth["emailAddress"] as? String)
+                ?? (oauth["email"] as? String)
+            reading.email = AccountEmail.validated(candidate)
+        }
         let accountID = ProviderClient.identifier(oauth["accountUuid"]) ?? ProviderClient.identifier(profile?["accountUuid"]) ?? ProviderClient.jwtSubject(token)
         reading.identityKey = accountID.map { AccountIdentity.verifiedKey(provider: "claude", accountID: $0) }
             ?? AccountIdentity.locationKey(provider: "claude", location: location.identityLocation)
@@ -33,7 +40,8 @@ struct ClaudeProvider: QuotaProvider {
     }
 
     private func usage(_ token: String) async throws -> Data {
-        try await client.get("https://api.anthropic.com/api/oauth/usage", headers: ["Authorization": "Bearer \(token)", "anthropic-beta": "oauth-2025-04-20", "User-Agent": "TokenBar/0.1"])
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0"
+        return try await client.get("https://api.anthropic.com/api/oauth/usage", headers: ["Authorization": "Bearer \(token)", "anthropic-beta": "oauth-2025-04-20", "User-Agent": "TokenBar/\(version)"])
     }
 }
 

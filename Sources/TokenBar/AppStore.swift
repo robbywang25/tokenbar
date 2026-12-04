@@ -13,21 +13,40 @@ struct FileExportSession: Hashable {
 final class AppStore: ObservableObject {
     @Published var accounts: [AccountConfig] = [] {
         didSet {
+            readingsStateGeneration &+= 1
             guard !readingCache.isEmpty else { return }
             let signatures = Dictionary(accounts.map { ($0.id, AccountEmail.sourceSignature($0)) }, uniquingKeysWith: { first, _ in first })
-            readingCache = readingCache.filter { signatures[$0.key] == $0.value.sourceSignature }
+            let filtered = readingCache.filter { signatures[$0.key] == $0.value.sourceSignature }
+            if filtered.count != readingCache.count { readingCache = filtered }
         }
     }
-    @Published var snapshotSources: [SnapshotSource] = []
-    @Published var readingCache: [UUID: ReadingCache] = [:]
+    @Published var snapshotSources: [SnapshotSource] = [] {
+        didSet { readingsStateGeneration &+= 1 }
+    }
+    @Published var readingCache: [UUID: ReadingCache] = [:] {
+        didSet { readingsStateGeneration &+= 1 }
+    }
+    private var readingsStateGeneration = 0
+    private var cachedReadings: (stateGen: Int, backoffGen: Int, nowKey: TimeInterval, values: [UUID: AccountReading])?
     var readings: [UUID: AccountReading] {
         get {
+            let backoff = refreshScheduler.backoff
+            let nowKey = backoff.hasTimedDelays ? now.timeIntervalSinceReferenceDate : 0
+            if let cached = cachedReadings,
+               cached.stateGen == readingsStateGeneration,
+               cached.backoffGen == backoff.generation,
+               cached.nowKey == nowKey {
+                return cached.values
+            }
             var result = readingCache.compactMapValues(\.reading)
-            for account in accounts where account.enabled {
-                if let seconds = refreshScheduler.remainingBackoff(for: account, at: now) {
-                    result[account.id]?.detail = "暂停重试，约 \(seconds) 秒后再试"
+            if backoff.hasTimedDelays {
+                for account in accounts where account.enabled {
+                    if let seconds = refreshScheduler.remainingBackoff(for: account, at: now) {
+                        result[account.id]?.detail = "暂停重试，约 \(seconds) 秒后再试"
+                    }
                 }
             }
+            cachedReadings = (readingsStateGeneration, backoff.generation, nowKey, result)
             return result
         }
         set {
@@ -377,8 +396,12 @@ final class AppStore: ObservableObject {
     func exitDemo() {
         isSwitchingProfile = true
         let waitForCloud = menuPresetsController.waitingForInitialCloudApply
+        let retainedCloudSources = Array(cloudQuotaSources.values)
         menuPresetsController.prepareForProfileLoad()
         revision += 1; isDemo = false; loadMenuPreferences(); loadExpiryPreferences(); load()
+        if !retainedCloudSources.isEmpty {
+            installCloudSources(retainedCloudSources)
+        }
         quarantineBlockedQuotaReadings()
         menuPresetsController.load(waitForCloud: waitForCloud)
         isSwitchingProfile = false

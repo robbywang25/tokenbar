@@ -8,6 +8,8 @@ struct RefreshBackoff {
         var retryAt: Date?
     }
     private(set) var entries: [String: Entry] = [:]
+    private(set) var generation: Int = 0
+    var hasTimedDelays: Bool { entries.values.contains { $0.retryAt != nil } }
 
     func remaining(_ key: String, at date: Date) -> Int? {
         guard let retryAt = entries[key]?.retryAt, retryAt > date else { return nil }
@@ -23,10 +25,11 @@ struct RefreshBackoff {
     mutating func record(_ key: String, status: ReadingStatus, error: ProviderError? = nil, at date: Date) {
         if status == .invalidConfiguration || error == .invalidConfiguration {
             entries[key] = Entry(failures: 0, retryAt: nil)
+            generation &+= 1
             return
         }
         if (status == .connected || status == .stale) && error == nil {
-            entries.removeValue(forKey: key)
+            if entries.removeValue(forKey: key) != nil { generation &+= 1 }
             return
         }
         let failures = min((entries[key]?.failures ?? 0) + 1, 6)
@@ -36,7 +39,10 @@ struct RefreshBackoff {
             delay = max(delay, max(0, retryAfter))
         }
         entries[key] = Entry(failures: failures, retryAt: date.addingTimeInterval(delay))
+        generation &+= 1
     }
 
-    mutating func reset(_ key: String) { entries.removeValue(forKey: key) }
+    mutating func reset(_ key: String) {
+        if entries.removeValue(forKey: key) != nil { generation &+= 1 }
+    }
 }

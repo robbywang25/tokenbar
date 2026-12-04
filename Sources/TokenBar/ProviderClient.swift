@@ -21,7 +21,12 @@ struct ProviderClient {
         self.credentialReader = credentialReader ?? { try credentialKeychain.read(service: $0, account: $1) }
         self.credentialKeychain = credentialKeychain
         self.sshReader = sshReader
-        self.httpReader = httpReader ?? { request in try await BoundedHTTPReader(configuration: sessionConfiguration).read(request) }
+        if let httpReader {
+            self.httpReader = httpReader
+        } else {
+            let pool = HTTPSessionPool(configuration: sessionConfiguration, requestTimeout: 15, resourceTimeout: 15)
+            self.httpReader = { request in try await BoundedHTTPReader(pool: pool).read(request) }
+        }
     }
 
     func fetch(_ config: AccountConfig, range: QuotaHistoryRange = .hour) async throws -> AccountReading {
