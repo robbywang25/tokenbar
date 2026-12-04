@@ -159,6 +159,7 @@ final class ModelsTests: XCTestCase {
         defaults.set(false, forKey: "showsAgentPrefix.v1")
         defer { try? FileManager.default.removeItem(at: directory); defaults.removePersistentDomain(forName: suite) }
         let store = AppStore(directory: directory, startTimers: false, defaults: defaults)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
         store.loadDemo()
         XCTAssertTrue(store.isDemo)
         XCTAssertEqual(store.accounts.count, 3)
@@ -168,7 +169,7 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(store.menuTitle, "32% · 94%")
         XCTAssertNil(defaults.object(forKey: "menuQuotaSelection.v1"))
         XCTAssertNil(defaults.object(forKey: "menuQuotaMetrics.v1"))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path), "Demo must not seed real presets or write profile state")
         store.exitDemo()
         XCTAssertTrue(store.accounts.isEmpty)
         XCTAssertTrue(store.readings.isEmpty)

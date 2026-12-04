@@ -39,18 +39,44 @@ struct DashboardView: View {
     @ObservedObject var store: AppStore
     var cloud: GodWorkspace?
     var panel: DashboardPanelState?
+    var initialSection: DashboardSection = .accounts
+    var onPanelSizeChange: (CGSize) -> Void = { _ in }
+
+    static func accountPresentation(for account: AccountConfig, product: String? = nil) -> (symbol: String, color: Color) {
+        ProfileDashboardView.accountPresentation(for: account, product: product)
+    }
+
+    var body: some View {
+        ProfileDashboardView(store: store, cloud: cloud, panel: panel, initialSection: initialSection,
+                             onPanelSizeChange: onPanelSizeChange)
+            // The store survives sign-in and logout; its drafts must not.
+            .id(store.profileGeneration)
+    }
+}
+
+private struct ProfileDashboardView: View {
+    @ObservedObject var store: AppStore
+    var cloud: GodWorkspace?
+    var panel: DashboardPanelState?
     var onPanelSizeChange: (CGSize) -> Void
+    private let generation: Int
     @State private var showingConnection = false
     @State private var destination: DashboardDestination?
     @FocusState private var focusedWindow: WindowAnalysisTarget?
     @State private var expandedAccounts: Set<UUID> = []
     @State private var selectedTab: DashboardSection
     @State private var calendarDate = Date()
+    @State private var showingPresetName = false
+    @State private var presetName = ""
+    @State private var editingPresetID: UUID?
+    @State private var deletingPresetID: UUID?
+    @State private var showingPresetDeletion = false
 
     init(store: AppStore, cloud: GodWorkspace? = nil, panel: DashboardPanelState? = nil,
          initialSection: DashboardSection = .accounts,
          onPanelSizeChange: @escaping (CGSize) -> Void = { _ in }) {
         self.store = store
+        self.generation = store.profileGeneration
         self.cloud = cloud
         self.panel = panel
         self._selectedTab = State(initialValue: panel?.section ?? initialSection)
@@ -82,6 +108,26 @@ struct DashboardView: View {
         .sheet(isPresented: $showingConnection) {
             ConnectView(store: store)
         }
+        .alert(editingPresetID == nil ? "新建组合" : "重命名组合", isPresented: $showingPresetName) {
+            TextField("组合名称", text: $presetName)
+            Button("取消", role: .cancel) { }
+            Button("保存") {
+                guard store.profileGeneration == generation, !store.isStopped else { return }
+                if let id = editingPresetID { store.renameMenuPreset(id: id, name: presetName) }
+                else { store.createMenuPreset(name: presetName) }
+            }
+            .disabled(presetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .confirmationDialog("删除组合？", isPresented: $showingPresetDeletion, titleVisibility: .visible) {
+            Button("删除组合", role: .destructive) {
+                guard store.profileGeneration == generation, !store.isStopped,
+                      let id = deletingPresetID else { return }
+                store.deleteMenuPreset(id: id)
+            }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text("当前菜单栏选择会保留。")
+        }
     }
 
     private var analysisIsOpen: Bool {
@@ -107,6 +153,8 @@ struct DashboardView: View {
 
     private var dashboard: some View {
         VStack(spacing: 0) {
+            presetSwitcher
+            Divider()
             header
             Divider()
             if selectedTab == .accounts {
@@ -130,18 +178,78 @@ struct DashboardView: View {
         }
     }
 
+    private var presetSwitcher: some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(store.menuPresets) { preset in
+                    Button {
+                        guard store.profileGeneration == generation, !store.isStopped else { return }
+                        store.selectMenuPreset(id: preset.id)
+                    } label: {
+                        if store.activeMenuPresetID == preset.id {
+                            Label(preset.name, systemImage: "checkmark")
+                        } else { Text(preset.name) }
+                    }
+                }
+                if !store.menuPresets.isEmpty { Divider() }
+                Menu("管理组合…") {
+                    Button("新建组合") {
+                        editingPresetID = nil
+                        presetName = ""
+                        showingPresetName = true
+                    }
+                    if let active = store.activeMenuPreset {
+                        Button("重命名") {
+                            editingPresetID = active.id
+                            presetName = active.name
+                            showingPresetName = true
+                        }
+                        Button("删除", role: .destructive) {
+                            deletingPresetID = active.id
+                            showingPresetDeletion = true
+                        }
+                    }
+                }
+            } label: {
+                Text((store.activeMenuPreset?.name ?? "组合") + (store.isMenuPresetModified ? " • 已修改" : ""))
+                    .lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel("菜单栏组合")
+            .accessibilityValue((store.activeMenuPreset?.name ?? "未选择") + (store.isMenuPresetModified ? "，已修改" : ""))
+            Spacer(minLength: 0)
+            if store.isMenuPresetModified, let active = store.activeMenuPreset {
+                Button("保存到\(active.name)") {
+                    guard store.profileGeneration == generation, !store.isStopped else { return }
+                    store.saveActiveMenuPreset()
+                }
+                .lineLimit(1)
+            }
+        }
+        .font(.caption)
+        .controlSize(.small)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
     @ViewBuilder private var notices: some View {
         if store.isDemo { demoBanner }
         errorNotice
     }
 
     @ViewBuilder private var errorNotice: some View {
-        if let message = store.errorMessage, !message.isEmpty {
-            Label(message, systemImage: "exclamationmark.circle")
-                .font(.caption).foregroundStyle(.secondary)
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+        if !store.issues.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(store.issues.prefix(3))) { issue in
+                    Label(issue.text, systemImage: "exclamationmark.circle")
+                }
+                if store.issues.count > 3 { Text("还有 \(store.issues.count - 3) 项") }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
         }
     }
 
@@ -151,12 +259,13 @@ struct DashboardView: View {
         let pinnedIDs = expandedAccounts.isEmpty ? [] : store.selectedMenuMetricIDs
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
-                if !store.accounts.isEmpty {
+                if !store.enabledAccounts.isEmpty {
                     HStack(spacing: 8) {
                         Picker("账号筛选", selection: Binding(get: { store.insightPreferences.filter }, set: { filter in
                             // AppKit can deliver a segmented action inside an active
                             // SwiftUI update. Apply it in the next main-actor turn.
                             Task { @MainActor in
+                                guard store.profileGeneration == generation, !store.isStopped else { return }
                                 var value = store.insightPreferences
                                 guard value.filter != filter else { return }
                                 value.filter = filter
@@ -194,7 +303,7 @@ struct DashboardView: View {
                     // when individual account cards wrap or expand.
                     VStack(alignment: .leading, spacing: 12) {
                         notices
-                        if store.accounts.isEmpty {
+                        if store.enabledAccounts.isEmpty {
                             emptyState
                         } else if list.groups.isEmpty {
                             VStack(spacing: 10) {
@@ -266,7 +375,10 @@ struct DashboardView: View {
             .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
             Spacer(minLength: 0)
             Button {
-                Task { await store.refresh() }
+                Task {
+                    guard store.profileGeneration == generation, !store.isStopped else { return }
+                    await store.refresh()
+                }
             } label: {
                 if store.isRefreshing {
                     ProgressView().controlSize(.small).frame(width: 26, height: 24)
@@ -351,14 +463,22 @@ struct DashboardView: View {
 
     private func accountCard(_ account: AccountConfig, menuMetrics: [MenuQuotaMetric], pinnedIDs: Set<String>) -> some View {
         let reading = store.readings[account.id]
-        let fresh = reading?.isFresh(at: store.now) == true
+        let fresh = reading?.freshnessLevel(at: store.now) == .fresh
         let expanded = expandedAccounts.contains(account.id)
         let presentation = accountPresentation(account)
         let identity = store.accountIdentityLabel(account)
         let identityHelp = store.accountIdentityHelp(account)
         let service = serviceSummary(account, reading: reading)
         let status = reading?.displayStatus(at: store.now)
-        let statusTitle = status?.title ?? "等待首次读取"
+        let usageStage = fresh ? reading?.codexUsageStage : nil
+        let statusTitle = usageStage?.title ?? status?.title ?? "等待首次读取"
+        let statusColor: Color = if usageStage == .points || usageStage == .exhausted || usageStage == .reserve || status == .needsAuth {
+            .orange
+        } else if fresh && usageStage != .unconfirmed {
+            .green
+        } else {
+            .secondary
+        }
         let isFavorite = store.insightPreferences.favorites.contains(account.id)
         let disclosureHint = expanded ? "收起账号详情" : "展开账号详情"
         return VStack(alignment: .leading, spacing: expanded ? 12 : 9) {
@@ -382,7 +502,7 @@ struct DashboardView: View {
                             HStack(spacing: 5) {
                                 Text(service).lineLimit(1).help(service)
                                 Circle()
-                                    .fill(fresh ? Color.green : status == .needsAuth ? .orange : .secondary)
+                                    .fill(statusColor)
                                     .frame(width: 4, height: 4)
                                 Text(statusTitle).fixedSize()
                                 if fresh, let reading, let alert = accountAlert(reading) {
@@ -418,7 +538,7 @@ struct DashboardView: View {
             if let reading {
                 if expanded {
                     if reading.visibleWindows.isEmpty && !reading.hasVisibleSupplementalQuota && !reading.hasUsageMetrics {
-                        Text(fresh ? "暂无可显示额度" : "当前未知")
+                        Text(fresh ? "暂无可显示额度" : "—")
                             .font(.subheadline).foregroundStyle(.secondary)
                     } else if !reading.visibleWindows.isEmpty {
                         VStack(spacing: 12) {
@@ -431,7 +551,7 @@ struct DashboardView: View {
                     if reading.hasUsageMetrics { UsageMetricsView(reading: reading, now: store.now, expanded: true) }
                     if reading.credits != nil || reading.unlimitedCredits {
                         HStack {
-                            smallMetric("点数", value: reading.unlimitedCredits ? "不限量" : formatted(reading.credits), fresh: fresh)
+                            smallMetric("点数", value: reading.unlimitedCredits ? "不限量" : formatted(reading.credits), reading: reading)
                             Spacer()
                             if let metric = menuMetrics.first(where: { $0.kind == .credits }) {
                                 menuPinButton(metric, pinned: pinnedIDs.contains(metric.id))
@@ -439,20 +559,21 @@ struct DashboardView: View {
                         }
                     }
                     if let count = ResetCardAvailability(reading: reading, at: store.now).availableCount {
-                        smallMetric("重置卡", value: "\(count) 张", fresh: fresh)
+                        smallMetric("重置卡", value: "\(count) 张", reading: reading)
                     }
                 } else {
                     compactSummary(account: account, reading: reading, fresh: fresh)
                     ForEach(ClaudeResetDeadline.rows(account: account, reading: reading)) { deadline in
+                        let presentation = AccountReadingPresentation(reading: reading, at: store.now)
                         HStack(alignment: .firstTextBaseline) {
-                            Text((fresh ? "" : "上次预计 · ") + deadline.label).foregroundStyle(.secondary)
+                            Text(deadline.label).foregroundStyle(.secondary)
                             Spacer(minLength: 8)
-                            Text(deadline.date.map { $0.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(Locale(identifier: "zh_CN"))) } ?? "未提供")
+                            Text(deadline.date.map { presentation.value($0.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(Locale(identifier: "zh_CN")))) } ?? "未提供")
                                 .monospacedDigit().foregroundStyle(fresh ? .primary : .secondary)
                         }
                         .font(.system(size: 10))
                         .accessibilityElement(children: .combine)
-                        .help((fresh ? "" : "上次读数；") + deadline.label + "：" + (deadline.date.map { $0.formatted(date: .complete, time: .shortened) } ?? "未提供"))
+                        .help([deadline.label + "：" + (deadline.date.map { $0.formatted(date: .complete, time: .shortened) } ?? "未提供"), presentation.observation()].compactMap { $0 }.joined(separator: "；"))
                     }
                 }
                 if !fresh, !reading.detail.isEmpty, expanded || reading.hasVisibleQuota {
@@ -460,8 +581,8 @@ struct DashboardView: View {
                         .lineLimit(expanded ? nil : 1).help(reading.detail)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if !fresh, let lastSuccess = reading.lastSuccessAt {
-                    Text("上次成功读取 \(lastSuccess.formatted(date: .abbreviated, time: .standard))")
+                if let observation = AccountReadingPresentation(reading: reading, at: store.now).observation() {
+                    Text(observation)
                         .font(.system(size: 9)).foregroundStyle(.secondary)
                 }
                 if expanded { accountDetails(account, reading: reading, fresh: fresh) }
@@ -501,10 +622,10 @@ struct DashboardView: View {
             if hasCredits || count != nil {
                 MetricFlowLayout(horizontalSpacing: 16, verticalSpacing: 5) {
                     if hasCredits {
-                        compactSupplement("点数", value: reading.unlimitedCredits ? "不限量" : formatted(reading.credits), fresh: fresh)
+                        compactSupplement("点数", value: reading.unlimitedCredits ? "不限量" : formatted(reading.credits), reading: reading)
                     }
                     if let count {
-                        compactSupplement("重置卡", value: "\(count) 张", fresh: fresh)
+                        compactSupplement("重置卡", value: "\(count) 张", reading: reading)
                     }
                 }
             }
@@ -525,18 +646,19 @@ struct DashboardView: View {
     private func compactWindow(_ window: QuotaWindow, account: AccountConfig, reading: AccountReading, fresh: Bool) -> some View {
         let target = analysisTarget(for: window, account: account, reading: reading)
         let name = shortWindowTitle(window)
+        let presentation = AccountReadingPresentation(reading: reading, at: store.now)
         let title = HStack(spacing: 4) {
-            Text((fresh ? "" : "上次 ") + name).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(name).font(.system(size: 11)).foregroundStyle(.secondary)
             if target != nil {
                 Image(systemName: "chart.xyaxis.line").font(.system(size: 10)).foregroundStyle(.tint)
             }
         }
-        let value = Text(window.displayValue)
+        let value = Text(presentation.value(window.displayValue))
             .font(.system(size: 14, weight: .semibold, design: .rounded)).monospacedDigit()
             .foregroundStyle(fresh ? quotaColor(window.remainingPercent) : .secondary)
         let hasBalance = !window.unlimited && (window.remainingPercent != nil || window.remaining != nil)
         let pace = QuotaUsageAnalysis.cyclePace(window: window, reading: reading, now: store.now)
-        let spoken = (fresh ? "" : "上次记录，") + (hasBalance ? "剩余 " : "") + window.displayValue
+        let spoken = (hasBalance ? "剩余 " : "") + presentation.value(window.displayValue)
             + (pace.map { "，" + $0.markerDescription } ?? "")
         let fullTitle = window.title + (window.model.map { " · " + $0 } ?? "")
         let content = VStack(alignment: .leading, spacing: 4) {
@@ -551,13 +673,13 @@ struct DashboardView: View {
                     value
                 }
             }
-            if !window.unlimited, let percent = window.remainingPercent {
+            if presentation.observedAt != nil, !window.unlimited, let percent = window.remainingPercent {
                 QuotaPaceTrack(remainingPercent: percent, tint: fresh ? quotaColor(percent) : .secondary, pace: pace)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
-        let label = fullTitle + "，" + spoken
+        let label = [fullTitle + "，" + spoken, presentation.observation()].compactMap { $0 }.joined(separator: "，")
         if let target {
             Button { openWindowAnalysis(target) } label: { content }
                 .buttonStyle(.plain)
@@ -575,13 +697,15 @@ struct DashboardView: View {
         return WindowAnalysisTarget(accountID: account.id, window: semantics)
     }
 
-    private func compactSupplement(_ label: String, value: String, fresh: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
-            Text((fresh ? "" : "上次 ") + label).foregroundStyle(.secondary)
-            Text(value).fontWeight(.semibold).foregroundStyle(fresh ? .primary : .secondary)
+    private func compactSupplement(_ label: String, value: String, reading: AccountReading) -> some View {
+        let presentation = AccountReadingPresentation(reading: reading, at: store.now)
+        return HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(label).foregroundStyle(.secondary)
+            Text(presentation.value(value)).fontWeight(.semibold).foregroundStyle(presentation.freshness == .fresh ? .primary : .secondary)
         }
         .font(.system(size: 11)).monospacedDigit()
         .accessibilityElement(children: .combine)
+        .help(presentation.observation() ?? label)
     }
 
     private func shortWindowTitle(_ window: QuotaWindow) -> String {
@@ -626,6 +750,7 @@ struct DashboardView: View {
     private func quotaRow(_ window: QuotaWindow, account: AccountConfig, reading: AccountReading, fresh: Bool,
                           menuMetric: MenuQuotaMetric?, pinnedIDs: Set<String>) -> some View {
         let pace = QuotaUsageAnalysis.cyclePace(window: window, reading: reading, now: store.now)
+        let presentation = AccountReadingPresentation(reading: reading, at: store.now)
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -638,11 +763,12 @@ struct DashboardView: View {
                 if fresh, let alert = window.alert(at: store.now) {
                     alertLabel(alert)
                 }
-                Text(fresh ? window.displayValue : "当前未知")
-                    .font(.system(size: fresh ? 19 : 13, weight: .semibold, design: .rounded))
+                Text(presentation.value(window.displayValue))
+                    .font(.system(size: 19, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(fresh ? quotaColor(window.remainingPercent) : .secondary)
-                    .accessibilityLabel((fresh ? window.displayValue : "当前未知") + (pace.map { "，" + $0.markerDescription } ?? ""))
+                    .accessibilityLabel(presentation.value(window.displayValue) + (pace.map { "，" + $0.markerDescription } ?? ""))
+                    .help(presentation.observation() ?? window.title)
                 if let target = analysisTarget(for: window, account: account, reading: reading) {
                     Button { openWindowAnalysis(target) } label: {
                         Image(systemName: "chart.xyaxis.line").frame(width: 25, height: 25)
@@ -657,17 +783,15 @@ struct DashboardView: View {
                     menuPinButton(menuMetric, pinned: pinnedIDs.contains(menuMetric.id))
                 }
             }
-            if fresh, !window.unlimited, let percent = window.remainingPercent {
-                QuotaPaceTrack(remainingPercent: percent, tint: quotaColor(percent), pace: pace)
+            if presentation.observedAt != nil, !window.unlimited, let percent = window.remainingPercent {
+                QuotaPaceTrack(remainingPercent: percent, tint: fresh ? quotaColor(percent) : .secondary, pace: pace)
                     .padding(.vertical, 3)
                     .contentShape(Rectangle())
-                    .help(pace?.markerDescription ?? window.title + "，剩余 " + window.displayValue)
+                    .help(pace?.markerDescription ?? [window.title + "，剩余 " + presentation.value(window.displayValue), presentation.observation()].compactMap { $0 }.joined(separator: "；"))
             }
             HStack {
-                if !fresh {
-                    Text("上次 \(window.displayValue)")
-                } else if let remaining = window.remaining, let limit = window.limit, window.unit != "percent" {
-                    Text("\(formatted(remaining)) / \(formatted(limit)) \(window.unit)")
+                if let remaining = window.remaining, let limit = window.limit, window.unit != "percent" {
+                    Text(presentation.value("\(formatted(remaining)) / \(formatted(limit)) \(window.unit)"))
                 }
                 Spacer(minLength: 4)
                 if let reset = window.resetsAt {
@@ -677,8 +801,9 @@ struct DashboardView: View {
                         }
                         .help(reset.formatted(date: .complete, time: .complete))
                     } else {
-                        Text("上次预计 \(reset.formatted(date: .abbreviated, time: .shortened)) 重置")
+                        Text(presentation.value(reset.formatted(date: .abbreviated, time: .shortened)) + " 重置")
                             .monospacedDigit()
+                            .help(presentation.observation() ?? window.title)
                     }
                 }
             }
@@ -687,12 +812,14 @@ struct DashboardView: View {
         }
     }
 
-    private func smallMetric(_ label: String, value: String, fresh: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
+    private func smallMetric(_ label: String, value: String, reading: AccountReading) -> some View {
+        let presentation = AccountReadingPresentation(reading: reading, at: store.now)
+        return HStack(alignment: .firstTextBaseline, spacing: 5) {
             Text(label).foregroundStyle(.secondary)
-            Text(fresh ? value : "当前未知").fontWeight(.medium).monospacedDigit()
-            if !fresh { Text("上次 \(value)").foregroundStyle(.tertiary) }
+            Text(presentation.value(value)).fontWeight(.medium).monospacedDigit()
+                .foregroundStyle(presentation.freshness == .fresh ? .primary : .secondary)
         }.font(.system(size: 11))
+        .help(presentation.observation() ?? label)
     }
 
     private func accountDetails(_ account: AccountConfig, reading: AccountReading, fresh: Bool) -> some View {
@@ -807,8 +934,11 @@ struct DashboardView: View {
     }
 
     private func removeButton(_ account: AccountConfig) -> some View {
-        Button("移除此账号", role: .destructive) { store.remove(account) }
-            .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(.secondary)
+        HStack(spacing: 14) {
+            Button("关闭此账号") { store.setAccountEnabled(account, enabled: false) }
+            Button("移除此账号", role: .destructive) { store.remove(account) }
+        }
+        .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(.secondary)
     }
 
     private var settings: some View {
@@ -828,17 +958,28 @@ struct DashboardView: View {
                 }
                 .labelsHidden().frame(width: 100)
             }
-            VStack(alignment: .leading, spacing: 5) {
-                Toggle("临期提醒", isOn: Binding(
-                    get: { store.expiryAlertsEnabled },
-                    set: { store.setExpiryAlertsEnabled($0) }
-                ))
-                .toggleStyle(.switch).controlSize(.small)
-                Text("余量较多且临近重置时，在菜单栏下方提醒一次。")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            menuNoticeSettings
             Divider()
+            if !store.disabledAccounts.isEmpty {
+                VStack(alignment: .leading, spacing: 9) {
+                    Text("已关闭账号").font(.system(size: 12, weight: .semibold))
+                    ForEach(store.disabledAccounts) { account in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(store.accountIdentityLabel(account))
+                                    .lineLimit(2).truncationMode(.middle)
+                                    .help(store.accountIdentityHelp(account))
+                                Text(account.displayService).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            Button("重新启用") { store.setAccountEnabled(account, enabled: true) }
+                                .buttonStyle(.link).font(.caption)
+                                .accessibilityLabel("重新启用 " + store.accountIdentityLabel(account))
+                        }
+                    }
+                }
+                Divider()
+            }
             if !store.snapshotSources.isEmpty {
                 ForEach(store.snapshotSources) { source in
                     VStack(alignment: .leading, spacing: 5) {
@@ -874,6 +1015,41 @@ struct DashboardView: View {
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
     }
 
+    private var menuNoticeSettings: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Toggle("菜单栏提醒", isOn: noticeBinding(\.enabled))
+                .font(.system(size: 12, weight: .semibold))
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("临近重置且仍有余量", isOn: noticeBinding(\.useBeforeReset))
+                Toggle("余量不足", isOn: noticeBinding(\.lowBalance))
+                Toggle("进入新周期", isOn: noticeBinding(\.newCycle))
+                Toggle("重置卡即将到期", isOn: noticeBinding(\.resetCardExpiry))
+                Toggle("账号需要登录", isOn: noticeBinding(\.needsLogin))
+                HStack(spacing: 8) {
+                    Picker("静默开始", selection: noticeBinding(\.quietStart)) {
+                        ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) }
+                    }
+                    Picker("结束", selection: noticeBinding(\.quietEnd)) {
+                        ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) }
+                    }
+                }
+                Text("使用日历时区；开始与结束相同表示不静默。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .disabled(!store.noticePreferences.enabled)
+        }
+        .toggleStyle(.switch).controlSize(.small)
+    }
+
+    private func noticeBinding<Value>(_ keyPath: WritableKeyPath<NoticePreferences, Value>) -> Binding<Value> {
+        Binding(get: { store.noticePreferences[keyPath: keyPath] }, set: { value in
+            var preferences = store.noticePreferences
+            preferences[keyPath: keyPath] = value
+            store.updateNoticePreferences(preferences)
+        })
+    }
+
     private var menuQuotaSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -882,17 +1058,17 @@ struct DashboardView: View {
                 Text("已选 \(selectedMenuQuotaCount) 项")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
-            Toggle("显示 Agent 前缀", isOn: Binding(
+            Toggle("显示 Agent 图标", isOn: Binding(
                 get: { store.showsAgentPrefix },
                 set: { store.setShowsAgentPrefix($0) }
             ))
             .toggleStyle(.switch).controlSize(.small)
-            .help("例如 Codex 63%；关闭后仅显示数值。")
+            .help("关闭后仅显示数值。")
             if store.availableMenuMetrics.isEmpty {
                 Text("暂无可显示的额度")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                ForEach(store.orderedAccounts) { account in
+                ForEach(store.orderedAccounts.filter(\.enabled)) { account in
                     let metrics = store.availableMenuMetrics.filter { $0.accountID == account.id }
                     if !metrics.isEmpty {
                         VStack(alignment: .leading, spacing: 7) {

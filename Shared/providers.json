@@ -1,0 +1,336 @@
+{
+  "version": 1,
+  "defaultProviderKey": "other",
+  "defaultAccountWeight": 10000,
+  "providerWeights": {
+    "openai": 100,
+    "anthropic": 200,
+    "xai": 300,
+    "cursor": 400,
+    "today": 500,
+    "google": 600,
+    "antigravity": 650,
+    "other": 900
+  },
+  "accountWeights": {
+    "codex-1": 100,
+    "codex-2": 200,
+    "chatgpt-dots": 300,
+    "chatgpt-chat": 400,
+    "claude-1": 100,
+    "claude-2": 200,
+    "grok": 100,
+    "grok-bot": 200,
+    "cursor": 100,
+    "today-cn": 100,
+    "today-global": 200,
+    "gemini-web": 100,
+    "gemini-web-3": 150,
+    "gemini-web-2": 200,
+    "gemini-cli": 300,
+    "gemini-cli-2": 400,
+    "gemini-api": 500,
+    "gemini-api-2": 600,
+    "antigravity": 100,
+    "antigravity-2": 200
+  },
+  "nativePrefixes": {
+    "codex": "Codex",
+    "claude": "Claude",
+    "grok": "Grok"
+  },
+  "displayPrefixes": {
+    "codex": {
+      "text": "Codex",
+      "preserveNumber": true,
+      "logo": "openai"
+    },
+    "openaicodex": {
+      "text": "Codex",
+      "preserveNumber": true,
+      "logo": "openai"
+    },
+    "chatgpt": {
+      "text": "ChatGPT",
+      "preserveNumber": true,
+      "logo": "openai"
+    },
+    "openai": {
+      "text": "OpenAI",
+      "preserveNumber": true,
+      "logo": "openai"
+    },
+    "claude": {
+      "text": "Claude",
+      "preserveNumber": true,
+      "logo": "claude"
+    },
+    "claudecode": {
+      "text": "Claude",
+      "preserveNumber": true,
+      "logo": "claude"
+    },
+    "anthropic": {
+      "text": "Anthropic",
+      "preserveNumber": true,
+      "logo": "anthropic"
+    },
+    "grok": {
+      "text": "Grok",
+      "preserveNumber": true
+    },
+    "grokbuild": {
+      "text": "Grok",
+      "preserveNumber": true
+    },
+    "xai": {
+      "text": "xAI",
+      "preserveNumber": true
+    },
+    "grokbot": {
+      "text": "GrokBot",
+      "preserveNumber": true
+    },
+    "cursor": {
+      "text": "Cursor",
+      "preserveNumber": true
+    },
+    "todayai": {
+      "text": "TodayAI",
+      "preserveNumber": true
+    },
+    "todayai中国版": {
+      "text": "TodayAI 中国版",
+      "preserveNumber": false
+    },
+    "todaycn": {
+      "text": "TodayAI 中国版",
+      "preserveNumber": false
+    },
+    "todayai全球版": {
+      "text": "TodayAI 全球版",
+      "preserveNumber": false
+    },
+    "todayglobal": {
+      "text": "TodayAI 全球版",
+      "preserveNumber": false
+    },
+    "geminicli": {
+      "text": "Gemini CLI",
+      "preserveNumber": true,
+      "logo": "googlegemini"
+    },
+    "geminiweb": {
+      "text": "Gemini Web",
+      "preserveNumber": true,
+      "logo": "googlegemini"
+    },
+    "geminiapi": {
+      "text": "Gemini API",
+      "preserveNumber": true,
+      "logo": "googlegemini"
+    },
+    "antigravitycli": {
+      "text": "AG CLI",
+      "preserveNumber": true
+    },
+    "antigravity": {
+      "text": "Antigravity",
+      "preserveNumber": true,
+      "logo": "antigravity"
+    }
+  },
+  "providerRules": [
+    {
+      "providerKey": "google",
+      "aliases": [
+        "google",
+        "gemini",
+        "gemini cli",
+        "gemini web",
+        "gemini api",
+        "antigravity cli",
+        "geminicli",
+        "geminiweb",
+        "geminiapi",
+        "ag cli"
+      ]
+    },
+    {
+      "providerKey": "antigravity",
+      "products": [
+        "antigravity"
+      ],
+      "aliases": [
+        "antigravity"
+      ],
+      "sourceIDs": [
+        "antigravity"
+      ],
+      "sourcePrefixes": [
+        "antigravity-"
+      ],
+      "caseInsensitiveSource": true
+    },
+    {
+      "providerKey": "google",
+      "products": [
+        "gemini-cli",
+        "gemini-web",
+        "gemini-api"
+      ]
+    },
+    {
+      "providerKey": "today",
+      "products": [
+        "today-cn",
+        "today-global"
+      ],
+      "aliasPrefixes": [
+        "todayai"
+      ]
+    },
+    {
+      "providerKey": "cursor",
+      "products": [
+        "cursor"
+      ],
+      "aliases": [
+        "cursor"
+      ]
+    },
+    {
+      "providerKey": "anthropic",
+      "products": [
+        "claude"
+      ],
+      "aliases": [
+        "anthropic",
+        "claude",
+        "claude code",
+        "claudecode"
+      ]
+    },
+    {
+      "providerKey": "xai",
+      "products": [
+        "grok",
+        "grok-bot"
+      ],
+      "aliases": [
+        "xai",
+        "x.ai",
+        "grok",
+        "grok build",
+        "grok bot",
+        "grokbot",
+        "grokbuild"
+      ]
+    },
+    {
+      "providerKey": "openai",
+      "products": [
+        "codex",
+        "chatgpt-dots",
+        "chatgpt-chat"
+      ],
+      "aliases": [
+        "openai",
+        "codex",
+        "chatgpt",
+        "openai codex",
+        "openaicodex"
+      ]
+    },
+    {
+      "providerKey": "openai",
+      "sourceIDs": [
+        "codex"
+      ],
+      "sourcePrefixes": [
+        "codex-",
+        "chatgpt-"
+      ]
+    },
+    {
+      "providerKey": "anthropic",
+      "sourceIDs": [
+        "claude"
+      ],
+      "sourcePrefixes": [
+        "claude-"
+      ]
+    },
+    {
+      "providerKey": "xai",
+      "sourceIDs": [
+        "grok"
+      ],
+      "sourcePrefixes": [
+        "grok-"
+      ]
+    },
+    {
+      "providerKey": "cursor",
+      "sourceIDs": [
+        "cursor"
+      ],
+      "sourcePrefixes": [
+        "cursor-"
+      ]
+    },
+    {
+      "providerKey": "today",
+      "sourcePrefixes": [
+        "today-"
+      ]
+    },
+    {
+      "providerKey": "google",
+      "sourcePrefixes": [
+        "gemini-"
+      ]
+    }
+  ],
+  "urgencyWindowOverrides": {
+    "Cursor": [
+      "api"
+    ]
+  },
+  "chatProductOrSourceIDs": [
+    "chatgpt-dots",
+    "chatgpt-chat",
+    "today-cn",
+    "today-global",
+    "gemini-web"
+  ],
+  "nonCodingProductOrSourceIDs": [
+    "gemini-api"
+  ],
+  "nonCodingSourcePrefixes": [
+    "gemini-api-",
+    "gemini-web-",
+    "today-"
+  ],
+  "nonCodingServices": [
+    "gemini api",
+    "gemini web",
+    "chatgpt dots",
+    "chatgpt 聊天"
+  ],
+  "nonCodingServicePrefixes": [
+    "todayai"
+  ],
+  "reportedResetProducts": [
+    "codex",
+    "claude",
+    "today-cn",
+    "today-global"
+  ],
+  "defaultAccountNumbers": {
+    "antigravity-2": {
+      "serviceLabel": "Antigravity",
+      "number": 2
+    }
+  }
+}

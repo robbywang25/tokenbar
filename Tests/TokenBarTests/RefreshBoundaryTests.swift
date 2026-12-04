@@ -8,7 +8,7 @@ final class RefreshBoundaryTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let gate = ReadGate(data: fixture.document)
-        let client = ProviderClient(credentialReader: { _, _ in XCTFail("No credential reads expected"); throw ProviderError.needsAuth },
+        let client = ProviderClient(credentialReader: { _, _ in XCTFail("No credential reads expected"); throw ProviderError.needsAuth }, credentialKeychain: OAuthFakeKeychain(),
                                     sshReader: { _ in await gate.read() })
         let store = fixture.store(client: client)
         defer { store.stop() }

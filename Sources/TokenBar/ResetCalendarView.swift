@@ -120,7 +120,7 @@ struct ResetCalendarView: View {
         let color: Color = event.status == .scheduled ? .accentColor : .secondary
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(formatted(event.resetsAt, "HH:mm"))
+                Text(event.resetTime(calendar: calendar))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .fixedSize()
                 Text(event.service).font(.system(size: 11, weight: .semibold))
@@ -129,6 +129,9 @@ struct ResetCalendarView: View {
             Text(event.accountName).font(.system(size: 11))
                 .foregroundStyle(event.status == .scheduled ? .primary : .secondary)
             Text(event.windowLabel).font(.system(size: 10)).foregroundStyle(.secondary)
+            if let observation = event.observationText(at: store.now, calendar: calendar) {
+                Text(observation).font(.system(size: 10)).foregroundStyle(.secondary)
+            }
             if let status = event.status.label {
                 Text(status).font(.system(size: 10)).foregroundStyle(.secondary)
             }
@@ -138,6 +141,7 @@ struct ResetCalendarView: View {
         .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
         .overlay(alignment: .leading) { RoundedRectangle(cornerRadius: 1).fill(color.opacity(0.7)).frame(width: 2) }
         .accessibilityElement(children: .combine)
-        .help(formatted(event.resetsAt, "yyyy-MM-dd HH:mm zzz"))
+        .help([formatted(event.resetsAt, "yyyy-MM-dd HH:mm zzz"),
+               event.observationText(at: store.now, calendar: calendar)].compactMap { $0 }.joined(separator: " · "))
     }
 }

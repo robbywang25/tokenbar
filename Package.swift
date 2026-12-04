@@ -6,8 +6,10 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [.executable(name: "TokenBar", targets: ["TokenBar"])],
     targets: [
-        .target(name: "TokenBarWidgetShared", path: "Shared"),
-        .executableTarget(name: "TokenBar", dependencies: ["TokenBarWidgetShared"]),
+        .target(name: "TokenBarWidgetShared", path: "Shared", resources: [.process("providers.json")]),
+        .executableTarget(name: "TokenBar", dependencies: ["TokenBarWidgetShared"], plugins: [.plugin(name: "GenerateBrandLogoPaths")]),
+        .executableTarget(name: "GenerateBrandLogoPathsTool", path: "Tools/GenerateBrandLogoPaths"),
+        .plugin(name: "GenerateBrandLogoPaths", capability: .buildTool(), dependencies: ["GenerateBrandLogoPathsTool"]),
         .testTarget(name: "TokenBarTests", dependencies: ["TokenBar", "TokenBarWidgetShared"])
     ]
 )

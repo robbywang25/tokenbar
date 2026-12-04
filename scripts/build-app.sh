@@ -5,8 +5,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${TOKENBAR_DIST_DIR:-$ROOT_DIR/dist}"
 SIGN_IDENTITY="${TOKENBAR_SIGN_IDENTITY:--}"
-VERSION="${TOKENBAR_VERSION:-0.4.7}"
-BUILD_NUMBER="${TOKENBAR_BUILD_NUMBER:-31}"
+VERSION="${TOKENBAR_VERSION:-0.5.0}"
+BUILD_NUMBER="${TOKENBAR_BUILD_NUMBER:-32}"
 ARCHS=()
 WITH_WIDGET=false
 
@@ -20,8 +20,8 @@ The default builds for this Mac and signs ad hoc for local use.
 Developer ID Application signing identity. Ad-hoc builds stay menu-bar-only.
 
 Optional environment variables:
-  TOKENBAR_VERSION          Marketing version (default: 0.4.7)
-  TOKENBAR_BUILD_NUMBER     Bundle build number (default: 31)
+  TOKENBAR_VERSION          Marketing version (default: 0.5.0)
+  TOKENBAR_BUILD_NUMBER     Bundle build number (default: 32)
   TOKENBAR_DIST_DIR         Output directory (default: ./dist)
   TOKENBAR_SIGN_IDENTITY    Apple Development / Developer ID Application; default: -
 
@@ -117,6 +117,8 @@ fi
 chmod 755 "$STAGED_APP/Contents/MacOS/TokenBar"
 cp "$ROOT_DIR/Resources/Info.plist" "$STAGED_APP/Contents/Info.plist"
 cp "$ROOT_DIR/LICENSE" "$STAGED_APP/Contents/Resources/LICENSE"
+cp "$ROOT_DIR/Shared/providers.json" "$STAGED_APP/Contents/Resources/providers.json"
+cp -R "$ROOT_DIR/Resources/BrandLogos" "$STAGED_APP/Contents/Resources/BrandLogos"
 swift "$ROOT_DIR/scripts/generate-icon.swift" "$STAGE_DIR/TokenBar.iconset"
 iconutil -c icns "$STAGE_DIR/TokenBar.iconset" -o "$STAGED_APP/Contents/Resources/TokenBar.icns"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$STAGED_APP/Contents/Info.plist"
@@ -129,6 +131,7 @@ if "$WITH_WIDGET"; then
   WIDGET_PATH="$STAGED_APP/Contents/PlugIns/TokenBarWidget.appex"
   mkdir -p "$WIDGET_PATH/Contents/MacOS" "$WIDGET_PATH/Contents/Resources"
   cp "$ROOT_DIR/Resources/WidgetInfo.plist" "$WIDGET_PATH/Contents/Info.plist"
+  cp "$ROOT_DIR/Shared/providers.json" "$WIDGET_PATH/Contents/Resources/providers.json"
   cp "$STAGED_APP/Contents/Resources/TokenBar.icns" "$WIDGET_PATH/Contents/Resources/TokenBar.icns"
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$WIDGET_PATH/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$WIDGET_PATH/Contents/Info.plist"

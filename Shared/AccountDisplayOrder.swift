@@ -16,13 +16,8 @@ public struct AccountDisplayOrder: Codable, Equatable, Sendable {
         self.accountWeight = accountWeight
     }
 
-    public static let providerWeights = ["openai": 100, "anthropic": 200, "xai": 300,
-        "cursor": 400, "today": 500, "google": 600, "antigravity": 650, "other": 900]
-    private static let accountWeights = ["codex-1": 100, "codex-2": 200,
-        "chatgpt-dots": 300, "chatgpt-chat": 400, "claude-1": 100, "claude-2": 200,
-        "grok": 100, "grok-bot": 200, "cursor": 100, "today-cn": 100, "today-global": 200,
-        "gemini-web": 100, "gemini-web-3": 150, "gemini-web-2": 200, "gemini-cli": 300, "gemini-cli-2": 400,
-        "gemini-api": 500, "gemini-api-2": 600, "antigravity": 100, "antigravity-2": 200]
+    public static var providerWeights: [String: Int] { ProviderCatalog.shared.providerWeights }
+    private static var accountWeights: [String: Int] { ProviderCatalog.shared.accountWeights }
 
     public var isValid: Bool {
         version == 1 && Self.providerWeights[providerKey] != nil &&
@@ -33,48 +28,13 @@ public struct AccountDisplayOrder: Codable, Equatable, Sendable {
         value.hasPrefix("god:") ? String(value.dropFirst(4)) : value
     }
 
-    private static func strippingTrailingNumber(_ value: String) -> String {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let range = trimmed.range(of: " [0-9]{1,3}\\z", options: .regularExpression) else { return trimmed }
-        return String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     public static func providerKey(product: String? = nil, provider: String? = nil, sourceID: String = "") -> String {
-        let product = product?.lowercased() ?? ""
-        let rawProvider = provider?.lowercased() ?? ""
-        let baseProvider = strippingTrailingNumber(rawProvider)
-        let id = Self.sourceID(sourceID)
-        let lowerID = id.lowercased()
-        if ["google", "gemini", "gemini cli", "gemini web", "gemini api", "antigravity cli", "geminicli", "geminiweb", "geminiapi", "ag cli"].contains(rawProvider)
-            || ["google", "gemini", "gemini cli", "gemini web", "gemini api", "antigravity cli", "geminicli", "geminiweb", "geminiapi", "ag cli"].contains(baseProvider) {
-            return "google"
-        }
-        if product == "antigravity" || rawProvider == "antigravity" || baseProvider == "antigravity"
-            || lowerID == "antigravity" || lowerID.hasPrefix("antigravity-") {
-            return "antigravity"
-        }
-        if ["gemini-cli", "gemini-web", "gemini-api"].contains(product) { return "google" }
-        if ["today-cn", "today-global"].contains(product) || rawProvider.hasPrefix("todayai") || baseProvider.hasPrefix("todayai") { return "today" }
-        if product == "cursor" || rawProvider == "cursor" || baseProvider == "cursor" { return "cursor" }
-        if product == "claude" || ["anthropic", "claude", "claude code", "claudecode"].contains(rawProvider)
-            || ["anthropic", "claude", "claude code", "claudecode"].contains(baseProvider) { return "anthropic" }
-        if ["grok", "grok-bot"].contains(product) || ["xai", "x.ai", "grok", "grok build", "grok bot", "grokbot", "grokbuild"].contains(rawProvider)
-            || ["xai", "x.ai", "grok", "grok build", "grok bot", "grokbot", "grokbuild"].contains(baseProvider) { return "xai" }
-        if ["codex", "chatgpt-dots", "chatgpt-chat"].contains(product) || ["openai", "codex", "chatgpt", "openai codex", "openaicodex"].contains(rawProvider)
-            || ["openai", "codex", "chatgpt", "openai codex", "openaicodex"].contains(baseProvider) { return "openai" }
-        // Older local snapshot producers may supply only their stable slot ID.
-        if id == "codex" || id.hasPrefix("codex-") || id.hasPrefix("chatgpt-") { return "openai" }
-        if id == "claude" || id.hasPrefix("claude-") { return "anthropic" }
-        if id == "grok" || id.hasPrefix("grok-") { return "xai" }
-        if id == "cursor" || id.hasPrefix("cursor-") { return "cursor" }
-        if id.hasPrefix("today-") { return "today" }
-        if id.hasPrefix("gemini-") { return "google" }
-        return "other"
+        ProviderCatalog.shared.providerKey(product: product, provider: provider, sourceID: sourceID)
     }
 
     public static func fallback(providerKey: String, sourceID: String) -> Self {
-        let key = providerWeights[providerKey] == nil ? "other" : providerKey
-        return Self(providerKey: key, providerWeight: providerWeights[key]!, accountWeight: accountWeights[Self.sourceID(sourceID)] ?? 10_000)
+        let key = providerWeights[providerKey] == nil ? ProviderCatalog.shared.defaultProviderKey : providerKey
+        return Self(providerKey: key, providerWeight: providerWeights[key]!, accountWeight: accountWeights[Self.sourceID(sourceID)] ?? ProviderCatalog.shared.defaultAccountWeight)
     }
 
     public func resolved(providerKey: String, sourceID: String) -> Self {

@@ -161,13 +161,13 @@ final class ResetCalendarTests: XCTestCase {
         XCTAssertFalse(updated.events.contains { $0.resetsAt == reset })
     }
 
-    func testMonthlySummaryCountsOnlyFutureStaleResets() {
+    func testMonthlySummaryCountsPastAndStaleResetsWithoutASecondStaleLabel() {
         let first = account()
         let past = window("weekly", reset: now)
         let future = window("daily", reset: now.addingTimeInterval(3_600))
         let result = model([first], [first.id: reading([past, future])])
         XCTAssertEqual(result.events.map(\.status), [.expired, .stale])
-        XCTAssertEqual(result.summary(in: result.events), "本月 2 项重置，1 项待核实")
+        XCTAssertEqual(result.summary(in: result.events), "本月 2 项重置")
         XCTAssertEqual(result.summary(in: []), "本月暂无已知重置")
         let scheduled = model([first], [first.id: reading([future])])
         XCTAssertEqual(scheduled.summary(in: scheduled.events), "本月 1 项重置")
@@ -195,6 +195,46 @@ final class ResetCalendarTests: XCTestCase {
         XCTAssertEqual(hidden.missingAccounts, 1)
         XCTAssertTrue(ResetCalendarModel(accounts: [disabled], readings: [:], history: history, now: now, identity: { $0.name }).events.isEmpty)
         XCTAssertFalse(history.accounts[disabled.id]?.archived.isEmpty ?? true)
+    }
+
+    func testStaleCalendarTimeUsesTildeAndRealObservationTime() {
+        let first = account()
+        var value = reading([window(reset: now.addingTimeInterval(3_600))])
+        value.lastSuccessAt = now.addingTimeInterval(-30)
+        value.sourceCollectedAt = now.addingTimeInterval(-180)
+        let result = model([first], [first.id: value])
+        let event = result.events[0]
+        XCTAssertEqual(event.freshnessLevel, .stale)
+        XCTAssertEqual(event.resetTime(calendar: calendar("UTC")), "~01:00")
+        XCTAssertEqual(event.observationText(at: now, calendar: calendar("UTC")), "上次 10/14 23:57")
+        XCTAssertNil(event.status.label)
+    }
+
+    func testFreshAndPastCalendarDatesKeepDistinctTemporalRendering() {
+        let first = account()
+        let fresh = model([first], [first.id: reading([window(reset: now.addingTimeInterval(3_600))])]).events[0]
+        XCTAssertEqual(fresh.resetTime(calendar: calendar("UTC")), "01:00")
+        XCTAssertNil(fresh.observationText(at: now, calendar: calendar("UTC")))
+        let past = model([first], [first.id: reading([window(reset: now)], status: .stale)]).events[0]
+        XCTAssertEqual(past.freshnessLevel, .stale, "Past-date presentation must not change the reading classification.")
+        XCTAssertEqual(past.resetTime(calendar: calendar("UTC")), "00:00")
+        XCTAssertEqual(past.status.label, "已过期")
+        XCTAssertNil(past.observationText(at: now, calendar: calendar("UTC")))
+    }
+
+    func testRememberedCalendarUsesStoredObservationWithoutInventingMissingLegacyTime() {
+        let first = account(), reset = now.addingTimeInterval(3_600)
+        var history = ResetCalendarHistory()
+        history.accounts[first.id] = .init(sourceSignature: AccountEmail.sourceSignature(first),
+            lastObservedAt: now.addingTimeInterval(-600),
+            pending: [QuotaResetRecord(id: "daily", label: "每日", group: "default", resetsAt: reset)])
+        let result = ResetCalendarModel(accounts: [first], readings: [:], history: history, now: now, identity: { $0.name })
+        XCTAssertEqual(result.events[0].resetTime(calendar: calendar("UTC")), "~01:00")
+        XCTAssertEqual(result.events[0].observationText(at: now, calendar: calendar("UTC")), "上次 10/14 23:50")
+        history.accounts[first.id]?.lastObservedAt = nil
+        let legacy = ResetCalendarModel(accounts: [first], readings: [:], history: history, now: now, identity: { $0.name })
+        XCTAssertEqual(legacy.events[0].resetTime(calendar: calendar("UTC")), "~01:00")
+        XCTAssertNil(legacy.events[0].observationText(at: now, calendar: calendar("UTC")))
     }
 
     func testCalendarEligibleAndCodingOnlyFilterAccountsCleanly() {

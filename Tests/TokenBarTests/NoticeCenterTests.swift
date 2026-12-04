@@ -1,0 +1,251 @@
+import Foundation
+import XCTest
+@testable import TokenBar
+
+final class NoticeCenterTests: XCTestCase {
+    private let now = ISO8601DateFormatter().date(from: "2026-12-02T12:00:00Z")!
+    private let utc = TimeZone(secondsFromGMT: 0)!
+    private func fixture(_ body: (URL, UserDefaults) throws -> Void) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "NoticeCenterTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+        try body(root, defaults)
+    }
+    private func reading(_ account: AccountConfig, percent: Double = 94) -> AccountReading {
+        AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+            windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: percent,
+                resetsAt: now.addingTimeInterval(3600), startsAt: now.addingTimeInterval(-601_200))])
+    }
+    private func center(_ root: URL, _ defaults: UserDefaults, state: QuotaInsightState = QuotaInsightState(),
+                        preferences: QuotaInsightPreferences = QuotaInsightPreferences()) -> NoticeCenter {
+        NoticeCenter(persistence: PersistenceStore(directory: root), defaults: defaults,
+            insightPreferences: preferences, insightState: state)
+    }
+    private func take(_ center: NoticeCenter, account: AccountConfig, reading: AccountReading,
+                      state: QuotaInsightState = QuotaInsightState(), at: Date? = nil) -> MenuBarNotice? {
+        center.takeNext(accounts: [account], readings: [account.id: reading], insightState: state,
+            insightPreferences: QuotaInsightPreferences(), now: at ?? now, timeZone: utc, identity: { _ in "测试账号" })
+    }
+
+    func testAllKindsShareMasterSwitchAndQuietHours() throws {
+        try fixture { root, defaults in
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            let center = center(root, defaults)
+            var preferences = center.preferences; preferences.quietStart = 10; preferences.quietEnd = 14
+            center.updatePreferences(preferences)
+            XCTAssertNil(take(center, account: account, reading: reading(account)))
+            preferences.quietEnd = preferences.quietStart; preferences.enabled = false
+            center.updatePreferences(preferences)
+            XCTAssertNil(take(center, account: account, reading: reading(account)))
+            preferences.enabled = true; center.updatePreferences(preferences)
+            XCTAssertEqual(take(center, account: account, reading: reading(account))?.kind, .useBeforeReset)
+        }
+    }
+
+    func testLegacyPreferencesMigrateEveryKindAndQuietHours() throws {
+        try fixture { root, defaults in
+            defaults.set(false, forKey: "expiryAlertsEnabled.v1")
+            let legacy = QuotaInsightPreferences(quietStart: 13, quietEnd: 15, passiveNotices: true)
+            let migrated = center(root, defaults, preferences: legacy)
+            XCTAssertTrue(migrated.preferences.enabled)
+            XCTAssertFalse(migrated.preferences.useBeforeReset)
+            XCTAssertTrue(migrated.preferences.lowBalance && migrated.preferences.newCycle)
+            XCTAssertTrue(migrated.preferences.resetCardExpiry && migrated.preferences.needsLogin)
+            XCTAssertEqual(migrated.preferences.quietStart, 13)
+            XCTAssertEqual(migrated.preferences.quietEnd, 15)
+            var preferences = migrated.preferences; preferences.needsLogin = false; preferences.enabled = false
+            migrated.updatePreferences(preferences)
+            XCTAssertEqual(center(root, defaults).preferences, preferences)
+        }
+    }
+
+    func testLegacyExpiryReceiptsMigrateWithoutRefiringAcrossRestartAndDisable() throws {
+        try fixture { root, defaults in
+            var account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            let r = reading(account), reset = now.addingTimeInterval(3600)
+            let old: [[String: Any]] = [["id": account.id.uuidString + "/weekly@" + String(reset.timeIntervalSince1970),
+                                        "resetsAt": reset.timeIntervalSinceReferenceDate]]
+            defaults.set(try JSONSerialization.data(withJSONObject: old), forKey: "expiryNoticeReceipts.v1")
+            let migrated = center(root, defaults)
+            XCTAssertFalse(migrated.readFailed)
+            XCTAssertNil(take(migrated, account: account, reading: r))
+            XCTAssertEqual(migrated.receipts.count, 1)
+            account.enabled = false
+            XCTAssertNil(take(migrated, account: account, reading: r))
+            account.enabled = true
+            XCTAssertNil(take(center(root, defaults), account: account, reading: r))
+            let data = try Data(contentsOf: root.appendingPathComponent("notice-receipts.json"))
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("Fixture"))
+        }
+    }
+
+    func testUnifiedQueueKeepsKindsIndependentAndUsesOneDedupePerCycle() throws {
+        try fixture { root, defaults in
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            let r = reading(account, percent: 5)
+            var state = QuotaInsightState()
+            state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: now)
+            let center = center(root, defaults)
+            var prefs = center.preferences; prefs.lowBalance = true; center.updatePreferences(prefs)
+            XCTAssertEqual(take(center, account: account, reading: r, state: state)?.kind, .lowBalance)
+            XCTAssertNil(take(center, account: account, reading: r, state: state))
+            state.events[0].id = String(repeating: "b", count: 64)
+            state.events[0].threshold = 20
+            XCTAssertNil(take(center, account: account, reading: r, state: state))
+            XCTAssertEqual(center.receipts.count, 1)
+            XCTAssertNil(take(self.center(root, defaults), account: account, reading: r, state: state))
+        }
+    }
+
+    func testUnknownLowQuotaCycleDeduplicatesThresholdChangesAcrossDeliveryMigrationAndPriming() throws {
+        try fixture { root, defaults in
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            var r = reading(account, percent: 15); r.windows[0].resetsAt = nil
+            var state = QuotaInsightState()
+            state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: now)
+            let first = state
+            let delivered = center(root, defaults)
+            var preferences = delivered.preferences; preferences.lowBalance = true
+            delivered.updatePreferences(preferences)
+            // The per-kind switch works independently of the old passive flag.
+            XCTAssertEqual(take(delivered, account: account, reading: r, state: state)?.kind, .lowBalance)
+            let next = now.addingTimeInterval(10)
+            r.windows[0].remainingPercent = 5; r.lastSuccessAt = next; r.checkedAt = next
+            state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: next)
+            XCTAssertEqual(state.events.count, 2)
+            XCTAssertNil(take(delivered, account: account, reading: r, state: state, at: next))
+            XCTAssertEqual(delivered.receipts.count, 1)
+            var legacy = first; legacy.notified = Set(first.events.map(\.id))
+            let migrated = center(root.appendingPathComponent("migrated"), defaults, state: legacy)
+            XCTAssertNil(take(migrated, account: account, reading: r, state: state, at: next))
+            let primed = center(root.appendingPathComponent("primed"), defaults)
+            XCTAssertTrue(primed.primeExisting(state: first, now: now))
+            XCTAssertNil(take(primed, account: account, reading: r, state: state, at: next))
+        }
+    }
+
+    func testAuthenticationWithoutDeadlineRetainsIndependentLoginEpisodes() throws {
+        try fixture { root, defaults in
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            var r = reading(account, percent: 90); r.status = .needsAuth
+            var state = QuotaInsightState()
+            let prefs = QuotaInsightPreferences()
+            state.update(accounts: [account], readings: [account.id: r], preferences: prefs, now: now)
+            let center = center(root, defaults)
+            var preferences = center.preferences; preferences.needsLogin = true
+            center.updatePreferences(preferences)
+            XCTAssertEqual(take(center, account: account, reading: r, state: state)?.kind, .needsLogin)
+            r.status = .connected
+            state.update(accounts: [account], readings: [account.id: r], preferences: prefs, now: now.addingTimeInterval(5))
+            r.status = .needsAuth
+            let next = now.addingTimeInterval(10)
+            state.update(accounts: [account], readings: [account.id: r], preferences: prefs, now: next)
+            XCTAssertEqual(take(center, account: account, reading: r, state: state, at: next)?.kind, .needsLogin)
+            XCTAssertEqual(center.receipts.count, 2)
+        }
+    }
+
+    func testNotifiedLegacyInsightMigratesToCycleKeyEvenWhenEventIDChanges() throws {
+        try fixture { root, defaults in
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            let r = reading(account, percent: 5)
+            var state = QuotaInsightState()
+            state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: now)
+            state.notified.insert(try XCTUnwrap(state.events.first?.id))
+            let center = center(root, defaults, state: state, preferences: QuotaInsightPreferences(passiveNotices: true))
+            state.notified = []; state.events[0].id = String(repeating: "c", count: 64)
+            XCTAssertNil(take(center, account: account, reading: r, state: state))
+            XCTAssertEqual(center.receipts.count, 1)
+        }
+    }
+
+    func testPrimingPersistsOnlyCanonicalReceiptsBeforeStartupSuppression() throws {
+        try fixture { root, defaults in
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            let r = reading(account, percent: 5)
+            var state = QuotaInsightState()
+            state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: now)
+            let center = center(root, defaults, preferences: QuotaInsightPreferences(passiveNotices: true))
+            XCTAssertTrue(center.primeExisting(state: state, now: now))
+            XCTAssertEqual(center.receipts.count, 1)
+            XCTAssertNil(take(center, account: account, reading: r, state: state))
+            let restored = self.center(root, defaults, preferences: QuotaInsightPreferences(passiveNotices: true))
+            XCTAssertNil(take(restored, account: account, reading: r, state: state))
+        }
+    }
+
+    @MainActor
+    func testCloudNoticePreferencesRoundTripKeepsLocalInboxFiltersAndLegacyKeysReadable() throws {
+        try fixture { sourceRoot, sourceDefaults in
+            try fixture { targetRoot, targetDefaults in
+                let source = AppStore(directory: sourceRoot, startTimers: false, defaults: sourceDefaults)
+                let target = AppStore(directory: targetRoot, startTimers: false, defaults: targetDefaults)
+                var notices = NoticePreferences()
+                notices.enabled = false; notices.useBeforeReset = false; notices.lowBalance = true
+                notices.newCycle = true; notices.needsLogin = true; notices.quietStart = 9; notices.quietEnd = 11
+                source.updateNoticePreferences(notices)
+                var local = target.insightPreferences; local.codingOnly = true; local.filter = .favorites
+                target.updateInsightPreferences(local)
+                let records = try source.exportCloudRecords()
+                XCTAssertNil(records["s:quotaInsightPreferences"])
+                try target.applyCloudRecords(records, switches: false)
+                XCTAssertNotEqual(target.noticePreferences, notices)
+                try target.applyCloudRecords(records, switches: true)
+                XCTAssertEqual(target.noticePreferences, notices)
+                XCTAssertTrue(target.insightPreferences.codingOnly)
+                XCTAssertEqual(target.insightPreferences.filter, .favorites)
+                let restored = AppStore(directory: targetRoot, startTimers: false, defaults: targetDefaults)
+                XCTAssertEqual(restored.noticePreferences, notices)
+                try target.applyCloudRecords(["s:expiryAlertsEnabled": .object(["value": .bool(true)])], switches: true)
+                XCTAssertTrue(target.noticePreferences.useBeforeReset)
+                let legacy = QuotaInsightPreferences(quietStart: 12, quietEnd: 14, passiveNotices: true)
+                try target.applyCloudRecords(["s:quotaInsightPreferences": .object(["value": try SyncJSON.encode(legacy)])], switches: true)
+                XCTAssertTrue(target.noticePreferences.lowBalance && target.noticePreferences.newCycle)
+                XCTAssertTrue(target.noticePreferences.resetCardExpiry && target.noticePreferences.needsLogin)
+                XCTAssertEqual(target.noticePreferences.quietStart, 12)
+                XCTAssertEqual(target.noticePreferences.quietEnd, 14)
+                XCTAssertTrue(target.insightPreferences.codingOnly)
+                XCTAssertEqual(target.insightPreferences.filter, .favorites)
+            }
+        }
+    }
+
+    @MainActor
+    func testStartupReceiptWriteFailureBlocksDeliveryAndPreservesIndependentIssues() throws {
+        try fixture { root, defaults in
+            let store = AppStore(directory: root, startTimers: false, defaults: defaults)
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            let r = reading(account, percent: 5)
+            store.accounts = [account]; store.readings = [account.id: r]
+            store.insightState.update(accounts: [account], readings: [account.id: r], preferences: store.insightPreferences, now: now)
+            store.insightState.notified.insert(try XCTUnwrap(store.insightState.events.first?.id))
+            var notices = NoticePreferences(); notices.lowBalance = true; notices.quietEnd = notices.quietStart
+            store.updateNoticePreferences(notices)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let victim = root.appendingPathComponent("protected.json")
+            let bytes = Data("synthetic protected state".utf8); try bytes.write(to: victim)
+            try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("notice-receipts.json"), withDestinationURL: victim)
+            store.setIssue(.insightsWriteFailed, "提醒观察记录写入失败")
+            XCTAssertNil(store.takeNextNotice(at: now))
+            XCTAssertFalse(store.insightsPrimed)
+            XCTAssertFalse(store.insightState.notified.isEmpty)
+            XCTAssertTrue(store.issues.contains { $0.key == .noticeReceiptsWriteFailed })
+            XCTAssertTrue(store.issues.contains { $0.key == .insightsWriteFailed })
+            XCTAssertEqual(try Data(contentsOf: victim), bytes)
+        }
+    }
+
+    func testUnreadableReceiptsArePreservedAndNoNoticeIsConsumed() throws {
+        try fixture { root, defaults in
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let file = root.appendingPathComponent("notice-receipts.json")
+            let bytes = Data("broken".utf8); try bytes.write(to: file)
+            let center = center(root, defaults)
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            XCTAssertTrue(center.readFailed)
+            XCTAssertNil(take(center, account: account, reading: reading(account)))
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+        }
+    }
+}

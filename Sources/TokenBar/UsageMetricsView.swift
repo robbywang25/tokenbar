@@ -6,17 +6,23 @@ struct UsageMetricsView: View {
     var expanded = false
 
     var body: some View {
-        let fresh = reading.isFresh(at: now)
+        let presentation = AccountReadingPresentation(reading: reading, at: now)
+        let fresh = presentation.freshness == .fresh
         VStack(alignment: .leading, spacing: 6) {
             ForEach(reading.usageMetrics ?? []) { metric in
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("\(fresh ? "" : "上次记录 · ")\(metric.label) 已用 \(metric.displayValue)")
+                    Text(metric.displayText(reading: reading, at: now))
                         .foregroundStyle(fresh ? .primary : .secondary)
+                        .help(presentation.observation() ?? metric.label)
                     if expanded {
                         Text("\(metric.startsAt.formatted(date: .abbreviated, time: .shortened)) — \(metric.endsAt.formatted(date: .abbreviated, time: .shortened))")
                             .foregroundStyle(.secondary)
-                        Text("采样于 \(metric.observedAt.formatted(date: .abbreviated, time: .standard))")
-                            .foregroundStyle(.tertiary)
+                        if fresh {
+                            Text("采样于 \(metric.observedAt.formatted(date: .abbreviated, time: .standard))")
+                                .foregroundStyle(.tertiary)
+                        } else if let observation = presentation.observation() {
+                            Text(observation).foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)

@@ -6,6 +6,47 @@ import TokenBarWidgetShared
 final class WidgetSnapshotTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_791_676_800)
 
+    @MainActor
+    func testProjectedAPIMetricDeadlineAndObservationMatchSharedFreshness() throws {
+        let fixture = try Fixture(); defer { fixture.remove() }
+        let store = fixture.store(), config = account("Fixture")
+        let sample = now.addingTimeInterval(-90)
+        store.accounts = [config]
+        store.readings[config.id] = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+            credits: 10, sourceCollectedAt: now.addingTimeInterval(-30), usageMetrics: [
+                UsageMetric(id: "requests", label: "请求", value: 42, unit: "requests",
+                    startsAt: sample.addingTimeInterval(-3_600), endsAt: sample, observedAt: sample)
+            ])
+        let snapshot = try XCTUnwrap(store.widgetSnapshot(at: now))
+        try snapshot.validate()
+        let row = snapshot.accounts[0]
+        XCTAssertEqual(row.observedAt, now)
+        XCTAssertEqual(row.valueObservedAt, sample)
+        XCTAssertEqual(row.freshUntil, now.addingTimeInterval(30))
+        XCTAssertEqual(row.freshnessLevel(at: now.addingTimeInterval(29)), .fresh)
+        XCTAssertEqual(row.freshnessLevel(at: now.addingTimeInterval(30)), .stale)
+        XCTAssertEqual(row.observationText(at: now.addingTimeInterval(30)),
+            FreshnessLevel.stale.observationText(observedAt: sample, at: now.addingTimeInterval(30)))
+    }
+
+    func testOptionalObservationTimeKeepsLegacySnapshotDecodableAndBoundsValidated() throws {
+        let legacy = validSnapshot()
+        let decoded = try JSONDecoder().decode(TokenBarWidgetSnapshot.self, from: JSONEncoder().encode(legacy))
+        XCTAssertNil(decoded.accounts[0].valueObservedAt)
+        XCTAssertNoThrow(try decoded.validate())
+        XCTAssertEqual(decoded.accounts[0].freshnessLevel(at: now), .fresh)
+        var updated = decoded
+        updated.accounts[0].valueObservedAt = now.addingTimeInterval(-30)
+        updated.accounts[0].freshUntil = now.addingTimeInterval(90)
+        let restored = try JSONDecoder().decode(TokenBarWidgetSnapshot.self, from: JSONEncoder().encode(updated))
+        XCTAssertEqual(restored, updated)
+        XCTAssertNoThrow(try restored.validate())
+        updated.accounts[0].valueObservedAt = now.addingTimeInterval(1)
+        XCTAssertThrowsError(try updated.validate())
+        updated.accounts[0].valueObservedAt = now.addingTimeInterval(-60)
+        XCTAssertThrowsError(try updated.validate(), "A host rewrite cannot extend the oldest observation's lifetime.")
+    }
+
     func testLegacyMetricWithoutResetDateDecodesAndOptionalDateRoundTrips() throws {
         let old = validSnapshot()
         let encoded = try JSONEncoder().encode(old)
@@ -111,7 +152,8 @@ final class WidgetSnapshotTests: XCTestCase {
         XCTAssertEqual(row.metrics.map(\.label), ["每周", "剩余点数"])
         XCTAssertEqual(row.metrics.map(\.value), ["42%", "125.5 点"])
         XCTAssertEqual(row.freshUntil, now.addingTimeInterval(120))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.path),
+                       "Projecting widget data must not seed presets or persist private readings")
     }
 
     @MainActor
@@ -378,7 +420,7 @@ final class WidgetSnapshotTests: XCTestCase {
             configuration.protocolClasses = [WidgetNoNetworkProtocol.self]
             let client = ProviderClient(sessionConfiguration: configuration, credentialReader: { _, _ in
                 XCTFail("Projection must not read credentials"); throw ProviderError.needsAuth
-            }, sshReader: { _ in
+            }, credentialKeychain: OAuthFakeKeychain(), sshReader: { _ in
                 XCTFail("Projection must not start SSH"); throw ProviderError.unavailable
             })
             return AppStore(directory: state, client: client, startTimers: false, defaults: defaults)

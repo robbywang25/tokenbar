@@ -4,6 +4,21 @@ import XCTest
 final class ProviderClientTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_791_504_000)
 
+    func testHTTPRateLimitAndServerRetryAfterReachProviderErrors() async throws {
+        defer { QuotaURLProtocol.handler = nil }
+        for status in [429, 503] {
+            QuotaURLProtocol.handler = { request, client, proto in
+                let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Retry-After": "37"])!
+                client.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client.urlProtocolDidFinishLoading(proto)
+            }
+            do {
+                _ = try await mockClient().get("https://fixture.example.test/quota", headers: [:])
+                XCTFail("A retryable HTTP response must fail the fetch.")
+            } catch { XCTAssertEqual(error as? ProviderError, .rateLimited(retryAfter: 37)) }
+        }
+    }
+
     private func json(_ object: Any) throws -> Data { try JSONSerialization.data(withJSONObject: object) }
 
     func testCodexKeepsDefaultReserveReviewAndCreditsSeparate() throws {
@@ -30,6 +45,66 @@ final class ProviderClientTests: XCTestCase {
             let data = try json(["rate_limit": ["primary_window": ["used_percent": invalid]]])
             XCTAssertThrowsError(try ProviderClient.parseCodex(data, at: now)) { XCTAssertEqual($0 as? ProviderError, .invalidData) }
         }
+    }
+
+    func testCodexPointsRequireEveryEnablingPermissionRegardlessOfBalance() throws {
+        func stage(_ credits: [String: Any], spendReached: Any, ordinary: Any = false) throws -> CodexUsageStage? {
+            let raw: [String: Any] = [
+                "rate_limit": ["allowed": ordinary, "primary_window": ["used_percent": 100]],
+                "credits": credits.merging(["balance": "42"]) { value, _ in value },
+                "spend_control": ["reached": spendReached],
+                "additional_rate_limits": [
+                    ["limit_name": "other", "rate_limit": ["allowed": false]],
+                    ["limit_name": "gpt-reserve", "rate_limit": ["allowed": true]]
+                ]
+            ]
+            return try ProviderClient.parseCodex(json(raw), at: now).codexUsageStage
+        }
+        let open = ["has_credits": true, "overage_limit_reached": false]
+        XCTAssertEqual(try stage(open, spendReached: false), .points)
+        XCTAssertEqual(try stage(open, spendReached: false, ordinary: true), .plan)
+        XCTAssertEqual(try stage(open, spendReached: false, ordinary: 0), .unconfirmed)
+        XCTAssertEqual(try stage(open, spendReached: 0), .unconfirmed)
+        XCTAssertEqual(try stage(["has_credits": true], spendReached: false), .unconfirmed)
+        XCTAssertEqual(try stage(["overage_limit_reached": false], spendReached: false), .unconfirmed)
+        XCTAssertEqual(try stage(open, spendReached: true), .reserve)
+        XCTAssertEqual(try stage(["has_credits": false], spendReached: NSNull()), .reserve)
+        XCTAssertEqual(try stage(["overage_limit_reached": true], spendReached: NSNull()), .reserve)
+    }
+
+    func testSnapshotPermissionPriorityAndAccountTimestamp() throws {
+        var row: [String: Any] = ["id": "fixture", "product": "codex", "status": "connected",
+            "sourceCollectedAt": now.timeIntervalSince1970, "lastSuccessAt": now.timeIntervalSince1970,
+            "windows": [["remainingPercent": 0]], "credits": ["remaining": 42]]
+        func parse(_ row: [String: Any]) throws -> AccountReading {
+            try ProviderClient.parseSnapshot(json(["collectedAt": now.timeIntervalSince1970, "accounts": [row]]),
+                sourceAccountID: "fixture", at: now)
+        }
+        for ordinary in [true, false, nil] as [Bool?] {
+            for points in [true, false, nil] as [Bool?] {
+                for reserve in [true, false, nil] as [Bool?] {
+                    row["usageRoute"] = ["defaultAllowed": ordinary, "pointsAllowed": points, "reserveAllowed": reserve].compactMapValues { $0 }
+                    let expected: CodexUsageStage
+                    switch (ordinary, points, reserve) {
+                    case (true, _, _): expected = .plan
+                    case (false, true, _): expected = .points
+                    case (false, false, true): expected = .reserve
+                    case (false, false, false): expected = .exhausted
+                    default: expected = .unconfirmed
+                    }
+                    XCTAssertEqual(try parse(row).codexUsageStage, expected)
+                }
+            }
+        }
+        row["usageRoute"] = ["defaultAllowed": true]
+        row.removeValue(forKey: "sourceCollectedAt")
+        XCTAssertEqual(try parse(row).codexUsageStage, .unconfirmed)
+        row["sourceCollectedAt"] = now.timeIntervalSince1970
+        row["product"] = "claude"
+        XCTAssertNil(try parse(row).codexUsageStage)
+        row["product"] = "codex"
+        row["status"] = "stale"
+        XCTAssertNil(try parse(row).codexUsageStage)
     }
 
     func testClaudeModelWindowsAndResetTimes() throws {
@@ -228,8 +303,15 @@ final class ProviderClientTests: XCTestCase {
         let first = try ProviderClient.parseSnapshot(data, source: "/first.json", at: now)
         let second = try ProviderClient.parseSnapshot(data, source: "https://example.test/quota", at: now)
         XCTAssertEqual(first.identityKey, second.identityKey)
-        XCTAssertEqual(first.identityKey, ProviderClient.identity(provider: "codex", accountID: "account-123"))
+        XCTAssertEqual(first.identityKey, AccountIdentity.verifiedKey(provider: "codex", accountID: "account-123"))
         XCTAssertFalse(first.identityKey!.contains("account-123"))
+    }
+
+    func testSnapshotFallbackIdentityRecordsItsLocationProvenance() throws {
+        let data = try json(["id": "synthetic-slot", "status": "connected", "lastSuccessAt": now.timeIntervalSince1970,
+                             "windows": [["remainingPercent": 40]]])
+        let reading = try ProviderClient.parseSnapshot(data, source: "/synthetic.json", at: now)
+        XCTAssertEqual(AccountIdentity.provenance(of: try XCTUnwrap(reading.identityKey)), .locationFallback)
     }
 
     func testSnapshotRejectsInvalidAbsoluteAllowanceAndDuplicateWindows() throws {
@@ -270,7 +352,7 @@ final class ProviderClientTests: XCTestCase {
                 client.urlProtocolDidFinishLoading(proto)
             }
             do { _ = try await mockClient().fetch(config); XCTFail("Expected an authentication error") }
-            catch { XCTAssertEqual(error as? ProviderError, .needsAuth) }
+            catch { XCTAssertEqual(error as? ProviderError, code == 401 ? .awaitingClientRefresh : .needsAuth) }
         }
     }
 
@@ -330,7 +412,7 @@ final class ProviderClientTests: XCTestCase {
         let encoded = String(data: try JSONEncoder().encode(reading), encoding: .utf8)!
         XCTAssertFalse(encoded.contains("fixture-secret"))
         XCTAssertFalse(encoded.contains("fixture-account"))
-        XCTAssertEqual(reading.identityKey, ProviderClient.identity(provider: "codex", accountID: "fixture-account"))
+        XCTAssertEqual(reading.identityKey, AccountIdentity.verifiedKey(provider: "codex", accountID: "fixture-account"))
     }
 
     func testHTTPRedirectCannotForwardProviderCredentials() async throws {
@@ -381,7 +463,14 @@ final class ProviderClientTests: XCTestCase {
         XCTAssertEqual((messages[1]["error"] as? [String: Any])?["code"] as? Int, -32601)
         XCTAssertEqual(messages[2]["method"] as? String, "_x.ai/billing")
         XCTAssertEqual((messages[2]["params"] as? [String: Any])?["action"] as? String, "get")
-        XCTAssertEqual(reading.identityKey, ProviderClient.identity(provider: "grok", accountID: "local-default-login"))
+        XCTAssertEqual(reading.identityKey, "grok:default-login")
+        let otherExecutable = directory.appendingPathComponent("other-installation")
+        try Data(script.utf8).write(to: otherExecutable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: otherExecutable.path)
+        var otherConfig = config
+        otherConfig.location = otherExecutable.path
+        let otherReading = try await mockClient().fetch(otherConfig)
+        XCTAssertEqual(otherReading.identityKey, reading.identityKey, "Binary paths must not split the shared login identity.")
     }
 
     func testSSHArgumentsUseStrictBatchTransportAndOnlyQuotedReadCommand() throws {
@@ -493,7 +582,7 @@ final class ProviderClientTests: XCTestCase {
     private func mockClient() -> ProviderClient {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [QuotaURLProtocol.self]
-        return ProviderClient(sessionConfiguration: config, now: { self.now })
+        return ProviderClient(sessionConfiguration: config, now: { self.now }, credentialKeychain: OAuthFakeKeychain())
     }
 }
 

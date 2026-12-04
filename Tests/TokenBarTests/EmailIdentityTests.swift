@@ -18,7 +18,7 @@ final class EmailIdentityTests: XCTestCase {
         let id = environment.account.id
         XCTAssertEqual(store.accountIdentityLabel(environment.account), "person@example.com")
         XCTAssertFalse(store.menuTooltip.contains("Legacy Personal Name"))
-        let permissions = try FileManager.default.attributesOfItem(atPath: environment.state.appendingPathComponent("account-emails.json").path)[.posixPermissions] as? Int
+        let permissions = try FileManager.default.attributesOfItem(atPath: environment.state.appendingPathComponent("reading-cache.json").path)[.posixPermissions] as? Int
         XCTAssertEqual(permissions, 0o600)
 
         try environment.write(email: nil, status: "needs_auth")
@@ -126,19 +126,30 @@ final class EmailIdentityTests: XCTestCase {
     @MainActor func testLegacyEmailCacheLoadsButCannotIdentifyAnUnboundEpoch() async throws {
         let environment = try Fixture()
         defer { environment.clean() }
-        try environment.write(email: "legacy@example.test")
+        try FileManager.default.createDirectory(at: environment.state, withIntermediateDirectories: true)
+        try JSONEncoder().encode([environment.account]).write(to: environment.state.appendingPathComponent("accounts.json"))
+        let saved = RememberedAccountEmail(email: "legacy@example.test",
+            sourceSignature: AccountEmail.sourceSignature(environment.account), identityKey: nil)
+        let cache = environment.state.appendingPathComponent("account-emails.json")
+        let original = try JSONEncoder().encode([environment.account.id: saved])
+        XCTAssertFalse(String(decoding: original, as: UTF8.self).contains("resetHistoryIdentity"))
+        try original.write(to: cache)
         let store = environment.store()
         defer { store.stop() }
-        try await store.connect(environment.account)
-        let cache = environment.state.appendingPathComponent("account-emails.json")
-        XCTAssertFalse(String(decoding: try Data(contentsOf: cache), as: UTF8.self).contains("resetHistoryIdentity"))
+        XCTAssertEqual(store.accountEmail(environment.account), "legacy@example.test")
         let restarted = environment.store()
         defer { restarted.stop() }
         XCTAssertEqual(restarted.accountEmail(environment.account), "legacy@example.test")
         try environment.write(email: nil, status: "stale", epoch: "22222222-2222-4222-8222-222222222222")
         await restarted.refresh()
         XCTAssertNil(restarted.accountEmail(environment.account))
-        XCTAssertFalse(String(decoding: try Data(contentsOf: cache), as: UTF8.self).contains("legacy@example.test"))
+        XCTAssertEqual(try Data(contentsOf: cache), original, "Legacy files remain untouched for downgrade safety.")
+        let file = PersistenceFile<[String: ReadingCache]>(name: "reading-cache.json", schemaVersion: 1)
+        guard case let .loaded(records) = PersistenceStore(directory: environment.state).load(file) else {
+            return XCTFail("Migrated cache must remain readable.")
+        }
+        XCTAssertNil(records[environment.account.id.uuidString]?.email)
+        XCTAssertNil(environment.store().accountEmail(environment.account))
     }
 
     @MainActor func testNotificationsAndMenusUseEmailWithoutChangingSelectionIDs() async throws {
@@ -147,10 +158,13 @@ final class EmailIdentityTests: XCTestCase {
         try environment.write(email: "very.long.account.address.for.accessibility@example.com", alert: true)
         let store = environment.store()
         try await store.connect(environment.account)
+        var notices = store.noticePreferences; notices.quietStart = 0; notices.quietEnd = 0
+        store.updateNoticePreferences(notices)
         let metric = try XCTUnwrap(store.availableMenuMetrics.first)
         XCTAssertEqual(metric.id, MenuQuotaMetric.selectionID(accountID: environment.account.id, windowID: "weekly"))
         XCTAssertEqual(metric.accountName, "very.long.account.address.for.accessibility@example.com")
         XCTAssertEqual(store.takeNextExpiryNotice()?.accountName, metric.accountName)
+        XCTAssertTrue(store.menuTooltip.contains("Codex"), "The tooltip keeps the full service name when the menu uses an icon or plain values.")
         XCTAssertFalse(store.menuTooltip.contains("Legacy"))
     }
 

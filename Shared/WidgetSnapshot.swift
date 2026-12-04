@@ -30,13 +30,14 @@ public enum TokenWidgetPriority: String, Codable, Equatable, Sendable {
 }
 
 public enum TokenBarWidgetStatus: String, Codable, Equatable, Sendable {
-    case connected, stale, needsAuth, unavailable, notConfigured, unsupported
+    case connected, stale, needsAuth, awaitingClientRefresh, unavailable, notConfigured, unsupported
 
     public var title: String {
         switch self {
         case .connected: return "已连接"
         case .stale: return "待更新"
         case .needsAuth: return "需要登录"
+        case .awaitingClientRefresh: return "等待客户端续期"
         case .unavailable: return "暂时不可用"
         case .notConfigured: return "未接入"
         case .unsupported: return "暂无独立额度"
@@ -120,6 +121,8 @@ public struct TokenBarWidgetAccount: Codable, Equatable, Identifiable, Sendable 
     public var displayOrder: AccountDisplayOrder? = nil
     public var widgetPriority: TokenWidgetPriority? = nil
     public var unsubscribed: Bool? = nil
+    // Earliest real observation; optional so existing App Group files still load.
+    public var valueObservedAt: Date? = nil
 
     public var isEligibleForWidget: Bool {
         (widgetPriority ?? .normal).isEligibleForWidget(unsubscribed: unsubscribed)
@@ -129,7 +132,7 @@ public struct TokenBarWidgetAccount: Codable, Equatable, Identifiable, Sendable 
                 observedAt: Date?, freshUntil: Date?, metrics: [TokenBarWidgetMetric], resetCards: Int? = nil,
                 urgencyWindow: QuotaUrgencyWindow? = nil, rankingObservedAt: Date? = nil,
                 rankingObservedAtPresent: Bool? = nil, resetCardExpirations: [Date]? = nil, displayOrder: AccountDisplayOrder? = nil,
-                widgetPriority: TokenWidgetPriority? = nil, unsubscribed: Bool? = nil) {
+                widgetPriority: TokenWidgetPriority? = nil, unsubscribed: Bool? = nil, valueObservedAt: Date? = nil) {
         self.id = id
         self.email = email
         self.provider = provider
@@ -146,6 +149,7 @@ public struct TokenBarWidgetAccount: Codable, Equatable, Identifiable, Sendable 
         self.displayOrder = displayOrder
         self.widgetPriority = widgetPriority
         self.unsubscribed = unsubscribed
+        self.valueObservedAt = valueObservedAt
     }
 
     public func urgency(at now: Date) -> QuotaUrgencyAssessment? {
@@ -203,16 +207,29 @@ public struct TokenBarWidgetAccount: Codable, Equatable, Identifiable, Sendable 
         guard observedAt != nil,
               let count = TokenBarResetCardCount.available(reportedCount: resetCards,
                     knownAvailableExpirations: resetCardExpirations ?? [], at: now) else { return nil }
-        return (isFresh(at: now) ? "重置卡 " : "上次重置卡 ") + String(count)
+        return "重置卡 " + freshnessLevel(at: now).formattedValue(String(count), observedAt: valueObservedAt ?? observedAt)
     }
 
     /// A host write cannot extend a provider observation's lifetime. The widget
     /// rechecks this at each timeline date, even if the host has stopped running.
     public func isFresh(at now: Date) -> Bool {
-        guard status == .connected, let observedAt, let freshUntil,
-              observedAt <= now.addingTimeInterval(60), freshUntil > now,
-              freshUntil <= observedAt.addingTimeInterval(120) else { return false }
-        return true
+        freshnessLevel(at: now) == .fresh
+    }
+
+    public func freshnessLevel(at now: Date) -> FreshnessLevel {
+        FreshnessLevel.classify(isConnected: status == .connected, observedAt: observedAt, at: now,
+            additionalObservations: [valueObservedAt].compactMap { $0 }, resetsAt: metrics.compactMap(\.resetsAt),
+            validUntil: freshUntil, requiresValidUntil: true)
+    }
+
+    public func displayValue(_ metric: TokenBarWidgetMetric, at now: Date) -> String {
+        freshnessLevel(at: now).formattedValue(metric.value, observedAt: valueObservedAt ?? observedAt)
+    }
+
+    public func observationText(at now: Date, calendar: Calendar = .current) -> String {
+        guard let observed = valueObservedAt ?? observedAt else { return displayStatus(at: now).title + " · 尚无读数" }
+        return freshnessLevel(at: now).observationText(observedAt: observed, at: now, calendar: calendar)
+            ?? "采集 " + FreshnessLevel.observationTime(observed, at: now, calendar: calendar)
     }
 
     public func displayStatus(at now: Date) -> TokenBarWidgetStatus {
@@ -251,13 +268,21 @@ public extension TokenBarWidgetSnapshot {
                   account.plan.map({ Self.safeText($0, maximum: 80) }) ?? true,
                   account.email.map(Self.validEmail) ?? true,
                   account.observedAt.map(Self.validDate) ?? true,
+                  account.valueObservedAt.map(Self.validDate) ?? true,
                   account.freshUntil.map(Self.validDate) ?? true,
                   account.rankingObservedAt.map(Self.validDate) ?? true,
                   account.metrics.count <= TokenBarWidgetConstants.maximumMetrics,
                   account.resetCards.map({ (0...TokenBarWidgetConstants.maximumResetCards).contains($0) }) ?? true,
                   Set(account.metrics.map(\.id)).count == account.metrics.count else { throw TokenBarWidgetSnapshotError.invalidSnapshot }
             if let until = account.freshUntil {
-                guard let observed = account.observedAt, until <= observed.addingTimeInterval(120) else { throw TokenBarWidgetSnapshotError.invalidSnapshot }
+                guard let observed = account.observedAt, until <= observed.addingTimeInterval(FreshnessLevel.maximumAge) else { throw TokenBarWidgetSnapshotError.invalidSnapshot }
+            }
+            if let valueObserved = account.valueObservedAt {
+                guard let observed = account.observedAt, valueObserved <= observed,
+                      valueObserved <= generatedAt.addingTimeInterval(FreshnessLevel.futureTolerance),
+                      account.freshUntil.map({ $0 <= valueObserved.addingTimeInterval(FreshnessLevel.maximumAge) }) ?? true else {
+                    throw TokenBarWidgetSnapshotError.invalidSnapshot
+                }
             }
             if let expirations = account.resetCardExpirations {
                 guard let count = account.resetCards, expirations.count <= min(100, count),
@@ -269,7 +294,7 @@ public extension TokenBarWidgetSnapshot {
             if let ranking = rankingAnchor {
                 guard let observed = account.observedAt, ranking <= observed,
                       ranking <= generatedAt.addingTimeInterval(60) else { throw TokenBarWidgetSnapshotError.invalidSnapshot }
-                if let until = account.freshUntil, until > ranking.addingTimeInterval(120) {
+                if let until = account.freshUntil, until > ranking.addingTimeInterval(FreshnessLevel.maximumAge) {
                     throw TokenBarWidgetSnapshotError.invalidSnapshot
                 }
             }

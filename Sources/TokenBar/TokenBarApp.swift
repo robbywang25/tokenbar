@@ -2,6 +2,22 @@ import AppKit
 import SwiftUI
 import Combine
 
+struct StatusItemInteraction {
+    private var lastMouseEvent: NSEvent?
+
+    mutating func opensMenu(for event: NSEvent?, windowNumber: Int?) -> Bool {
+        guard let event, event.type == .leftMouseUp || event.type == .rightMouseUp else { return false }
+        defer { lastMouseEvent = event }
+        // AXPress can retain the last dispatched mouse event in currentEvent.
+        guard event !== lastMouseEvent, let windowNumber, event.windowNumber == windowNumber else { return false }
+        return event.type == .rightMouseUp || event.modifierFlags.contains(.control)
+    }
+
+    @MainActor static func menuAnchor(in view: NSView) -> NSPoint {
+        NSPoint(x: view.bounds.minX, y: view.isFlipped ? view.bounds.maxY : view.bounds.minY)
+    }
+}
+
 @main
 enum TokenBarMain {
     @MainActor private static var retainedDelegate: TokenBarDelegate?
@@ -23,12 +39,12 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     private let cloud = GodWorkspace()
     private var store: AppStore { cloud.store }
     private var observation: AnyCancellable?
-    private var workspaceObservation: AnyCancellable?
     private let expiryNotice = ExpiryNoticeController()
     private let widgetPublisher = WidgetSnapshotPublisher()
     private let panel = DashboardPanelState()
-    private var focusLossObservation: AnyCancellable?
-    private var closingFromStatusItem = false
+    private var policyObservation: AnyCancellable?
+    private var popoverPolicy = PopoverPolicy(signingInWithCode: false, fileExporterPresented: false)
+    private var statusInteraction = StatusItemInteraction()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -39,21 +55,26 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             button.title = "—"
             button.toolTip = "查看所有 Agent 额度"
             button.target = self
-            button.action = #selector(togglePopover)
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.setAccessibilityIdentifier("tokenbar.status")
         }
-        popover.behavior = .transient
         popover.delegate = self
         popover.animates = true
-        popover.contentSize = NSSize(width: 440, height: 620)
+        setPopoverSize(panel.section.panelSize())
         popover.contentViewController = NSHostingController(rootView: GodDashboardRoot(cloud: cloud, panel: panel) { [weak self] size in
-            self?.popover.contentSize = size
+            self?.setPopoverSize(size)
         })
-        focusLossObservation = Publishers.CombineLatest(cloud.authentication.$isSigningIn, cloud.authentication.$userCode)
-            .sink { [weak self] _, _ in self?.applyMenuPanelFocusLossBehavior() }
-        workspaceObservation = cloud.$store.receive(on: RunLoop.main).sink { [weak self] store in
-            self?.observeStore(store)
-        }
+        policyObservation = Publishers.CombineLatest3(cloud.authentication.$isSigningIn, cloud.authentication.$userCode,
+                                                       store.$isPresentingFileExporter)
+            .map { signingIn, code, exporting in
+                PopoverPolicy(signingInWithCode: signingIn && !(code ?? "").isEmpty, fileExporterPresented: exporting)
+            }
+            .removeDuplicates()
+            .sink { [weak self] policy in
+                self?.popoverPolicy = policy
+                self?.popover.behavior = policy.dismissesOnFocusLoss ? .transient : .applicationDefined
+            }
         observeStore(store)
         Task {
             if CommandLine.arguments.contains("--demo") { store.loadDemo() }
@@ -66,32 +87,63 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     private func observeStore(_ store: AppStore) {
         store.onWidgetSnapshotChange = { [weak self] snapshot in self?.widgetPublisher.submit(snapshot) }
         store.publishWidgetSnapshot()
-        statusItem.button?.title = store.menuTitle
+        if let button = statusItem.button { store.menuBarTitle.install(on: button, accessibilityTitle: store.menuTitle) }
         statusItem.button?.toolTip = store.menuTooltip
         observation = store.objectWillChange
             .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
             .sink { [weak self] in
                 guard let self else { return }
-                let title = self.store.menuTitle
-                if self.statusItem.button?.title != title { self.statusItem.button?.title = title }
+                if let button = self.statusItem.button { self.store.menuBarTitle.install(on: button, accessibilityTitle: self.store.menuTitle) }
                 self.statusItem.button?.toolTip = self.store.menuTooltip
-                self.applyMenuPanelFocusLossBehavior()
                 self.showExpiryNoticeIfNeeded()
             }
+    }
+
+    private struct PresetMenuChoice {
+        let id: UUID
+        let generation: Int
+    }
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        if statusInteraction.opensMenu(for: NSApp.currentEvent, windowNumber: sender.window?.windowNumber) {
+            showStatusMenu(on: sender)
+        } else { togglePopover() }
+    }
+
+    private func showStatusMenu(on button: NSStatusBarButton) {
+        if popover.isShown { popover.close() }
+        expiryNotice.dismissImmediately()
+        let menu = NSMenu()
+        for preset in store.menuPresets {
+            let item = NSMenuItem(title: preset.name, action: #selector(selectStatusPreset(_:)), keyEquivalent: "")
+            item.target = self
+            item.state = store.activeMenuPresetID == preset.id ? .on : .off
+            item.representedObject = PresetMenuChoice(id: preset.id, generation: store.profileGeneration)
+            menu.addItem(item)
+        }
+        if !store.menuPresets.isEmpty { menu.addItem(.separator()) }
+        let quit = NSMenuItem(title: "退出 TokenBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
+        menu.addItem(quit)
+        menu.popUp(positioning: nil, at: StatusItemInteraction.menuAnchor(in: button), in: button)
+    }
+
+    @objc private func selectStatusPreset(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? PresetMenuChoice,
+              choice.generation == store.profileGeneration, !store.isStopped else { return }
+        store.selectMenuPreset(id: choice.id)
     }
 
     @objc private func togglePopover() {
         guard let button = statusItem.button else { return }
         if popover.isShown {
-            closingFromStatusItem = true
-            popover.performClose(nil)
-            closingFromStatusItem = false
+            // An explicit toggle must close even while automatic dismissal is held.
+            popover.close()
         } else {
             expiryNotice.dismissImmediately()
             NSApp.activate(ignoringOtherApps: true)
-            applyMenuPanelFocusLossBehavior()
             panel.isVisible = true
-            popover.contentSize = panel.section.panelSize()
+            setPopoverSize(panel.section.panelSize())
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if let window = popover.contentViewController?.view.window {
                 window.makeKey()
@@ -99,7 +151,11 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
                 // window itself focused, and let Tab enter the normal key loop.
                 window.makeFirstResponder(nil)
             }
-            Task { await store.refresh() }
+            let generation = store.profileGeneration
+            Task {
+                guard store.profileGeneration == generation, !store.isStopped else { return }
+                await store.refresh()
+            }
         }
     }
 
@@ -113,10 +169,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 
     func popoverShouldClose(_ popover: NSPopover) -> Bool {
-        if closingFromStatusItem { return true }
-        let dismisses = menuPanelDismissesOnFocusLoss(cloud.authentication, presentationActive: store.isPresentingFileExporter)
-        if !dismisses { self.popover.behavior = .applicationDefined }
-        return dismisses
+        popoverPolicy.dismissesOnFocusLoss
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -126,8 +179,9 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         showExpiryNoticeIfNeeded()
     }
 
-    private func applyMenuPanelFocusLossBehavior() {
-        popover.behavior = menuPanelDismissesOnFocusLoss(cloud.authentication, presentationActive: store.isPresentingFileExporter) ? .transient : .applicationDefined
+    private func setPopoverSize(_ size: CGSize) {
+        guard popover.contentSize != size else { return }
+        popover.contentSize = size
     }
 
     private func showExpiryNoticeIfNeeded() {
@@ -135,10 +189,9 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
               let button = statusItem?.button, let window = button.window,
               let screen = window.screen else { return }
         let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
-        if let notice = store.takeNextInsightNotice() {
-            expiryNotice.show(title: notice.title, message: notice.message, below: rect, on: screen)
-        } else if let notice = store.takeNextExpiryNotice() {
-            expiryNotice.show(notice, below: rect, on: screen)
+        if let notice = store.takeNextNotice() {
+            if let expiry = notice.expiry { expiryNotice.show(expiry, below: rect, on: screen) }
+            else { expiryNotice.show(title: notice.title, message: notice.message, below: rect, on: screen) }
         }
     }
 
@@ -146,14 +199,4 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         if !popover.isShown { togglePopover() }
         return false
     }
-}
-
-/// Keep the hosting surface alive while a God confirmation or native export
-/// panel is pending. Closing/cancelling the presentation restores ordinary
-/// transient behavior; an explicit menu-bar click can still close the panel.
-@MainActor
-func menuPanelDismissesOnFocusLoss(_ authentication: GodAuthentication, presentationActive: Bool = false) -> Bool {
-    if presentationActive { return false }
-    guard authentication.isSigningIn, let code = authentication.userCode, !code.isEmpty else { return true }
-    return false
 }

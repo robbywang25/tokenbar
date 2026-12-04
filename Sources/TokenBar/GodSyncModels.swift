@@ -61,26 +61,76 @@ struct GodSyncJournal: Codable {
     var baseline: [String: SyncJSON] = [:]
     var pending: [String: SyncJSON] = [:]
     var initialized = false
+    var enabledEdits: Set<String> = []
+
+    init(remote: GodSyncDocument = GodSyncDocument(), baseline: [String: SyncJSON] = [:],
+         pending: [String: SyncJSON] = [:], initialized: Bool = false, enabledEdits: Set<String> = []) {
+        self.remote = remote; self.baseline = baseline; self.pending = pending
+        self.initialized = initialized; self.enabledEdits = enabledEdits
+    }
+    private enum CodingKeys: String, CodingKey { case remote, baseline, pending, initialized, enabledEdits }
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        remote = try box.decode(GodSyncDocument.self, forKey: .remote)
+        baseline = try box.decode([String: SyncJSON].self, forKey: .baseline)
+        pending = try box.decode([String: SyncJSON].self, forKey: .pending)
+        initialized = try box.decode(Bool.self, forKey: .initialized)
+        // Older queues had no field intent. Preserve switches that differ from
+        // their saved remote, rather than treating every reading as a switch edit.
+        enabledEdits = try box.decodeIfPresent(Set<String>.self, forKey: .enabledEdits) ?? Set(pending.compactMap { key, value in
+            guard key.hasPrefix("a:"), let enabled = value["enabled"]?.bool,
+                  let previous = Self.enabledValue(in: remote.records, key: key)?.bool, enabled != previous else { return nil }
+            return key
+        })
+    }
+
+    mutating func discardSwitchEdits() {
+        pending = pending.filter { !$0.key.hasPrefix("s:") }
+        enabledEdits.removeAll()
+        for (key, value) in pending where key.hasPrefix("a:") {
+            pending[key] = accountSwitchPolicy(value, key: key, switches: false)
+        }
+    }
+
+    private func accountSwitchPolicy(_ value: SyncJSON, key: String, switches: Bool) -> SyncJSON {
+        guard key.hasPrefix("a:"), var fields = value.object else { return value }
+        if !switches || !enabledEdits.contains(key) {
+            if let remoteEnabled = Self.enabledValue(in: remote.records, key: key) { fields["enabled"] = remoteEnabled }
+            else if !switches { fields.removeValue(forKey: "enabled") }
+        }
+        return .object(fields)
+    }
+
+    private static func enabledValue(in records: [String: SyncJSON], key: String) -> SyncJSON? {
+        records[key]?["enabled"] ?? records["s:enabledAccounts"]?["value"]?[String(key.dropFirst(2))]
+    }
 
     mutating func capture(_ values: [String: SyncJSON], switches: Bool) {
         guard initialized else { return }
         for (key, value) in values where switches || !key.hasPrefix("s:") {
-            if baseline[key] != value { pending[key] = value }
+            if baseline[key] != value {
+                if switches, key.hasPrefix("a:"), let enabled = value["enabled"]?.bool,
+                   let previous = Self.enabledValue(in: baseline, key: key)?.bool, enabled != previous {
+                    if Self.enabledValue(in: remote.records, key: key)?.bool == enabled { enabledEdits.remove(key) }
+                    else { enabledEdits.insert(key) }
+                }
+                pending[key] = accountSwitchPolicy(value, key: key, switches: switches)
+            }
         }
         // Removing a local connection is a data edit. God catalog visibility
         // lives in the optional switch records, not account/history deletion.
         for key in baseline.keys where values[key] == nil && key.hasPrefix("a:local:") { pending[key] = .null }
         baseline = values
-        if !switches { pending = pending.filter { !$0.key.hasPrefix("s:") } }
+        if !switches { discardSwitchEdits() }
     }
     mutating func rebase(_ document: GodSyncDocument, switches: Bool) {
         remote = document
-        if !switches { pending = pending.filter { !$0.key.hasPrefix("s:") } }
+        if !switches { discardSwitchEdits() }
         for (key, value) in pending where key.hasPrefix("a:") {
-            guard var local = value.object, let latest = document.records[key],
-                  let oldAt = local["reading"]?["lastSuccessAt"]?.number,
-                  let newAt = latest["reading"]?["lastSuccessAt"]?.number, newAt > oldAt else { continue }
-            local["reading"] = latest["reading"]; pending[key] = .object(local)
+            guard var local = accountSwitchPolicy(value, key: key, switches: switches).object else { continue }
+            if let latest = document.records[key], let oldAt = local["reading"]?["lastSuccessAt"]?.number,
+               let newAt = latest["reading"]?["lastSuccessAt"]?.number, newAt > oldAt { local["reading"] = latest["reading"] }
+            pending[key] = .object(local)
         }
         for (key, value) in pending where key.hasPrefix("h:") {
             let accountKey = "a:" + String(key.dropFirst(2))
@@ -92,9 +142,9 @@ struct GodSyncJournal: Codable {
             if let old = document.records[key] { pending[key] = Self.mergeHistory(local: value, remote: old) }
         }
     }
-    func patch() -> GodSyncPatch {
-        let operations = pending.keys.sorted().prefix(200).map { key in
-            GodSyncOperation(key: key, value: Self.sanitizedPendingValue(pending[key]!, key: key))
+    func patch(switches: Bool = true) -> GodSyncPatch {
+        let operations = pending.keys.filter { switches || !$0.hasPrefix("s:") }.sorted().prefix(200).map { key in
+            GodSyncOperation(key: key, value: Self.sanitizedPendingValue(accountSwitchPolicy(pending[key]!, key: key, switches: switches), key: key))
         }
         return GodSyncPatch(baseRevision: remote.revision, operations: operations)
     }
@@ -106,7 +156,9 @@ struct GodSyncJournal: Codable {
     }
     mutating func acknowledge(_ patch: GodSyncPatch, document: GodSyncDocument) {
         remote = document
-        for operation in patch.operations where pending[operation.key] == operation.value { pending.removeValue(forKey: operation.key) }
+        for operation in patch.operations where pending[operation.key] == operation.value {
+            pending.removeValue(forKey: operation.key); enabledEdits.remove(operation.key)
+        }
     }
     static func mergeHistory(local: SyncJSON, remote: SyncJSON) -> SyncJSON {
         guard var own = local.object, let other = remote.object,
@@ -135,7 +187,7 @@ enum GodSyncProjection {
         "name", "detail", "resetHistory",
         "product", "displayOrder", "category", "unsubscribed",
         "widgetPriority", "calendarEligible", "renewal",
-        "usageMetrics", "reportedResetCards"
+        "usageMetrics", "reportedResetCards", "codexUsageStage"
     ]
 
     static func reading(_ reading: AccountReading) throws -> SyncJSON {
@@ -178,7 +230,7 @@ enum GodSyncProjection {
     }
     static func epoch(_ reading: AccountReading?) -> String? {
         if let epoch = reading?.resetHistoryIdentity { return epoch }
-        guard let identity = reading?.identityKey, identity.count == 64 else { return nil }
+        guard let key = reading?.identityKey, let identity = AccountIdentity.historyDigest(for: key) else { return nil }
         let hex = Array(identity.prefix(32)); let groups = [0..<8, 8..<12, 12..<16, 16..<20, 20..<32]
         return groups.map { String(hex[$0]) }.joined(separator: "-")
     }

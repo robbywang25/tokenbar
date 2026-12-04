@@ -4,6 +4,104 @@ import XCTest
 
 final class AppStoreTests: XCTestCase {
     @MainActor
+    func testPartialLegacyMigrationPreservesFilesAndDoesNotCommitIncompleteCache() async throws {
+        let fixture = try StoreFixture(); defer { fixture.remove() }
+        let config = try fixture.snapshot(name: "Fixture", accountID: "legacy")
+        try FileManager.default.createDirectory(at: fixture.state, withIntermediateDirectories: true)
+        try JSONEncoder().encode([config]).write(to: fixture.state.appendingPathComponent("accounts.json"))
+        let reading = AccountReading(status: .connected, checkedAt: Date(), lastSuccessAt: Date(),
+            windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 37)])
+        let original = try JSONEncoder().encode([config.id: reading])
+        let legacy = fixture.state.appendingPathComponent("readings.json")
+        try original.write(to: legacy)
+        let corrupt = fixture.state.appendingPathComponent("menu-readings.json")
+        try Data("corrupt synthetic cache".utf8).write(to: corrupt)
+        let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
+        XCTAssertEqual(store.readings[config.id], reading)
+        XCTAssertTrue(store.issues.contains { $0.key == .legacyMenuReadingsUnreadable })
+        await store.refresh()
+        XCTAssertEqual(try Data(contentsOf: legacy), original)
+        XCTAssertEqual(try String(contentsOf: corrupt, encoding: .utf8), "corrupt synthetic cache")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("reading-cache.json").path))
+    }
+
+    @MainActor
+    func testRuntimeSourceChangeClearsAllReadingMetadata() async throws {
+        let fixture = try StoreFixture(); defer { fixture.remove() }
+        let config = try fixture.snapshot(name: "Fixture", accountID: "original")
+        let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
+        try await store.connect(config)
+        XCTAssertNotNil(store.readings[config.id])
+        store.accounts[0].location += ".replacement"
+        let replacement = store.accounts[0]
+        XCTAssertNil(store.readings[config.id])
+        XCTAssertNil(store.accountEmail(replacement))
+        XCTAssertEqual(store.menuTitle, "—")
+    }
+
+    @MainActor
+    func testUnreadableAccountsRejectMutationsUntilRelaunchAndPreserveOriginal() async throws {
+        let fixture = try StoreFixture(); defer { fixture.remove() }
+        try FileManager.default.createDirectory(at: fixture.state, withIntermediateDirectories: true)
+        let file = fixture.state.appendingPathComponent("accounts.json")
+        let original = Data("corrupt synthetic account configuration".utf8)
+        try original.write(to: file)
+        let config = try fixture.snapshot(name: "Fixture", accountID: "synthetic")
+        let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
+        XCTAssertEqual(store.issues.first(where: { $0.key == .accountsUnreadable })?.text, AppIssue.accountsUnreadableMessage)
+        XCTAssertNotNil(store.remove(config))
+        do { try await store.connect(config); XCTFail("Corrupt accounts must reject connection") }
+        catch { XCTAssertTrue(error is AccountMutationError) }
+        XCTAssertThrowsError(try store.save([config], name: "accounts.json"))
+        XCTAssertThrowsError(try store.exportCloudRecords(), "Unreadable accounts must not be exported as cloud deletions")
+        await store.refresh()
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertTrue(store.accounts.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("reading-cache.json").path))
+        try JSONEncoder().encode([AccountConfig]()).write(to: file)
+        store.loadDemo(); store.exitDemo()
+        XCTAssertNotNil(store.remove(config), "Quarantine lasts for this process even after external repair")
+        let relaunched = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
+        XCTAssertFalse(relaunched.issues.contains { $0.key == .accountsUnreadable })
+        try await relaunched.connect(config)
+        XCTAssertEqual(relaunched.accounts, [config])
+    }
+
+    @MainActor
+    func testIssuesCoexistReplaceByKeyAndClearOnlyAfterTheirOperationSucceeds() throws {
+        let fixture = try StoreFixture(); defer { fixture.remove() }
+        try FileManager.default.createDirectory(at: fixture.state, withIntermediateDirectories: true)
+        for file in ["snapshot-sources.json", "quota-insights.json", ResetCalendarHistory.fileName] {
+            try Data("corrupt synthetic state".utf8).write(to: fixture.state.appendingPathComponent(file))
+        }
+        let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
+        XCTAssertEqual(Set(store.issues.map(\.key)), [.snapshotSourcesUnreadable, .insightsUnreadable, .resetHistoryUnreadable])
+        store.setIssue(.accountsWriteFailed, "第一次失败")
+        store.setIssue(.accountsWriteFailed, "再次失败")
+        XCTAssertEqual(store.issues.filter { $0.key == .accountsWriteFailed }.map(\.text), ["再次失败"])
+        try store.save([AccountConfig](), name: "accounts.json")
+        XCTAssertFalse(store.issues.contains { $0.key == .accountsWriteFailed })
+        XCTAssertEqual(store.issues.count, 3)
+        XCTAssertEqual(store.errorMessage, store.issues.first?.text)
+    }
+
+    @MainActor
+    func testUnchangedSnapshotDoesNotRewriteCacheOrAccountFiles() async throws {
+        let fixture = try StoreFixture(); defer { fixture.remove() }
+        let config = try fixture.snapshot(name: "Fixture", accountID: "stable")
+        let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
+        try await store.connect(config)
+        // The first refresh imports the source display order into the account config.
+        await store.refresh()
+        let files = ["accounts.json", "reading-cache.json"]
+        let before = try files.map { try FileManager.default.attributesOfItem(atPath: fixture.state.appendingPathComponent($0).path)[.systemFileNumber] as? NSNumber }
+        // The fixed snapshot has the same timestamps and values on every fetch.
+        await store.refresh()
+        let after = try files.map { try FileManager.default.attributesOfItem(atPath: fixture.state.appendingPathComponent($0).path)[.systemFileNumber] as? NSNumber }
+        XCTAssertEqual(before, after)
+    }
+
+    @MainActor
     func testAgentPrefixesDefaultOnGroupOnlySameAccountAndPersistOffWithoutChangingSelections() async throws {
         let fixture = try StoreFixture(showsAgentPrefix: nil)
         defer { fixture.remove() }
@@ -70,6 +168,8 @@ final class AppStoreTests: XCTestCase {
     func testExpiryNoticesRequireFreshAuthenticatedNearResetSlowPaceWithSubstantialRemaining() throws {
         let fixture = try StoreFixture()
         defer { fixture.remove() }
+        var noticePreferences = NoticePreferences(); noticePreferences.quietEnd = noticePreferences.quietStart
+        fixture.defaults.set(try JSONEncoder().encode(noticePreferences), forKey: NoticeCenter.preferencesKey)
         let now = Date()
         let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture/unused.json")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
@@ -98,7 +198,7 @@ final class AppStoreTests: XCTestCase {
         store.isRefreshing = true
         XCTAssertNil(store.takeNextExpiryNotice(at: now))
         store.isRefreshing = false
-        XCTAssertNil(fixture.defaults.object(forKey: "expiryNoticeReceipts.v1"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("notice-receipts.json").path))
         XCTAssertNotNil(store.takeNextExpiryNotice(at: now))
     }
 
@@ -106,6 +206,8 @@ final class AppStoreTests: XCTestCase {
     func testExpiryNoticeOncePerCycleAcrossRestartDisabledAndUnselectedQuotas() async throws {
         let fixture = try StoreFixture()
         defer { fixture.remove() }
+        var noticePreferences = NoticePreferences(); noticePreferences.quietEnd = noticePreferences.quietStart
+        fixture.defaults.set(try JSONEncoder().encode(noticePreferences), forKey: NoticeCenter.preferencesKey)
         let now = Date()
         let reset = now.addingTimeInterval(3600)
         var account = try fixture.snapshot(name: "Private Fixture Name", accountID: "account-one", windows: [[
@@ -125,10 +227,10 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(first.remainingPercent, 94)
         XCTAssertEqual(first.resetsAt.timeIntervalSince1970, reset.timeIntervalSince1970, accuracy: 0.000001)
         XCTAssertNil(store.takeNextExpiryNotice(at: now))
-        let data = try XCTUnwrap(fixture.defaults.data(forKey: "expiryNoticeReceipts.v1"))
+        let data = try Data(contentsOf: fixture.state.appendingPathComponent("notice-receipts.json"))
         let receipts = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
         XCTAssertEqual(receipts.count, 1)
-        XCTAssertEqual(Set(receipts[0].keys), ["id", "resetsAt"])
+        XCTAssertEqual(Set(receipts[0].keys), ["key", "retainUntil"])
         XCTAssertFalse(String(data: data, encoding: .utf8)!.contains("Private Fixture Name"))
 
         let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
@@ -145,20 +247,22 @@ final class AppStoreTests: XCTestCase {
         let second = try XCTUnwrap(restored.takeNextExpiryNotice(at: nextCycle))
         XCTAssertNotEqual(second.id, first.id)
         XCTAssertNil(restored.takeNextExpiryNotice(at: nextCycle))
-        let newData = try XCTUnwrap(fixture.defaults.data(forKey: "expiryNoticeReceipts.v1"))
-        XCTAssertEqual((try JSONSerialization.jsonObject(with: newData) as? [[String: Any]])?.count, 1)
+        let newData = try Data(contentsOf: fixture.state.appendingPathComponent("notice-receipts.json"))
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: newData) as? [[String: Any]])?.count, 2)
     }
 
     @MainActor
     func testExpiryNoticePrioritizesEarliestResetAndDemoDoesNotConsumeNotice() throws {
         let fixture = try StoreFixture()
         defer { fixture.remove() }
+        var noticePreferences = NoticePreferences(); noticePreferences.quietEnd = noticePreferences.quietStart
+        fixture.defaults.set(try JSONEncoder().encode(noticePreferences), forKey: NoticeCenter.preferencesKey)
         let now = Date()
         let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture/unused.json")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         store.loadDemo()
         XCTAssertNil(store.takeNextExpiryNotice(at: now))
-        XCTAssertNil(fixture.defaults.object(forKey: "expiryNoticeReceipts.v1"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("notice-receipts.json").path))
         store.exitDemo()
         store.accounts = [account]
         let later = QuotaWindow(id: "later", label: "较晚", remainingPercent: 94, resetsAt: now.addingTimeInterval(7200), startsAt: now.addingTimeInterval(-597_600))
@@ -195,12 +299,13 @@ final class AppStoreTests: XCTestCase {
         XCTAssertTrue(restored.menuTooltip.contains("剩余点数：不限量"))
         restored.now = Date().addingTimeInterval(121)
         XCTAssertEqual(restored.menuTitle, "~37% · ~∞")
-        XCTAssertTrue(restored.menuTooltip.contains("上次成功读取"))
+        XCTAssertTrue(restored.menuTooltip.contains("上次 "))
         restored.remove(account)
-        XCTAssertEqual(restored.menuQuotaSelection, [])
+        let savedWindow = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")
+        XCTAssertEqual(restored.menuQuotaSelection, [savedWindow], "The seeded preset retains its window; unsaved credits are removed")
         XCTAssertTrue(restored.availableMenuMetrics.isEmpty)
         let removed = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        XCTAssertEqual(removed.menuQuotaSelection, [])
+        XCTAssertEqual(removed.menuQuotaSelection, [savedWindow])
         XCTAssertEqual(removed.menuTitle, "—")
     }
 
@@ -385,6 +490,8 @@ final class AppStoreTests: XCTestCase {
     func testReserveCannotConsumeOrPrioritizeExpiryNotice() throws {
         let fixture = try StoreFixture()
         defer { fixture.remove() }
+        var noticePreferences = NoticePreferences(); noticePreferences.quietEnd = noticePreferences.quietStart
+        fixture.defaults.set(try JSONEncoder().encode(noticePreferences), forKey: NoticeCenter.preferencesKey)
         let now = Date()
         let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture/unused.json")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
@@ -393,7 +500,7 @@ final class AppStoreTests: XCTestCase {
             resetsAt: now.addingTimeInterval(60), startsAt: now.addingTimeInterval(-604_740), group: "reserve")
         store.readings[account.id] = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: [reserve])
         XCTAssertNil(store.takeNextExpiryNotice(at: now))
-        XCTAssertNil(fixture.defaults.object(forKey: "expiryNoticeReceipts.v1"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("notice-receipts.json").path))
         let weekly = QuotaWindow(id: "weekly", label: "每周", remainingPercent: 94,
             resetsAt: now.addingTimeInterval(3600), startsAt: now.addingTimeInterval(-601_200))
         store.readings[account.id]?.windows.append(weekly)
@@ -416,7 +523,7 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(store.menuTitle, "37%")
         store.now = Date().addingTimeInterval(121)
         XCTAssertEqual(store.menuTitle, "~37%")
-        XCTAssertTrue(store.menuTooltip.contains("上次成功读取"))
+        XCTAssertTrue(store.menuTooltip.contains("上次 "))
         try Data("invalid JSON fixture".utf8).write(to: URL(fileURLWithPath: account.location))
         await store.refresh()
         XCTAssertEqual(store.menuTitle, "~37%")
@@ -425,6 +532,8 @@ final class AppStoreTests: XCTestCase {
         let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertEqual(restored.availableMenuMetrics, choices)
         XCTAssertEqual(restored.menuTitle, "~37%")
+        // Exercise standalone cleanup after removing the seeded saved references.
+        for preset in restored.menuPresets { restored.deleteMenuPreset(id: preset.id) }
         restored.remove(account)
         XCTAssertTrue(restored.availableMenuMetrics.isEmpty)
         XCTAssertEqual(restored.menuQuotaSelection, [])
@@ -443,16 +552,17 @@ final class AppStoreTests: XCTestCase {
         try await store.connect(config)
         XCTAssertEqual(store.accounts, [config])
         XCTAssertEqual(store.readings[config.id]?.windows.first?.remainingPercent, 37)
-        for file in ["accounts.json", "readings.json"] {
+        for file in ["accounts.json", "reading-cache.json"] {
             let values = try FileManager.default.attributesOfItem(atPath: fixture.state.appendingPathComponent(file).path)
             XCTAssertEqual((values[.posixPermissions] as? NSNumber)?.intValue, 0o600)
         }
         let directoryValues = try FileManager.default.attributesOfItem(atPath: fixture.state.path)
         XCTAssertEqual((directoryValues[.posixPermissions] as? NSNumber)?.intValue, 0o700)
-        var cache = store.readings
+        let persistence = PersistenceStore(directory: fixture.state)
+        guard case .loaded(var cache) = persistence.load(ReadingCache.file) else { return XCTFail("Expected unified cache") }
         let orphanID = UUID()
-        cache[orphanID] = AccountReading(status: .connected, checkedAt: Date(), lastSuccessAt: Date())
-        try JSONEncoder().encode(cache).write(to: fixture.state.appendingPathComponent("readings.json"))
+        cache[orphanID.uuidString] = ReadingCache(sourceSignature: "orphan", reading: AccountReading(status: .connected, checkedAt: Date(), lastSuccessAt: Date()))
+        try persistence.save(cache, to: ReadingCache.file)
         let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertEqual(restored.accounts, [config])
         XCTAssertEqual(restored.readings[config.id], store.readings[config.id])
@@ -508,7 +618,7 @@ final class AppStoreTests: XCTestCase {
         let client = ProviderClient(sessionConfiguration: configuration, credentialReader: { _, account in
             guard let token = tokens[account ?? ""] else { throw ProviderError.needsAuth }
             return Data(token.utf8)
-        })
+        }, credentialKeychain: OAuthFakeKeychain())
         let base: [String: Any] = ["id": "quota", "status": "connected", "lastSuccessAt": Date().timeIntervalSince1970, "windows": [["remainingPercent": 37]]]
         var bodies: [String: Data] = [:]
         for token in ["fixture-personal", "fixture-work"] {
@@ -580,6 +690,8 @@ final class AppStoreTests: XCTestCase {
         let config = try fixture.codex()
         let store = AppStore(directory: fixture.state, client: mockClient(), startTimers: false, defaults: fixture.defaults)
         store.accounts = [config]
+        let presetFile = fixture.state.appendingPathComponent("menu-presets.json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: presetFile.path), "Unknown initial selection defers preset seeding")
         let refresh = Task { await store.refresh() }
         await fulfillment(of: [requestStarted], timeout: 5)
         store.loadDemo()
@@ -590,18 +702,23 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(store.accounts.map(\.id), demoIDs)
         XCTAssertEqual(Set(store.readings.keys), Set(demoIDs))
         XCTAssertNil(store.readings[config.id])
-        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.path))
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: fixture.state.path)) ?? []
+        XCTAssertTrue(files.isEmpty, "An obsolete refresh must not seed presets or write account/reading state")
         XCTAssertFalse(store.isRefreshing)
     }
 
     @MainActor
-    func testOverlappingRefreshesShareOneProviderRequest() async throws {
+    func testOverlappingRefreshesQueueOneFollowUpRequest() async throws {
         let fixture = try StoreFixture()
         defer { fixture.remove(); StoreURLProtocol.handler = nil }
         let requestStarted = expectation(description: "Fixture request started")
         var pending: StoreURLProtocol?
         var requests = 0
-        StoreURLProtocol.handler = { proto in requests += 1; pending = proto; requestStarted.fulfill() }
+        StoreURLProtocol.handler = { proto in
+            requests += 1
+            if requests == 1 { pending = proto; requestStarted.fulfill() }
+            else { proto.complete() }
+        }
         let config = try fixture.codex()
         let store = AppStore(directory: fixture.state, client: mockClient(), startTimers: false, defaults: fixture.defaults)
         store.accounts = [config]
@@ -619,6 +736,7 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(requests, 1)
         pending?.complete()
         await first.value
+        XCTAssertEqual(requests, 2)
         XCTAssertEqual(store.readings[config.id]?.status, .connected)
         XCTAssertFalse(store.isRefreshing)
     }
@@ -626,7 +744,7 @@ final class AppStoreTests: XCTestCase {
     private func mockClient() -> ProviderClient {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StoreURLProtocol.self]
-        return ProviderClient(sessionConfiguration: configuration, credentialReader: { _, _ in throw ProviderError.needsAuth })
+        return ProviderClient(sessionConfiguration: configuration, credentialReader: { _, _ in throw ProviderError.needsAuth }, credentialKeychain: OAuthFakeKeychain())
     }
 }
 

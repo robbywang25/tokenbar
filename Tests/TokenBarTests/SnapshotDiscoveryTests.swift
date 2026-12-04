@@ -232,7 +232,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let client = ProviderClient(sessionConfiguration: session, credentialReader: { _, id in
             XCTAssertEqual(id, sourceID)
             return Data("fixture-secret".utf8)
-        })
+        }, credentialKeychain: OAuthFakeKeychain())
         let store = f.store(client)
         try await store.connectSnapshotSource(source)
         let before = counter.count

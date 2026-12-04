@@ -1,0 +1,57 @@
+import Foundation
+
+/// Display freshness is independent of transport health and ranking grace.
+public enum FreshnessLevel: String, Codable, Equatable, Sendable {
+    case fresh, stale
+
+    public static let maximumAge: TimeInterval = 120
+    public static let futureTolerance: TimeInterval = 60
+
+    public static func deadline(observedAt: Date?, sourceObservedAt: Date? = nil,
+                                sourceTimeRequired: Bool = false, additionalObservations: [Date] = [],
+                                resetsAt: [Date] = []) -> Date? {
+        guard let observedAt, valid(observedAt),
+              !sourceTimeRequired || sourceObservedAt != nil else { return nil }
+        let observations = [observedAt] + (sourceObservedAt.map { [$0] } ?? []) + additionalObservations
+        guard observations.allSatisfy(valid), resetsAt.allSatisfy(valid) else { return nil }
+        return (observations.map { $0.addingTimeInterval(maximumAge) } + resetsAt).min()
+    }
+
+    public static func classify(isConnected: Bool, observedAt: Date?, at now: Date,
+                                sourceObservedAt: Date? = nil, sourceTimeRequired: Bool = false,
+                                additionalObservations: [Date] = [], resetsAt: [Date] = [],
+                                validUntil: Date? = nil, requiresValidUntil: Bool = false,
+                                historical: Bool = false) -> Self {
+        guard isConnected, !historical, valid(now),
+              !requiresValidUntil || validUntil != nil,
+              let deadline = deadline(observedAt: observedAt, sourceObservedAt: sourceObservedAt,
+                  sourceTimeRequired: sourceTimeRequired, additionalObservations: additionalObservations, resetsAt: resetsAt),
+              now < deadline else { return .stale }
+        let observations = [observedAt, sourceObservedAt].compactMap { $0 } + additionalObservations
+        guard observations.allSatisfy({ $0 <= now.addingTimeInterval(futureTolerance) }),
+              validUntil.map({ valid($0) && $0 <= deadline && now < $0 }) ?? true else { return .stale }
+        return .fresh
+    }
+
+    public func formattedValue(_ value: String, observedAt: Date?) -> String {
+        guard let observedAt, Self.valid(observedAt), value != "—" else { return "—" }
+        return self == .stale ? "~" + value : value
+    }
+
+    public func observationText(observedAt: Date?, at now: Date, calendar: Calendar = .current) -> String? {
+        guard self == .stale, let observedAt, Self.valid(observedAt) else { return nil }
+        return "上次 " + Self.observationTime(observedAt, at: now, calendar: calendar)
+    }
+
+    public static func observationTime(_ observedAt: Date, at now: Date, calendar: Calendar = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = calendar.isDate(observedAt, inSameDayAs: now) ? "HH:mm" : "M/d HH:mm"
+        return formatter.string(from: observedAt)
+    }
+
+    private static func valid(_ date: Date) -> Bool { date.timeIntervalSince1970.isFinite }
+}
+

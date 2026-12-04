@@ -53,58 +53,19 @@ struct AccountConfig: Codable, Identifiable, Equatable {
 
     func isCoding(reading: AccountReading?) -> Bool {
         if let category = reading?.category { return category == "coding" }
-        let productKey = reading?.product?.lowercased() ?? ""
-        let sourceKey = AccountDisplayOrder.sourceID(sourceAccountID).lowercased()
-        let service = Self.splitNumberedLabel(displayService).base.lowercased()
-        if productKey == "gemini-api" || sourceKey == "gemini-api" || sourceKey.hasPrefix("gemini-api-")
-            || service == "gemini api" {
-            return false
-        }
-        let chatKeys: Set<String> = ["chatgpt-dots", "chatgpt-chat", "today-cn", "today-global", "gemini-web"]
-        if chatKeys.contains(productKey) || chatKeys.contains(sourceKey)
-            || sourceKey.hasPrefix("gemini-web-") || sourceKey.hasPrefix("today-")
-            || service == "gemini web" || service.hasPrefix("todayai")
-            || service == "chatgpt dots" || service == "chatgpt 聊天" {
-            return false
-        }
-        return true
+        return ProviderCatalog.shared.isCoding(product: reading?.product, sourceID: sourceAccountID,
+                                               serviceLabel: displayService)
     }
 
     var menuAgentPrefix: String {
-        switch provider {
-        case .codex: return "Codex"
-        case .claude: return "Claude"
-        case .grok: return "Grok"
-        case .snapshot: break
-        }
-        let raw = serviceLabel ?? ""
-        guard !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return "JSON" }
-        let label = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ").precomposedStringWithCanonicalMapping
-        guard !label.isEmpty,
-              label.range(of: "\\A[\\p{L}\\p{N} ._-]+\\z", options: .regularExpression) != nil else { return "JSON" }
-        let parts = Self.splitNumberedLabel(label)
-        let key = parts.base.lowercased().filter { !" ._-".contains($0) }
-        switch key {
-        case "codex", "openaicodex": return "Codex" + parts.suffix
-        case "chatgpt": return "ChatGPT" + parts.suffix
-        case "openai": return "OpenAI" + parts.suffix
-        case "claude", "claudecode": return "Claude" + parts.suffix
-        case "anthropic": return "Anthropic" + parts.suffix
-        case "grok", "grokbuild": return "Grok" + parts.suffix
-        case "xai": return "xAI" + parts.suffix
-        case "grokbot": return "GrokBot" + parts.suffix
-        case "cursor": return "Cursor" + parts.suffix
-        case "todayai": return "TodayAI" + parts.suffix
-        case "todayai中国版", "todaycn": return "TodayAI 中国版"
-        case "todayai全球版", "todayglobal": return "TodayAI 全球版"
-        case "geminicli": return "Gemini CLI" + parts.suffix
-        case "geminiweb": return "Gemini Web" + parts.suffix
-        case "geminiapi": return "Gemini API" + parts.suffix
-        case "antigravitycli": return "AG CLI" + parts.suffix
-        case "antigravity": return "Antigravity" + parts.suffix
-        default: return label.count > 8 ? String(label.prefix(8)) + "…" : label
-        }
+        ProviderCatalog.shared.displayPrefix(kind: provider.rawValue, serviceLabel: serviceLabel)
     }
+
+    enum CodingKeys: String, CodingKey {
+        case id, provider, name, method, location, sourceAccountID, enabled, sshHost, sshUseSudo
+        case serviceLabel, snapshotSourceID, cloudAccountID, displayOrder
+    }
+
 }
 
 enum MenuMetricKind: String, Codable {
@@ -141,9 +102,9 @@ struct MenuQuotaMetric: Codable, Identifiable, Equatable {
 }
 
 enum ReadingStatus: String, Codable {
-    case connected, stale, needsAuth, unavailable, notConfigured, unsupported
+    case connected, stale, needsAuth, awaitingClientRefresh, unavailable, notConfigured, invalidConfiguration, unsupported
     var title: String {
-        switch self { case .connected: return "已连接"; case .stale: return "待更新"; case .needsAuth: return "需要登录"; case .unavailable: return "暂时不可用"; case .notConfigured: return "未接入"; case .unsupported: return "暂无独立额度" }
+        switch self { case .connected: return "已连接"; case .stale: return "待更新"; case .needsAuth: return "需要登录"; case .awaitingClientRefresh: return "等待客户端续期"; case .unavailable: return "暂时不可用"; case .notConfigured: return "未接入"; case .invalidConfiguration: return "连接配置无效"; case .unsupported: return "暂无独立额度" }
     }
 }
 
@@ -248,8 +209,32 @@ struct TokenRenewalSummary: Codable, Equatable, Sendable {
     var nextDate: String? = nil
 }
 
+enum CodexUsageStage: String, Codable {
+    case plan, points, reserve, exhausted, unconfirmed
+
+    init(defaultAllowed: Bool?, pointsAllowed: Bool?, reserveAllowed: Bool?) {
+        guard let defaultAllowed else { self = .unconfirmed; return }
+        if defaultAllowed { self = .plan; return }
+        guard let pointsAllowed else { self = .unconfirmed; return }
+        if pointsAllowed { self = .points; return }
+        guard let reserveAllowed else { self = .unconfirmed; return }
+        self = reserveAllowed ? .reserve : .exhausted
+    }
+
+    var title: String {
+        switch self {
+        case .plan: return "套餐可用"
+        case .points: return "预计使用点数"
+        case .reserve: return "套餐和点数均不可用"
+        case .exhausted: return "无可用额度"
+        case .unconfirmed: return "使用路径待确认"
+        }
+    }
+}
+
 struct AccountReading: Codable, Equatable {
     var status: ReadingStatus
+    var awaitingClientRefreshSince: Date? = nil
     var checkedAt: Date
     var lastSuccessAt: Date?
     var windows: [QuotaWindow] = []
@@ -285,35 +270,70 @@ struct AccountReading: Codable, Equatable {
     var usageMetrics: [UsageMetric]? = nil
     // Dated observations remain separate from native balances and sync records.
     var reportedResetCards: ReportedResetCards? = nil
+    // Permission at sample time. Neither percentage nor balance proves a route is available.
+    var codexUsageStage: CodexUsageStage? = nil
 
     var visibleWindows: [QuotaWindow] { windows.filter(\.isVisibleInUI) }
     var hasVisibleSupplementalQuota: Bool { credits != nil || unlimitedCredits || resetCardsAvailable != nil }
     var hasVisibleQuota: Bool { !visibleWindows.isEmpty || hasVisibleSupplementalQuota }
     var hasUsageMetrics: Bool { usageMetrics?.isEmpty == false }
 
-    func isFresh(at now: Date, maxAge: TimeInterval = 120) -> Bool {
-        guard status == .connected, let success = lastSuccessAt,
-              success <= now.addingTimeInterval(60), now.timeIntervalSince(success) <= maxAge else { return false }
-        if sourceCollectedAtPresent == true || sourceCollectedAt != nil {
-            guard let source = sourceCollectedAt, source <= now.addingTimeInterval(60),
-                  now.timeIntervalSince(source) <= maxAge else { return false }
-        }
-        if let metrics = usageMetrics, metrics.contains(where: { $0.observedAt > now.addingTimeInterval(60) || now.timeIntervalSince($0.observedAt) > maxAge }) { return false }
-        return !visibleWindows.contains { ($0.resetsAt ?? .distantFuture) <= now }
+    var observationTime: Date? {
+        guard let success = lastSuccessAt else { return nil }
+        return ([success] + [sourceCollectedAt].compactMap { $0 } + (usageMetrics ?? []).map(\.observedAt)).min()
     }
+
+    var freshnessDeadline: Date? {
+        FreshnessLevel.deadline(observedAt: lastSuccessAt, sourceObservedAt: sourceCollectedAt,
+            sourceTimeRequired: sourceCollectedAtPresent == true, additionalObservations: (usageMetrics ?? []).map(\.observedAt),
+            resetsAt: visibleWindows.compactMap(\.resetsAt))
+    }
+
+    func freshnessLevel(at now: Date, historical: Bool = false) -> FreshnessLevel {
+        FreshnessLevel.classify(isConnected: status == .connected, observedAt: lastSuccessAt, at: now,
+            sourceObservedAt: sourceCollectedAt, sourceTimeRequired: sourceCollectedAtPresent == true,
+            additionalObservations: (usageMetrics ?? []).map(\.observedAt), resetsAt: visibleWindows.compactMap(\.resetsAt),
+            historical: historical)
+    }
+
+    func isFresh(at now: Date) -> Bool { freshnessLevel(at: now) == .fresh }
     func displayStatus(at now: Date) -> ReadingStatus {
         status == .connected && !isFresh(at: now) ? .stale : status
+    }
+
+    func retainingClientRefreshReading(_ previous: AccountReading?) -> AccountReading {
+        guard status == .awaitingClientRefresh else { return self }
+        let since = previous?.awaitingClientRefreshSince ?? checkedAt
+        var result = previous ?? self
+        result.checkedAt = checkedAt
+        result.awaitingClientRefreshSince = since
+        result.status = checkedAt.timeIntervalSince(since) >= 86_400 ? .needsAuth : .awaitingClientRefresh
+        result.detail = result.status == .needsAuth ? ProviderError.needsAuth.message : ProviderError.awaitingClientRefresh.message
+        result.reason = result.status == .needsAuth ? "needs_auth" : "awaiting_client_refresh"
+        return result
     }
 }
 
 enum ProviderError: Error, Equatable {
-    case needsAuth, unavailable, invalidData, invalidConfiguration, duplicate, unsupported
+    case rateLimited(retryAfter: TimeInterval?)
+    case needsAuth, unauthorized, awaitingClientRefresh, unavailable, invalidData, invalidConfiguration, duplicate, unsupported
+    var readingStatus: ReadingStatus {
+        switch self {
+        case .needsAuth, .unauthorized: return .needsAuth
+        case .awaitingClientRefresh: return .awaitingClientRefresh
+        case .invalidConfiguration: return .invalidConfiguration
+        default: return .unavailable
+        }
+    }
     var message: String {
         switch self {
+        case .awaitingClientRefresh: return "凭据已过期，等待官方客户端续期。"
+        case .unauthorized: return ProviderError.needsAuth.message
         case .needsAuth: return "登录已失效或凭据不可用。请在官方客户端重新登录，再点刷新。"
         case .unavailable: return "暂时无法连接数据来源，请检查网络后重试。"
+        case .rateLimited: return "来源请求过于频繁，稍后会自动重试。"
         case .invalidData: return "来源未返回可验证的额度数据。"
-        case .invalidConfiguration: return "请检查数据源路径、账号 ID 或 HTTPS 地址。"
+        case .invalidConfiguration: return "连接配置无效，请重新接入或移除。"
         case .duplicate: return "此账号已接入，不能作为第二份额度重复添加。"
         case .unsupported: return "此来源暂未提供可验证的独立额度。"
         }

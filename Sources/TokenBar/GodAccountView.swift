@@ -8,6 +8,7 @@ struct GodAccountView: View {
     @State private var configurationError: String?
     init(cloud: GodWorkspace) { self.cloud = cloud; self.authentication = cloud.authentication }
     var body: some View {
+        let generation = cloud.store.profileGeneration
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Label("God 工作台", systemImage: "person.crop.circle").font(.subheadline.weight(.medium))
@@ -22,7 +23,12 @@ struct GodAccountView: View {
                     else if let time = cloud.lastSynced { Text("已同步 · " + time.formatted(.dateTime.hour().minute())).font(.caption).foregroundStyle(.secondary) }
                     else { Text("等待同步").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
-                    Button("立即同步") { Task { await cloud.synchronize() } }.disabled(cloud.isSyncing)
+                    Button("立即同步") {
+                        Task {
+                            guard cloud.store.profileGeneration == generation, !cloud.store.isStopped else { return }
+                            await cloud.synchronize()
+                        }
+                    }.disabled(cloud.isSyncing)
                     Button("退出登录") { authentication.signOut() }
                 }
                 if !cloud.syncSwitches {
@@ -91,7 +97,6 @@ struct GodDashboardRoot: View {
     var body: some View {
         if panel.isVisible {
             DashboardView(store: cloud.store, cloud: cloud, panel: panel, onPanelSizeChange: onPanelSizeChange)
-                .id(ObjectIdentifier(cloud.store))
         } else {
             let size = panel.section.panelSize()
             Color.clear.frame(width: size.width, height: size.height)

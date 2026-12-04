@@ -117,11 +117,13 @@ struct QuotaInsightState: Codable, Equatable {
     mutating func update(accounts: [AccountConfig], readings: [UUID: AccountReading], preferences: QuotaInsightPreferences, now: Date) {
         let cutoff = now.addingTimeInterval(-45 * 86_400)
         seen = seen.filter { $0.value >= cutoff && $0.value <= now.addingTimeInterval(60) }
-        let activeIDs = Set(accounts.filter(\.enabled).map(\.id))
-        identities = identities.filter { activeIDs.contains($0.key) }
-        sourceIdentities = sourceIdentities.filter { activeIDs.contains($0.key) }
-        verifiedEmails = verifiedEmails.filter { activeIDs.contains($0.key) }
-        var next: [String: Observation] = [:]
+        let configuredIDs = Set(accounts.map(\.id))
+        let disabledPrefixes = accounts.filter { !$0.enabled }.map { $0.id.uuidString + "/" }
+        identities = identities.filter { configuredIDs.contains($0.key) }
+        sourceIdentities = sourceIdentities.filter { configuredIDs.contains($0.key) }
+        verifiedEmails = verifiedEmails.filter { configuredIDs.contains($0.key) }
+        // Disabling hides observations without turning it into account deletion.
+        var next = previous.filter { key, _ in disabledPrefixes.contains(where: key.hasPrefix) }
         for account in accounts.prefix(1000) where account.enabled {
             guard let reading = readings[account.id] else { continue }
             let base = Self.identity(account, reading: reading, fallback: sourceIdentities[account.id])
@@ -175,7 +177,7 @@ struct QuotaInsightState: Codable, Equatable {
             }
         }
         previous = next
-        events = Array(events.filter { activeIDs.contains($0.accountID) && identities[$0.accountID] == $0.identity && $0.createdAt >= cutoff }.suffix(100))
+        events = Array(events.filter { configuredIDs.contains($0.accountID) && identities[$0.accountID] == $0.identity && $0.createdAt >= cutoff }.suffix(100))
         let eventIDs = Set(events.map(\.id)); notified.formIntersection(eventIDs)
         if seen.count > 4096 { seen = Dictionary(uniqueKeysWithValues: seen.sorted { $0.value > $1.value }.prefix(4096).map { ($0.key, $0.value) }) }
     }

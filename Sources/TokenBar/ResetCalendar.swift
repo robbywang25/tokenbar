@@ -1,4 +1,5 @@
 import Foundation
+import TokenBarWidgetShared
 
 struct ResetCalendarEvent: Identifiable, Equatable {
     enum Status: Equatable {
@@ -7,7 +8,7 @@ struct ResetCalendarEvent: Identifiable, Equatable {
         var label: String? {
             switch self {
             case .scheduled: return nil
-            case .stale: return "待核实"
+            case .stale: return nil
             case .expired: return "已过期"
             }
         }
@@ -27,6 +28,25 @@ struct ResetCalendarEvent: Identifiable, Equatable {
     let windowLabel: String
     let resetsAt: Date
     let status: Status
+    var observedAt: Date? = nil
+
+    var freshnessLevel: FreshnessLevel = .fresh
+
+    func resetTime(calendar: Calendar) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "HH:mm"
+        let value = formatter.string(from: resetsAt)
+        // A remembered reset remains an observed date even without a legacy sample time.
+        return status != .expired && freshnessLevel == .stale ? "~" + value : value
+    }
+
+    func observationText(at now: Date, calendar: Calendar) -> String? {
+        guard status != .expired, freshnessLevel == .stale else { return nil }
+        return freshnessLevel.observationText(observedAt: observedAt, at: now, calendar: calendar)
+    }
 }
 
 /// A projection of the current readings, never a prediction or a reset action.
@@ -47,10 +67,11 @@ struct ResetCalendarModel {
             if codingOnly && !account.isCoding(reading: reading) { continue }
             if reading?.visibleWindows.isEmpty ?? true { missingAccounts += 1 }
             var seen = Set<ResetCalendarEvent.ID>()
-            func append(_ id: ResetCalendarEvent.ID, label: String, reset: Date, status: ResetCalendarEvent.Status) {
+            func append(_ id: ResetCalendarEvent.ID, label: String, reset: Date, status: ResetCalendarEvent.Status,
+                        observedAt: Date?, freshness: FreshnessLevel) {
                 guard seen.insert(id).inserted else { return }
                 events.append(ResetCalendarEvent(id: id, accountName: identity(account), service: account.menuAgentPrefix,
-                    windowLabel: label, resetsAt: reset, status: status))
+                    windowLabel: label, resetsAt: reset, status: status, observedAt: observedAt, freshnessLevel: freshness))
             }
             if let reading {
                 for window in reading.visibleWindows {
@@ -60,14 +81,16 @@ struct ResetCalendarModel {
                     }
                     append(ResetCalendarEvent.ID(accountID: account.id, windowID: window.id, group: window.group, model: window.model, resetsAt: reset),
                            label: window.title + (window.model.map { " · " + $0 } ?? ""), reset: reset,
-                           status: reset <= now ? .expired : reading.isFresh(at: now) ? .scheduled : .stale)
+                           status: reset <= now ? .expired : reading.freshnessLevel(at: now) == .fresh ? .scheduled : .stale,
+                           observedAt: reading.observationTime, freshness: reading.freshnessLevel(at: now))
                 }
             }
             let remembered = history.records(for: account, reading: reading) + (reading?.resetHistory ?? []).filter { $0.resetsAt <= now }
             for record in remembered where record.group != "reserve" && ResetCalendarInstant.isValid(record.resetsAt) {
                 append(ResetCalendarEvent.ID(accountID: account.id, windowID: record.id, group: record.group, model: record.model, resetsAt: record.resetsAt),
                        label: Self.displayLabel(group: record.group, label: record.label, model: record.model), reset: record.resetsAt,
-                       status: record.resetsAt <= now ? .expired : .stale)
+                       status: record.resetsAt <= now ? .expired : .stale,
+                       observedAt: history.lastObservation(for: account, reading: reading), freshness: .stale)
             }
         }
         self.events = events.sorted {
@@ -80,11 +103,10 @@ struct ResetCalendarModel {
         self.missingWindows = missingWindows
     }
 
-    /// Past events stay in the month count. Only a future date that is no longer fresh is unverified.
+    /// Staleness is marked on each date; the month count includes past events unchanged.
     func summary(in events: [ResetCalendarEvent]) -> String {
         guard !events.isEmpty else { return "本月暂无已知重置" }
-        let unverified = events.filter { $0.status == .stale }.count
-        return "本月 \(events.count) 项重置" + (unverified > 0 ? "，\(unverified) 项待核实" : "")
+        return "本月 \(events.count) 项重置"
     }
 
     private static func displayLabel(group: String, label: String, model: String?) -> String {

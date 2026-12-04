@@ -1,0 +1,295 @@
+import Foundation
+import XCTest
+@testable import TokenBar
+
+final class MenuPresetsSyncTests: XCTestCase {
+    @MainActor
+    func testWireRoundTripRemapsAccountUUIDAndRetainsDisabledMissingMetrics() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let source = fixture.store("source"), target = fixture.store("target")
+        defer { source.stop(); target.stop() }
+        let original = fixture.account(enabled: false), replica = fixture.account(enabled: false)
+        source.accounts = [original]; target.accounts = [replica]
+        let missingWindow = MenuQuotaMetric.selectionID(accountID: original.id, windowID: "removed-window")
+        source.menuQuotaSelection = [missingWindow, original.id.uuidString + "#credits"]
+        source.createMenuPreset(name: "工作组合")
+        let active = try XCTUnwrap(source.activeMenuPresetID)
+        let records = try JSONDecoder().decode([String: SyncJSON].self, from: JSONEncoder().encode(source.exportCloudRecords()))
+        try target.applyCloudRecords(records, switches: true)
+        XCTAssertEqual(target.activeMenuPresetID, active)
+        XCTAssertFalse(try XCTUnwrap(target.accounts.first).enabled)
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.activeMenuPreset).selection, store: target),
+                       [replica.id.uuidString + "#credits", MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "removed-window")])
+        XCTAssertEqual(target.effectiveMenuSelection, MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.activeMenuPreset).selection, store: target))
+        XCTAssertFalse(target.isMenuPresetModified)
+        XCTAssertEqual(try target.exportCloudRecords()["s:menuPresets"], records["s:menuPresets"], "Wire metric ordering is stable across account UUIDs.")
+        XCTAssertTrue(target.selectedMenuMetrics.isEmpty, "A preset retains missing metrics without inventing displayed readings.")
+    }
+
+    @MainActor
+    func testUnknownAccountReferenceSurvivesReexportAndResolvesWhenAccountAppears() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let source = fixture.store("source"), absent = fixture.store("absent"), restored = fixture.store("restored")
+        defer { source.stop(); absent.stop(); restored.stop() }
+        let original = fixture.account(), replica = fixture.account()
+        source.accounts = [original]
+        source.menuQuotaSelection = [MenuQuotaMetric.selectionID(accountID: original.id, windowID: "weekly")]
+        source.createMenuPreset(name: "生活组合")
+        try absent.applyCloudRecords(try source.exportCloudRecords(), switches: true)
+        let retained = try XCTUnwrap(absent.activeMenuPreset).selection
+        XCTAssertEqual(retained.count, 1)
+        XCTAssertTrue(retained[0].hasPrefix("cloud-metric:"))
+        XCTAssertFalse(absent.isMenuPresetModified)
+        restored.accounts = [replica]
+        try restored.applyCloudRecords(try absent.exportCloudRecords(), switches: true)
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(restored.activeMenuPreset).selection, store: restored), [MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "weekly")])
+        absent.accounts = [replica]
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(retained, store: absent),
+                       [MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "weekly")])
+    }
+
+    @MainActor
+    func testSyncRetainsModifiedSelectionAndExplicitEmptyPresetList() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let source = fixture.store("source"), target = fixture.store("target")
+        defer { source.stop(); target.stop() }
+        let account = fixture.account(), replica = fixture.account()
+        source.accounts = [account]; target.accounts = [replica]
+        source.menuQuotaSelection = [MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")]
+        source.createMenuPreset(name: "待保存组合")
+        source.menuQuotaSelection = []
+        try target.applyCloudRecords(try source.exportCloudRecords(), switches: true)
+        XCTAssertEqual(target.effectiveMenuSelection, [])
+        XCTAssertTrue(target.isMenuPresetModified)
+        for preset in source.menuPresets { source.deleteMenuPreset(id: preset.id) }
+        try target.applyCloudRecords(try source.exportCloudRecords(), switches: true)
+        XCTAssertTrue(target.menuPresets.isEmpty)
+        XCTAssertNil(target.activeMenuPresetID)
+        XCTAssertEqual(target.effectiveMenuSelection, [])
+    }
+
+    @MainActor
+    func testSwitchSyncOffAndOlderDocumentsLeaveLocalPresetsUntouched() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let source = fixture.store("source"), target = fixture.store("target")
+        defer { source.stop(); target.stop() }
+        source.createMenuPreset(name: "云组合")
+        let before = target.menuPresets, active = target.activeMenuPresetID
+        let records = try source.exportCloudRecords()
+        try target.applyCloudRecords(records, switches: false)
+        XCTAssertEqual(target.menuPresets, before)
+        XCTAssertEqual(target.activeMenuPresetID, active)
+        var old = records; old.removeValue(forKey: "s:menuPresets")
+        try target.applyCloudRecords(old, switches: true)
+        XCTAssertEqual(target.menuPresets, before)
+        XCTAssertEqual(target.activeMenuPresetID, active)
+        var journal = GodSyncJournal()
+        journal.capture(records, switches: false)
+        XCTAssertFalse(journal.patch(switches: false).operations.contains { $0.key == "s:menuPresets" })
+    }
+
+    @MainActor
+    func testLegacySelectionChangeWinsWhenPresetRecordIsUnchanged() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let source = fixture.store("source"), target = fixture.store("target")
+        defer { source.stop(); target.stop() }
+        let account = fixture.account(), replica = fixture.account()
+        source.accounts = [account]; target.accounts = [replica]
+        source.menuQuotaSelection = [MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")]
+        source.createMenuPreset(name: "保存组合")
+        var records = try source.exportCloudRecords()
+        let savedPresets = records["s:menuPresets"]
+        source.menuQuotaSelection = []
+        XCTAssertEqual(try source.exportCloudRecords()["s:menuPresets"], savedPresets,
+                       "Pinning only edits the existing menu selection record.")
+        records["s:menuQuotaSelection"] = .object(["value": .array([])])
+        try target.applyCloudRecords(records, switches: true)
+        XCTAssertEqual(target.effectiveMenuSelection, [])
+        XCTAssertTrue(target.isMenuPresetModified)
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.activeMenuPreset).selection, store: target),
+                       [MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "weekly")])
+        records["s:menuQuotaSelection"] = .object(["value": .array([.object([
+            "accountID": .string(target.cloudKey(replica)), "windowID": .string("weekly")
+        ])])])
+        try target.applyCloudRecords(records, switches: true)
+        XCTAssertFalse(target.isMenuPresetModified)
+    }
+
+    @MainActor
+    func testInvalidIncomingPresetStateDoesNotReplaceLocalPresets() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let store = fixture.store("target"); defer { store.stop() }
+        let before = store.menuPresets, active = store.activeMenuPresetID
+        let invalid = SyncJSON.object(["presets": .array([]), "activeID": .string(UUID().uuidString)])
+        XCTAssertThrowsError(try store.applyCloudRecords(["s:menuPresets": .object(["value": invalid])], switches: true))
+        XCTAssertEqual(store.menuPresets, before)
+        XCTAssertEqual(store.activeMenuPresetID, active)
+    }
+
+    @MainActor
+    func testMalformedPortableReferenceIsRejectedBeforeReplacingPresetState() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let store = fixture.store("target"); defer { store.stop() }
+        let before = store.menuPresets
+        let id = UUID()
+        let value = SyncJSON.object([
+            "presets": .array([.object([
+                "id": .string(id.uuidString), "name": .string("无效引用"),
+                "selection": .array([.object(["accountKey": .string("god:synthetic"), "suffix": .string("bad-suffix")])])
+            ])]), "activeID": .string(id.uuidString)
+        ])
+        XCTAssertThrowsError(try store.applyCloudRecords(["s:menuPresets": .object(["value": value])], switches: true))
+        XCTAssertEqual(store.menuPresets, before)
+    }
+
+    @MainActor
+    func testRemovedAccountPresetRetainsPortableIdentityAcrossDiskAndOtherDevices() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let source = fixture.store("source"), target = fixture.store("target")
+        defer { source.stop(); target.stop() }
+        let original = fixture.account(), replica = fixture.account()
+        source.accounts = [original]; target.accounts = [replica]
+        let originalMetric = MenuQuotaMetric.selectionID(accountID: original.id, windowID: "weekly")
+        source.menuQuotaSelection = [originalMetric]
+        source.createMenuPreset(name: "保留账号")
+        let wire = try source.exportCloudRecords()
+        try target.applyCloudRecords(wire, switches: true)
+        source.rememberedMenuMetrics = [MenuQuotaMetric(accountID: original.id, windowID: "weekly", accountName: "Synthetic", windowLabel: "Weekly", group: "default")]
+        source.accounts = []
+        source.rememberMenuChoices()
+        XCTAssertEqual(source.effectiveMenuSelection, [originalMetric])
+        XCTAssertFalse(source.isMenuPresetModified)
+        XCTAssertEqual(try source.exportCloudRecords()["s:menuPresets"], wire["s:menuPresets"])
+        // A reload must retain the removed account identity, not only in-memory aliases.
+        source.menuPresetsController.load()
+        let reexported = try source.exportCloudRecords()
+        XCTAssertEqual(reexported["s:menuPresets"], wire["s:menuPresets"])
+        try target.applyCloudRecords(reexported, switches: true)
+        let replicaMetric = MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "weekly")
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.activeMenuPreset).selection, store: target), [replicaMetric])
+        let returned = fixture.account()
+        source.accounts = [returned]
+        source.selectMenuPreset(id: try XCTUnwrap(source.activeMenuPresetID))
+        XCTAssertEqual(source.effectiveMenuSelection, [MenuQuotaMetric.selectionID(accountID: returned.id, windowID: "weekly")])
+        XCTAssertFalse(source.isMenuPresetModified)
+    }
+
+    @MainActor
+    func testRepeatedPresetOnlySyncPreservesAbsentAccountLocalAlias() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let store = fixture.store("target"); defer { store.stop() }
+        let account = fixture.account()
+        store.accounts = [account]
+        let metric = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")
+        store.menuQuotaSelection = [metric]
+        store.createMenuPreset(name: "保留本机引用")
+        let wire = try MenuPresetsSync.encode(store: store)
+        store.accounts = []
+        for _ in 0..<2 {
+            // A pending local pin edit excludes the selection record from this apply.
+            try store.applyCloudRecords(["s:menuPresets": .object(["value": wire])], switches: true)
+            XCTAssertEqual(store.effectiveMenuSelection, [metric])
+            XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(store.activeMenuPreset).selection, store: store), [metric])
+            XCTAssertFalse(store.isMenuPresetModified)
+            XCTAssertEqual(try MenuPresetsSync.encode(store: store), wire)
+            let choices = try MenuPresetsSync.encodeMenuSelection(store: store)
+            XCTAssertEqual(choices.array?.first?["accountID"], .string(store.cloudKey(account)))
+            XCTAssertNil(choices.array?.first?["rawID"])
+        }
+        store.menuPresetsController.load()
+        XCTAssertFalse(store.isMenuPresetModified, "The fallback survives a disk reload after repeated cloud applies")
+    }
+
+    @MainActor
+    func testEquivalentPortableReferencesAreDeduplicatedAfterMapping() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let store = fixture.store("target"); defer { store.stop() }
+        let account = fixture.account()
+        store.accounts = [account]
+        let raw = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")
+        let retained = MenuPresetsSync.retainedSelection([raw], store: store)
+        store.menuPresets = [MenuPreset(name: "去重", selection: [raw] + retained)]
+        store.activeMenuPresetID = store.menuPresets.first?.id
+        let value = try MenuPresetsSync.encode(store: store)
+        XCTAssertEqual(value["presets"]?.array?.first?["selection"]?.array?.count, 1)
+        store.menuQuotaSelection = Set([raw] + retained)
+        XCTAssertEqual(try MenuPresetsSync.encodeMenuSelection(store: store).array?.count, 1)
+    }
+
+    @MainActor
+    func testIncomingPresetProtectsRemovedAccountSelectionBeforePruning() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let store = fixture.store("target"); defer { store.stop() }
+        let removed = fixture.account()
+        let metric = MenuQuotaMetric.selectionID(accountID: removed.id, windowID: "weekly")
+        store.rememberedMenuMetrics = [MenuQuotaMetric(accountID: removed.id, windowID: "weekly", accountName: "Synthetic", windowLabel: "Weekly", group: "default")]
+        let id = UUID()
+        let preset = SyncJSON.object(["presets": .array([.object([
+            "id": .string(id.uuidString), "name": .string("已移除账号"), "selection": .array([.string(metric)])
+        ])]), "activeID": .string(id.uuidString)])
+        try store.applyCloudRecords([
+            "s:menuPresets": .object(["value": preset]),
+            "s:menuQuotaSelection": .object(["value": .array([.object(["rawID": .string(metric)])])])
+        ], switches: true)
+        XCTAssertEqual(store.menuQuotaSelection, [metric])
+        XCTAssertFalse(store.isMenuPresetModified)
+        XCTAssertEqual(store.defaults.stringArray(forKey: AppStore.menuSelectionKey), [metric])
+    }
+
+    @MainActor
+    func testInvalidIncomingPresetDoesNotMutateOrPersistMenuSelection() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let store = fixture.store("target"); defer { store.stop() }
+        let original = "synthetic-existing-selection"
+        store.menuQuotaSelection = [original]
+        store.rememberMenuChoices()
+        let invalid = SyncJSON.object(["presets": .array([]), "activeID": .string(UUID().uuidString)])
+        XCTAssertThrowsError(try store.applyCloudRecords([
+            "s:menuPresets": .object(["value": invalid]),
+            "s:menuQuotaSelection": .object(["value": .array([])])
+        ], switches: true))
+        XCTAssertEqual(store.menuQuotaSelection, [original])
+        XCTAssertEqual(store.defaults.stringArray(forKey: AppStore.menuSelectionKey), [original])
+    }
+
+    @MainActor
+    func testUnknownLocalMetricIDIsNotDroppedByPresetSync() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let source = fixture.store("source"), target = fixture.store("target")
+        defer { source.stop(); target.stop() }
+        let unknown = MenuQuotaMetric.selectionID(accountID: UUID(), windowID: "unknown-window")
+        source.menuQuotaSelection = [unknown]
+        source.createMenuPreset(name: "保留组合")
+        try target.applyCloudRecords(try source.exportCloudRecords(), switches: true)
+        XCTAssertEqual(target.activeMenuPreset?.selection, [unknown])
+        XCTAssertEqual(target.effectiveMenuSelection, [unknown])
+        XCTAssertFalse(target.isMenuPresetModified)
+    }
+}
+
+private final class MenuPresetSyncFixture {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("TokenBar-PresetSync-" + UUID().uuidString)
+    private var suites: [String] = []
+    init() throws { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
+    @MainActor
+    func store(_ name: String) -> AppStore {
+        let suite = "TokenBar.PresetSync." + UUID().uuidString
+        suites.append(suite)
+        let client = ProviderClient(credentialReader: { _, _ in XCTFail("No credentials expected."); throw ProviderError.needsAuth },
+            credentialKeychain: OAuthFakeKeychain(),
+            httpReader: { _ in XCTFail("No network expected."); throw ProviderError.unavailable },
+            sshReader: { _ in XCTFail("No SSH expected."); throw ProviderError.unavailable })
+        return AppStore(directory: root.appendingPathComponent(name), client: client, startTimers: false,
+                        defaults: UserDefaults(suiteName: suite)!)
+    }
+    func account(enabled: Bool = true) -> AccountConfig {
+        var account = AccountConfig(provider: .snapshot, name: "Synthetic preset account", method: .snapshotFile,
+                                    location: root.appendingPathComponent("synthetic.json").path, enabled: enabled)
+        account.cloudAccountID = "god:synthetic-preset-account"
+        return account
+    }
+    func remove() {
+        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        try? FileManager.default.removeItem(at: root)
+    }
+}

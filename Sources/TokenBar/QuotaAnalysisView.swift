@@ -11,9 +11,12 @@ struct QuotaAnalysisView: View {
     @State private var exportDocument = QuotaCSVDocument(text: "")
     @State private var exportFilename = "TokenBar.csv"
     @State private var exportMessage: String?
+    @State private var exportSession: FileExportSession?
+    private let generation: Int
 
     init(store: AppStore, initialSelection: QuotaAnalysisSelection? = nil) {
         self.store = store
+        self.generation = store.profileGeneration
         let initial = initialSelection ?? (store.isDemo ? nil : QuotaAnalysisSelection.load(from: store.preferences))
         _selection = State(initialValue: initial ?? QuotaAnalysisSelection())
         _hasStoredSelection = State(initialValue: initial != nil)
@@ -41,6 +44,7 @@ struct QuotaAnalysisView: View {
     }
 
     var body: some View {
+        let session = exportSession
         VStack(alignment: .leading, spacing: 16) {
             controls
             if let selected {
@@ -55,12 +59,11 @@ struct QuotaAnalysisView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear(perform: restoreInitialSelection)
-        .onDisappear { store.isPresentingFileExporter = false }
-        .onChange(of: exporting) { _, active in
-            if !active { store.isPresentingFileExporter = false }
-        }
+        .onDisappear { exporting = false }
+        .onChange(of: store.profileGeneration) { _, _ in exporting = false }
         .onChange(of: store.trendRange) { _, _ in inspectionAt = nil }
         .onChange(of: store.accounts.map(\.id)) { _, ids in
+            guard store.profileGeneration == generation else { return }
             // Failed reads do not remove account records. Do not discard a
             // remembered window merely because a transient response omitted it.
             let previous = selection
@@ -75,13 +78,15 @@ struct QuotaAnalysisView: View {
                 selection.save(to: store.preferences)
             }
         }
-        .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .commaSeparatedText,
+        .fileExporter(isPresented: $exporting, document: exportDocument, contentTypes: [.commaSeparatedText],
                       defaultFilename: exportFilename) { result in
-            store.isPresentingFileExporter = false
+            guard finishExport(session) else { return }
             switch result {
             case .success: exportMessage = "CSV 已导出。"
             case .failure: exportMessage = "CSV 未能导出，请重试。"
             }
+        } onCancellation: {
+            finishExport(session)
         }
     }
 
@@ -279,6 +284,7 @@ struct QuotaAnalysisView: View {
     }
 
     private func restoreInitialSelection() {
+        guard store.profileGeneration == generation else { return }
         guard !hasStoredSelection else { return }
         hasStoredSelection = true
         if let row = rows.first {
@@ -292,19 +298,26 @@ struct QuotaAnalysisView: View {
     }
 
     private func select(_ next: QuotaAnalysisSelection, resetInspection: Bool = true) {
+        guard store.profileGeneration == generation else { return }
         selection = next
         if resetInspection { inspectionAt = nil }
         if !store.isDemo { next.save(to: store.preferences) }
     }
     private func prepareExport() {
+        guard let session = store.beginFileExport(generation: generation) else { return }
+        exportSession = session
         let snapshot = rows, range = store.trendRange, now = store.now
         exportDocument = QuotaCSVDocument(text: QuotaRecapCSV.make(rows: snapshot, range: range, now: now))
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = timeZone; formatter.dateFormat = "yyyy-MM-dd"
         exportFilename = "TokenBar-" + range.rawValue + "-" + formatter.string(from: now) + ".csv"
         exportMessage = nil
-        store.isPresentingFileExporter = true
         exporting = true
+    }
+    @discardableResult
+    private func finishExport(_ session: FileExportSession?) -> Bool {
+        guard let session else { return false }
+        return store.finishFileExport(session)
     }
     private func dateText(_ date: Date) -> String {
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "zh_CN")

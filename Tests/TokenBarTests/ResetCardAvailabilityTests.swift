@@ -88,7 +88,7 @@ final class ResetCardAvailabilityTests: XCTestCase {
         XCTAssertEqual(row.resetCardsLabel(at: now), "重置卡 4")
         XCTAssertEqual(row.resetCardsLabel(at: nextExpiry.addingTimeInterval(-0.001)), "重置卡 4")
         XCTAssertEqual(row.resetCardsLabel(at: nextExpiry), "重置卡 2")
-        XCTAssertEqual(row.resetCardsLabel(at: now.addingTimeInterval(300)), "上次重置卡 2")
+        XCTAssertEqual(row.resetCardsLabel(at: now.addingTimeInterval(300)), "重置卡 ~2")
         XCTAssertEqual(decoded.resetCardBoundaryDates(after: now), [nextExpiry])
         XCTAssertEqual(decoded.resetCardBoundaryDates(after: nextExpiry), [])
 
@@ -108,7 +108,7 @@ final class ResetCardAvailabilityTests: XCTestCase {
         XCTAssertFalse(String(data: data, encoding: .utf8)!.contains("resetCardExpirations"))
         let restored = try JSONDecoder().decode(TokenBarWidgetSnapshot.self, from: data)
         try restored.validate()
-        XCTAssertEqual(restored.accounts[0].resetCardsLabel(at: now.addingTimeInterval(300)), "上次重置卡 4")
+        XCTAssertEqual(restored.accounts[0].resetCardsLabel(at: now.addingTimeInterval(300)), "重置卡 ~4")
         XCTAssertEqual(restored.resetCardBoundaryDates(after: now), [])
 
         for expirations in [[now], [.distantFuture], Array(repeating: now.addingTimeInterval(60), count: 5)] {

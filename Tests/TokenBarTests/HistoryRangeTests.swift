@@ -119,7 +119,7 @@ final class HistoryRangeTests: XCTestCase {
         try write(document(.day), to: root.appendingPathComponent("snapshot.json.range-24h.json"))
         try write(document(.week), to: root.appendingPathComponent("snapshot.json.range-7d.json"))
         let calls = HistoryProviderCalls()
-        let client = ProviderClient(now: { self.now }, credentialReader: { _, _ in calls.record(); throw ProviderError.needsAuth })
+        let client = ProviderClient(now: { self.now }, credentialReader: { _, _ in calls.record(); throw ProviderError.needsAuth }, credentialKeychain: OAuthFakeKeychain())
         let direct = AccountConfig(provider: .codex, name: "Independent direct", method: .keychain, location: "synthetic-keychain")
         let snapshot = AccountConfig(provider: .snapshot, name: "History", method: .snapshotFile, location: primary.path, sourceAccountID: "codex-one")
         let stored = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,

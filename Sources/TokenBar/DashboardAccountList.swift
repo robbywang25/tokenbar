@@ -27,7 +27,7 @@ struct DashboardAccountList {
     init(orderedAccounts: [AccountConfig], readings: [UUID: AccountReading],
          preferences: QuotaInsightPreferences, now: Date) {
         let threshold = preferences.thresholds.max() ?? 20
-        for account in orderedAccounts {
+        for account in orderedAccounts where account.enabled {
             let reading = readings[account.id]
             if preferences.codingOnly && !account.isCoding(reading: reading) { continue }
 

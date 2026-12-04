@@ -206,7 +206,7 @@ struct SnapshotCatalog {
         }
         let base = ServerTokenCatalog.safeText(catalogEntry?.serviceLabel) ?? baseServiceLabel(row, id: id)
         let number = catalogEntry?.accountNumber ?? ServerTokenCatalog.integer(row["accountNumber"])
-            ?? (id.lowercased() == "antigravity-2" && base.caseInsensitiveCompare("Antigravity") == .orderedSame ? 2 : nil)
+            ?? ProviderCatalog.shared.defaultAccountNumber(sourceID: id, serviceLabel: base)
         if let number, number >= 1, !base.hasSuffix(" \(number)") {
             let numbered = "\(base) \(number)"
             if numbered.count <= 64 { return numbered }

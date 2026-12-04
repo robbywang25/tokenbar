@@ -29,19 +29,51 @@ struct ResetCalendarHistory: Codable, Equatable {
         var lastObservedAt: Date? = nil
         var pending: [QuotaResetRecord] = []
         var archived: [QuotaResetRecord] = []
+        var quarantined: [QuarantinedHistory]? = nil
 
         func conflicts(with reading: AccountReading) -> Bool {
-            if let identityKey, let current = reading.identityKey, identityKey != current { return true }
+            if let identityKey, let current = reading.identityKey, AccountIdentity.conflicts(identityKey, current) { return true }
             if let verifiedEmailDigest, let current = ResetCalendarHistory.emailDigest(reading.email), verifiedEmailDigest != current { return true }
             if let sourceHistoryIdentity, let current = reading.resetHistoryIdentity, sourceHistoryIdentity != current { return true }
             return false
         }
     }
 
+    /// A mismatched owner remains recoverable on disk but never contributes events.
+    struct QuarantinedHistory: Codable, Equatable {
+        var sourceSignature: String
+        var identityKey: String?
+        var verifiedEmailDigest: String?
+        var sourceHistoryIdentity: String?
+        var lastObservedAt: Date?
+        var pending: [QuotaResetRecord]
+        var archived: [QuotaResetRecord]
+
+        init(_ state: AccountHistory) {
+            sourceSignature = state.sourceSignature; identityKey = state.identityKey
+            verifiedEmailDigest = state.verifiedEmailDigest; sourceHistoryIdentity = state.sourceHistoryIdentity
+            lastObservedAt = state.lastObservedAt; pending = state.pending; archived = state.archived
+        }
+    }
+
+    private static func quarantining(_ previous: AccountHistory, signature: String) -> AccountHistory {
+        var next = AccountHistory(sourceSignature: signature)
+        var quarantined = previous.quarantined ?? []
+        if !previous.pending.isEmpty || !previous.archived.isEmpty { quarantined.append(QuarantinedHistory(previous)) }
+        next.quarantined = quarantined.isEmpty ? nil : quarantined
+        return next
+    }
+
     func records(for account: AccountConfig, reading: AccountReading?) -> [QuotaResetRecord] {
         guard let state = accounts[account.id], state.sourceSignature == AccountEmail.sourceSignature(account) else { return [] }
         if let reading, state.conflicts(with: reading) { return [] }
         return state.archived + state.pending
+    }
+
+    func lastObservation(for account: AccountConfig, reading: AccountReading?) -> Date? {
+        guard let state = accounts[account.id], state.sourceSignature == AccountEmail.sourceSignature(account),
+              reading.map(state.conflicts) != true else { return nil }
+        return state.lastObservedAt
     }
 
     mutating func removeAccount(_ id: UUID) {
@@ -51,7 +83,7 @@ struct ResetCalendarHistory: Codable, Equatable {
     mutating func mergeSynced(_ records: [QuotaResetRecord], account: AccountConfig, reading: AccountReading?, at now: Date) {
         let signature = AccountEmail.sourceSignature(account)
         var value = accounts[account.id] ?? AccountHistory(sourceSignature: signature)
-        if value.sourceSignature != signature || reading.map(value.conflicts) == true { value = AccountHistory(sourceSignature: signature) }
+        if value.sourceSignature != signature || reading.map(value.conflicts) == true { value = Self.quarantining(value, signature: signature) }
         if let reading {
             value.identityKey = reading.identityKey
             value.verifiedEmailDigest = Self.emailDigest(reading.email)
@@ -65,13 +97,21 @@ struct ResetCalendarHistory: Codable, Equatable {
         let byID = Dictionary(configured.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var copy = ResetCalendarHistory()
         for (id, state) in accounts {
-            guard let account = byID[id], state.sourceSignature == AccountEmail.sourceSignature(account) else { continue }
-            if let reading = readings[id], state.conflicts(with: reading) { continue }
-            var cleaned = state
-            cleaned.pending = Self.normalized(state.pending)
-            cleaned.archived = Self.normalized(state.archived)
+            guard let account = byID[id] else { continue }
+            let signature = AccountEmail.sourceSignature(account)
+            let mismatch = state.sourceSignature != signature || readings[id].map(state.conflicts) == true
+            var cleaned = mismatch ? Self.quarantining(state, signature: signature) : state
+            cleaned.pending = Self.normalized(cleaned.pending)
+            cleaned.archived = Self.normalized(cleaned.archived)
+            cleaned.quarantined = cleaned.quarantined?.compactMap { value in
+                var value = value
+                value.pending = Self.normalized(value.pending); value.archived = Self.normalized(value.archived)
+                if let observed = value.lastObservedAt, !ResetCalendarInstant.isValid(observed) { value.lastObservedAt = nil }
+                return value.pending.isEmpty && value.archived.isEmpty ? nil : value
+            }
+            if cleaned.quarantined?.isEmpty == true { cleaned.quarantined = nil }
             if let observed = cleaned.lastObservedAt, !ResetCalendarInstant.isValid(observed) { cleaned.lastObservedAt = nil }
-            guard !cleaned.pending.isEmpty || !cleaned.archived.isEmpty else { continue }
+            guard !cleaned.pending.isEmpty || !cleaned.archived.isEmpty || cleaned.quarantined != nil else { continue }
             copy.accounts[id] = cleaned
         }
         return copy
@@ -87,7 +127,7 @@ struct ResetCalendarHistory: Codable, Equatable {
                                                           verifiedEmailDigest: Self.emailDigest($0.email), sourceHistoryIdentity: $0.resetHistoryIdentity) }
         let sourceChanged = existing != nil && existing?.sourceSignature != signature
         let replacedIdentity = existing == nil || sourceChanged || existing?.conflicts(with: next) == true || previousGuard?.conflicts(with: next) == true
-        var state = replacedIdentity ? AccountHistory(sourceSignature: signature) : existing!
+        var state = replacedIdentity ? existing.map { Self.quarantining($0, signature: signature) } ?? AccountHistory(sourceSignature: signature) : existing!
         if !sourceChanged, previousGuard?.conflicts(with: next) != true,
            let previous, let previousAt = Self.observationTime(previous, at: now), previousAt >= (state.lastObservedAt ?? .distantPast) {
             absorb(previous, now: now, into: &state, replaceUnreportedFuture: false)
@@ -113,7 +153,7 @@ struct ResetCalendarHistory: Codable, Equatable {
         if let epoch = next.resetHistoryIdentity { state.sourceHistoryIdentity = epoch }
         state.pending = Self.normalized(state.pending)
         state.archived = Self.normalized(state.archived)
-        if state.pending.isEmpty && state.archived.isEmpty { accounts.removeValue(forKey: account.id) }
+        if state.pending.isEmpty && state.archived.isEmpty && state.quarantined == nil { accounts.removeValue(forKey: account.id) }
         else { accounts[account.id] = state }
     }
 

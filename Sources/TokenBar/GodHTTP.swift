@@ -18,6 +18,7 @@ enum GodError: Error, LocalizedError, Equatable {
 struct GodHTTPResponse: Sendable {
     var status: Int
     var data: Data
+    var retryAt: Date? = nil
 }
 
 struct GodHTTP: @unchecked Sendable {
@@ -52,6 +53,7 @@ private final class GodHTTPRequest: NSObject, URLSessionDataDelegate, @unchecked
     private var session: URLSession?
     private var data = Data()
     private var status = 0
+    private var retryAt: Date?
     private var cancelled = false
     init(configuration: URLSessionConfiguration, limit: Int) { self.configuration = configuration; self.limit = limit }
     func run(_ request: URLRequest) async throws -> GodHTTPResponse {
@@ -84,7 +86,9 @@ private final class GodHTTPRequest: NSObject, URLSessionDataDelegate, @unchecked
               http.mimeType == "application/json" || (http.expectedContentLength == 0 && (200...299).contains(http.statusCode)) else {
             completionHandler(.cancel); finish(.failure(GodError.invalidResponse)); return
         }
-        lock.lock(); status = http.statusCode; lock.unlock(); completionHandler(.allow)
+        let receivedAt = Date()
+        let deadline = BoundedHTTPReader.retryAfter(http, now: receivedAt).map { receivedAt.addingTimeInterval($0) }
+        lock.lock(); status = http.statusCode; retryAt = deadline; lock.unlock(); completionHandler(.allow)
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
         lock.lock()
@@ -93,7 +97,7 @@ private final class GodHTTPRequest: NSObject, URLSessionDataDelegate, @unchecked
         data.append(chunk); lock.unlock()
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock(); let response = GodHTTPResponse(status: status, data: data); lock.unlock()
+        lock.lock(); let response = GodHTTPResponse(status: status, data: data, retryAt: retryAt); lock.unlock()
         finish(error == nil ? .success(response) : .failure(GodError.unavailable))
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {

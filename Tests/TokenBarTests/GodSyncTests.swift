@@ -48,6 +48,134 @@ final class GodSyncTests: XCTestCase {
         XCTAssertEqual(GodSyncJournal.mergeHistory(local: a, remote: history(200, epoch: "other")), a)
     }
 
+    func testReadingOnlyAccountRebaseUsesRemoteSwitchAndPersistsExplicitEdits() throws {
+        let key = "a:god:fixture"
+        let initial = syncAccount(enabled: true, observed: 100)
+        var journal = GodSyncJournal(remote: GodSyncDocument(revision: 1, records: [key: initial]), baseline: [key: initial], initialized: true)
+        journal.capture([key: syncAccount(enabled: true, observed: 200)], switches: true)
+        XCTAssertTrue(journal.enabledEdits.isEmpty)
+        journal.rebase(GodSyncDocument(revision: 2, records: [key: syncAccount(enabled: false, observed: 100)]), switches: true)
+        XCTAssertEqual(journal.patch().operations.first?.value["enabled"], .bool(false))
+        XCTAssertEqual(journal.patch().operations.first?.value["reading"]?["lastSuccessAt"], .number(200))
+
+        journal = GodSyncJournal(remote: GodSyncDocument(revision: 1, records: [key: initial]), baseline: [key: initial], initialized: true)
+        journal.capture([key: syncAccount(enabled: false, observed: 200)], switches: true)
+        XCTAssertEqual(journal.enabledEdits, [key])
+        var restored = try JSONDecoder().decode(GodSyncJournal.self, from: JSONEncoder().encode(journal))
+        restored.rebase(GodSyncDocument(revision: 3, records: [key: initial]), switches: true)
+        XCTAssertEqual(restored.patch().operations.first?.value["enabled"], .bool(false), "an actual local switch edit survives rebase and restart")
+    }
+
+    func testReturningSwitchToSyncedValueDropsEditIntent() {
+        let key = "a:god:fixture", initial = syncAccount(enabled: true, observed: 100)
+        var journal = GodSyncJournal(remote: GodSyncDocument(revision: 1, records: [key: initial]), baseline: [key: initial], initialized: true)
+        journal.capture([key: syncAccount(enabled: false, observed: 100)], switches: true)
+        XCTAssertEqual(journal.enabledEdits, [key])
+        journal.capture([key: syncAccount(enabled: true, observed: 200)], switches: true)
+        XCTAssertTrue(journal.enabledEdits.isEmpty)
+        journal.rebase(GodSyncDocument(revision: 2, records: [key: syncAccount(enabled: false, observed: 100)]), switches: true)
+        XCTAssertEqual(journal.patch().operations.first?.value["enabled"], .bool(false))
+        XCTAssertEqual(journal.patch().operations.first?.value["reading"]?["lastSuccessAt"], .number(200))
+    }
+
+    func testDisablingSwitchSyncSanitizesQueuedAccountAtEveryBoundary() throws {
+        let key = "a:god:fixture", initial = syncAccount(enabled: true, observed: 100)
+        var queued = GodSyncJournal(remote: GodSyncDocument(revision: 1, records: [key: initial]), baseline: [key: initial], initialized: true)
+        queued.capture([key: syncAccount(enabled: false, observed: 200), "s:showsAgentPrefix": preference("showsAgentPrefix", .bool(false))], switches: true)
+        XCTAssertEqual(queued.enabledEdits, [key])
+        XCTAssertEqual(queued.patch(switches: false).operations.map(\.key), [key])
+        XCTAssertEqual(queued.patch(switches: false).operations.first?.value["enabled"], .bool(true))
+        var captured = queued
+        captured.capture([key: syncAccount(enabled: false, observed: 200)], switches: false)
+        var rebased = queued
+        rebased.rebase(queued.remote, switches: false)
+        queued.discardSwitchEdits()
+        for journal in [queued, captured, rebased] {
+            XCTAssertTrue(journal.enabledEdits.isEmpty)
+            XCTAssertNil(journal.pending["s:showsAgentPrefix"])
+            XCTAssertEqual(journal.pending[key]?["enabled"], .bool(true))
+            XCTAssertEqual(journal.pending[key]?["reading"]?["lastSuccessAt"], .number(200))
+        }
+        let remote = GodSyncDocument(revision: 2, records: [key: syncAccount(enabled: false, observed: 150)])
+        queued.rebase(remote, switches: true)
+        XCTAssertEqual(queued.patch().operations.first?.value["enabled"], .bool(false), "opt-in must not resurrect discarded switch intent")
+    }
+
+    func testLegacyJournalLoadsWithoutFieldIntentAndKeepsQueuedReadings() throws {
+        let key = "a:god:fixture", initial = syncAccount(enabled: true, observed: 100)
+        let journal = GodSyncJournal(remote: GodSyncDocument(revision: 1, records: [key: initial]),
+            baseline: [key: initial], pending: [key: syncAccount(enabled: true, observed: 200)], initialized: true)
+        var legacy = try XCTUnwrap(SyncJSON.encode(journal).object)
+        legacy.removeValue(forKey: "enabledEdits")
+        var restored = try SyncJSON.object(legacy).decode(GodSyncJournal.self)
+        restored.rebase(GodSyncDocument(revision: 2, records: [key: syncAccount(enabled: false, observed: 100)]), switches: true)
+        XCTAssertEqual(restored.patch().operations.first?.value["enabled"], .bool(false))
+        XCTAssertEqual(restored.patch().operations.first?.value["reading"]?["lastSuccessAt"], .number(200))
+        legacy["pending"] = .object([key: syncAccount(enabled: false, observed: 200)])
+        restored = try SyncJSON.object(legacy).decode(GodSyncJournal.self)
+        XCTAssertEqual(restored.enabledEdits, [key], "legacy queued disables still load as edits")
+    }
+
+    func testReadingOnlyRebaseHonorsLegacyEnabledAccountSwitch() {
+        let key = "a:god:fixture", initial = syncAccount(enabled: true, observed: 100)
+        var journal = GodSyncJournal(remote: GodSyncDocument(revision: 1, records: [key: initial]), baseline: [key: initial], initialized: true)
+        journal.capture([key: syncAccount(enabled: true, observed: 200)], switches: true)
+        var legacy = initial.object!; legacy.removeValue(forKey: "enabled")
+        journal.rebase(GodSyncDocument(revision: 2, records: [key: .object(legacy),
+            "s:enabledAccounts": .object(["value": .object(["god:fixture": .bool(false)])])]), switches: true)
+        XCTAssertEqual(journal.patch().operations.first?.value["enabled"], .bool(false))
+        XCTAssertEqual(journal.patch().operations.first?.value["reading"]?["lastSuccessAt"], .number(200))
+    }
+
+    @MainActor
+    func testStaleDeviceRefreshCannotUndoAnotherDevicesDisable() async throws {
+        let backend = SyncBackend(); SyncURLProtocol.handler = { backend.respond($0) }
+        let a = try SyncFixture(), b = try SyncFixture()
+        defer { a.remove(); b.remove(); SyncURLProtocol.handler = nil }
+        let first = a.workspace(), second = b.workspace()
+        defer { first.stop(); second.stop() }
+        await first.authentication.restore(); await second.authentication.restore()
+        let account = try XCTUnwrap(first.store.accounts.first)
+        first.store.setAccountEnabled(account, enabled: false)
+        await first.synchronize()
+        XCTAssertEqual(backend.documents[SyncFixture.ownerID]?.records["a:god:claude-1"]?["enabled"], .bool(false))
+        XCTAssertTrue(try XCTUnwrap(second.store.accounts.first).enabled)
+        backend.advanceObservation()
+        await second.store.refresh(); await second.synchronize(); await first.synchronize()
+        XCTAssertFalse(try XCTUnwrap(first.store.accounts.first).enabled)
+        XCTAssertFalse(try XCTUnwrap(second.store.accounts.first).enabled)
+        XCTAssertEqual(backend.documents[SyncFixture.ownerID]?.records["a:god:claude-1"]?["enabled"], .bool(false))
+        XCTAssertNil(first.syncMessage); XCTAssertNil(second.syncMessage)
+    }
+
+    @MainActor
+    func testWorkspaceOptOutStripsQueuedAccountSwitchButRetainsReading() async throws {
+        let backend = SyncBackend(); SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture(); defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let workspace = fixture.workspace(); defer { workspace.stop() }
+        await workspace.authentication.restore()
+        backend.advanceObservation(); await workspace.store.refresh()
+        workspace.store.setAccountEnabled(try XCTUnwrap(workspace.store.accounts.first), enabled: false)
+        workspace.store.setShowsAgentPrefix(false)
+        let file = workspace.store.storageDirectory.appendingPathComponent("sync-journal.json")
+        let queued = try JSONDecoder().decode(GodSyncJournal.self, from: Data(contentsOf: file))
+        XCTAssertEqual(queued.pending["a:god:claude-1"]?["enabled"], .bool(false))
+        workspace.setSyncSwitches(false)
+        let sanitized = try JSONDecoder().decode(GodSyncJournal.self, from: Data(contentsOf: file))
+        XCTAssertTrue(sanitized.enabledEdits.isEmpty)
+        XCTAssertEqual(sanitized.pending["a:god:claude-1"]?["enabled"], .bool(true))
+        await workspace.synchronize()
+        let remote = backend.documents[SyncFixture.ownerID]?.records["a:god:claude-1"]
+        XCTAssertEqual(remote?["enabled"], .bool(true))
+        XCTAssertEqual(remote?["reading"]?["lastSuccessAt"], sanitized.pending["a:god:claude-1"]?["reading"]?["lastSuccessAt"])
+        XCTAssertFalse(try XCTUnwrap(workspace.store.accounts.first).enabled)
+    }
+
+    private func syncAccount(enabled: Bool, observed: Double) -> SyncJSON {
+        .object(["kind": .string("account"), "accountID": .string("god:fixture"), "enabled": .bool(enabled),
+                 "reading": .object(["lastSuccessAt": .number(observed)])])
+    }
+
     @MainActor
     func testExpiredSessionRefreshIsSharedAndPersistedBeforeUse() async throws {
         let backend = SyncBackend(); backend.tokenDelay = 0.03
@@ -113,6 +241,27 @@ final class GodSyncTests: XCTestCase {
     }
 
     @MainActor
+    func testWorkspaceKeepsStoreIdentityAcrossSignInOutAndRestoresLocalPreferences() async throws {
+        let backend = SyncBackend(); SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture(); defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let workspace = fixture.workspace(); defer { workspace.stop() }
+        let store = workspace.store
+        store.setCalendarTimeZone("UTC")
+        await workspace.authentication.restore()
+        XCTAssertTrue(workspace.store === store)
+        XCTAssertFalse(store.accounts.isEmpty)
+        let profile = store.storageDirectory
+        XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("god-quotas.json").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("synced-quotas.json").path))
+        workspace.authentication.signOut()
+        XCTAssertTrue(workspace.store === store)
+        XCTAssertEqual(store.storageDirectory, fixture.root)
+        XCTAssertTrue(store.accounts.isEmpty)
+        XCTAssertEqual(store.calendarTimeZoneID, "UTC")
+        XCTAssertEqual(store.activeTimerCount, 0)
+    }
+
+    @MainActor
     func testConcurrentChangesAndArchivedDatesSurviveConflictAndRestart() async throws {
         let backend = SyncBackend(); SyncURLProtocol.handler = { backend.respond($0) }
         let a = try SyncFixture(), b = try SyncFixture(); defer { a.remove(); b.remove(); SyncURLProtocol.handler = nil }
@@ -153,9 +302,26 @@ final class GodSyncTests: XCTestCase {
         let records = try cloud.store.exportCloudRecords(), bytes = try JSONEncoder().encode(records)
         XCTAssertNil(records["h:god:claude-1"], "future schedules must not be unioned into historical events")
         let text = String(decoding: bytes, as: UTF8.self)
-        for forbidden in [f.root.path, "private-local-source", "Private local name", "accessToken", "refreshToken", "sshHost", "location"] { XCTAssertFalse(text.contains(forbidden), forbidden) }
+        for forbidden in [f.root.path, "private-local-source", "Private local name", "accessToken", "refreshToken", "sshHost", "\"location\""] { XCTAssertFalse(text.contains(forbidden), forbidden) }
         if let path = ProcessInfo.processInfo.environment["TOKENBAR_EXPORT_SYNC_FIXTURE"] { try bytes.write(to: URL(fileURLWithPath: path), options: .atomic) }
         XCTAssertNil(cloud.syncMessage)
+    }
+
+    func testIdentityProvenanceMakesHistoryEpochDistinctFromAmbiguousLegacyDigest() throws {
+        let verified = AccountIdentity.verifiedKey(provider: "codex", accountID: "synthetic-account")
+        let digest = ProviderClient.identity(provider: "codex", accountID: "synthetic-account")
+        var reading = AccountReading(status: .connected, checkedAt: Date(), lastSuccessAt: nil)
+        reading.identityKey = digest
+        let legacyEpoch = GodSyncProjection.epoch(reading)
+        reading.identityKey = verified
+        XCTAssertNotNil(legacyEpoch)
+        XCTAssertNotEqual(GodSyncProjection.epoch(reading), legacyEpoch)
+        let verifiedEpoch = GodSyncProjection.epoch(reading)
+        XCTAssertNotNil(verifiedEpoch)
+        XCTAssertEqual(GodSyncProjection.epoch(reading), verifiedEpoch)
+        reading.identityKey = AccountIdentity.locationKey(provider: "claude", location: "/synthetic/auth.json")
+        XCTAssertNotNil(GodSyncProjection.epoch(reading))
+        XCTAssertFalse(GodSyncProjection.epoch(reading)?.contains("synthetic") ?? true)
     }
 
     @MainActor
@@ -314,6 +480,7 @@ final class GodSyncTests: XCTestCase {
                                        startsAt: now.addingTimeInterval(-3600), endsAt: now, observedAt: now)],
             reportedResetCards: ReportedResetCards(available: 1, detailsAt: now, provenance: .officialWeb, cards: [])
         )
+        reading.codexUsageStage = .points
         reading.windows[0].usageTrend = QuotaUsageTrend(status: "ready", from: now.addingTimeInterval(-3600), to: now,
             bucketSeconds: 300, balancePoints: [QuotaBalancePoint(at: now, remaining: 72, connect: false)],
             totalUsed: 1, coverageSeconds: 60, observedAt: now)
@@ -360,6 +527,35 @@ final class GodSyncTests: XCTestCase {
         for forbidden in ["category", "unsubscribed", "widgetPriority", "calendarEligible", "renewal"] {
             XCTAssertNil(cleanReading[forbidden])
         }
+    }
+
+    @MainActor
+    func testOlderCloudSeedsMatchingPresetsAndUploadsThemBeforeBaselineAdvances() async throws {
+        let backend = SyncBackend()
+        backend.documents[SyncFixture.ownerID] = GodSyncDocument(revision: 7, records: [
+            "s:menuQuotaSelection": .object(["kind": .string("switch"), "name": .string("menuQuotaSelection"),
+                "value": .array([.object(["accountID": .string("god:claude-1"), "windowID": .string("weekly")])])])
+        ])
+        SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture(); defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let cloud = fixture.workspace(); defer { cloud.stop() }
+        await cloud.authentication.restore()
+        XCTAssertTrue(cloud.authentication.hasSession)
+        XCTAssertNil(cloud.syncMessage)
+        XCTAssertEqual(cloud.store.menuPresets.map(\.name), ["工作", "生活"])
+        XCTAssertEqual(cloud.store.activeMenuPreset?.name, "工作")
+        XCTAssertFalse(cloud.store.isMenuPresetModified)
+        let uploaded = try XCTUnwrap(backend.documents[SyncFixture.ownerID]?.records["s:menuPresets"])
+        XCTAssertEqual(uploaded, try cloud.store.exportCloudRecords()["s:menuPresets"])
+        XCTAssertEqual(uploaded["value"]?["presets"]?.array?.count, 2)
+        for preset in uploaded["value"]?["presets"]?.array ?? [] {
+            XCTAssertEqual(preset["selection"]?.array?.count, 1)
+        }
+        let replicaFixture = try SyncFixture(); defer { replicaFixture.remove() }
+        let replica = replicaFixture.workspace(); defer { replica.stop() }
+        await replica.authentication.restore()
+        XCTAssertEqual(replica.store.activeMenuPresetID, cloud.store.activeMenuPresetID)
+        XCTAssertFalse(replica.store.isMenuPresetModified)
     }
 
     private func preference(_ name: String, _ value: SyncJSON) -> SyncJSON { .object(["kind": .string("preference"), "name": .string(name), "value": value]) }
@@ -412,7 +608,8 @@ private final class SyncBackend: @unchecked Sendable {
     var quotaStatus = 200
     var tokenStatus = 200
     var includesTrends = false
-    let observed = Date()
+    private(set) var observed = Date()
+    func advanceObservation() { lock.lock(); observed = observed.addingTimeInterval(120); lock.unlock() }
     func quotas() -> [String: Any] {
         var window: [String: Any] = ["id": "weekly", "label": "每周", "remainingPercent": 70, "resetsAt": observed.addingTimeInterval(3600).timeIntervalSince1970]
         if includesTrends {

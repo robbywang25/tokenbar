@@ -25,7 +25,7 @@ final class WidgetResetCardsTests: XCTestCase {
         let account = try XCTUnwrap(decoded.accounts.first)
         XCTAssertEqual(account.resetCards, 0)
         XCTAssertEqual(account.resetCardsLabel(at: now), "重置卡 0")
-        XCTAssertEqual(account.resetCardsLabel(at: now.addingTimeInterval(120)), "上次重置卡 0")
+        XCTAssertEqual(account.resetCardsLabel(at: now.addingTimeInterval(120)), "重置卡 ~0")
         XCTAssertEqual(account.displayStatus(at: now.addingTimeInterval(120)), .stale)
         XCTAssertEqual(account.displayMetrics().map(\.id), ["weekly", "credits"])
     }
@@ -106,7 +106,7 @@ final class WidgetResetCardsTests: XCTestCase {
         XCTAssertEqual(row.resetCards, 0)
         XCTAssertEqual(row.status, .needsAuth)
         XCTAssertFalse(row.isFresh(at: now))
-        XCTAssertEqual(row.resetCardsLabel(at: now), "上次重置卡 0")
+        XCTAssertEqual(row.resetCardsLabel(at: now), "重置卡 ~0")
         store.readings[config.id]?.resetCardsAvailable = nil
         XCTAssertNil(try XCTUnwrap(store.widgetSnapshot(at: now)).accounts[0].resetCards)
         for count in [-1, TokenBarWidgetConstants.maximumResetCards + 1, Int.max] {

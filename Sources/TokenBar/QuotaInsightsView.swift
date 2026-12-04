@@ -29,10 +29,13 @@ struct QuotaInsightsView: View {
     @State private var settings = false
     @State private var thresholds = "20, 10"
     @State private var expiryHours = 24
-    @State private var quietStart = 22
-    @State private var quietEnd = 8
-    @State private var passive = false
     @State private var error: String?
+    private let generation: Int
+
+    init(store: AppStore) {
+        self.store = store
+        self.generation = store.profileGeneration
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -54,13 +57,6 @@ struct QuotaInsightsView: View {
                     Picker("卡片到期前", selection: $expiryHours) {
                         ForEach([6, 12, 24, 48], id: \.self) { Text("\($0) 小时").tag($0) }
                     }
-                    HStack {
-                        Picker("静默开始", selection: $quietStart) { ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) } }
-                        Picker("结束", selection: $quietEnd) { ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) } }
-                    }
-                    Toggle("菜单栏提示", isOn: $passive)
-                    Text("静默时段只保留提醒记录；开始与结束相同表示不静默。使用日历时区。")
-                        .font(.caption).foregroundStyle(.secondary)
                     if let error { Text(error).font(.caption).foregroundStyle(.red) }
                     Button("保存提醒设置", action: saveDraft)
                 }
@@ -93,17 +89,16 @@ struct QuotaInsightsView: View {
     private func loadDraft() {
         let value = store.insightPreferences
         thresholds = value.thresholds.map(String.init).joined(separator: ", ")
-        expiryHours = value.expiryHours; quietStart = value.quietStart; quietEnd = value.quietEnd
-        passive = value.passiveNotices; error = nil
+        expiryHours = value.expiryHours; error = nil
     }
     private func saveDraft() {
+        guard store.profileGeneration == generation, !store.isStopped else { return }
         let parts = thresholds.components(separatedBy: CharacterSet(charactersIn: ",， ")).filter { !$0.isEmpty }
         let numbers = parts.compactMap(Int.init)
         guard !numbers.isEmpty, numbers.count == parts.count, numbers.count <= 5,
               numbers.allSatisfy({ (1...99).contains($0) }) else { error = "阈值填写 1–99 的整数，最多 5 个。"; return }
         var value = store.insightPreferences
-        value.thresholds = numbers; value.expiryHours = expiryHours; value.quietStart = quietStart; value.quietEnd = quietEnd
-        value.passiveNotices = passive
+        value.thresholds = numbers; value.expiryHours = expiryHours
         store.updateInsightPreferences(value); settings = false; error = nil
     }
 }

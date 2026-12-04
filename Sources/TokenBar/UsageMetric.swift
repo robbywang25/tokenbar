@@ -1,4 +1,26 @@
 import Foundation
+import TokenBarWidgetShared
+
+/// Compact and expanded cards share the same retained-value presentation.
+struct AccountReadingPresentation {
+    let freshness: FreshnessLevel
+    let observedAt: Date?
+    let now: Date
+
+    init(reading: AccountReading, at now: Date) {
+        freshness = reading.freshnessLevel(at: now)
+        observedAt = reading.observationTime
+        self.now = now
+    }
+
+    func value(_ raw: String) -> String {
+        freshness.formattedValue(raw == "未提供" ? "—" : raw, observedAt: observedAt)
+    }
+
+    func observation(calendar: Calendar = .current) -> String? {
+        freshness.observationText(observedAt: observedAt, at: now, calendar: calendar)
+    }
+}
 
 struct UsageMetric: Codable, Equatable, Identifiable {
     var id: String
@@ -10,6 +32,11 @@ struct UsageMetric: Codable, Equatable, Identifiable {
     var observedAt: Date
 
     var displayValue: String { value.formatted(.number.precision(.fractionLength(0))) + " " + unit }
+
+    func displayText(reading: AccountReading, at now: Date) -> String {
+        let presentation = AccountReadingPresentation(reading: reading, at: now)
+        return label + " 已用 " + presentation.value(displayValue)
+    }
 
     static func parse(_ raw: Any?, checkedAt: Date, lastSuccessAt: Date?) -> [Self]? {
         guard let rows = raw as? [[String: Any]], rows.count <= 20, let success = lastSuccessAt else { return nil }

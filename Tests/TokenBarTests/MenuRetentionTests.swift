@@ -1,8 +1,33 @@
 import Foundation
 import XCTest
+import TokenBarWidgetShared
 @testable import TokenBar
 
 final class MenuRetentionTests: XCTestCase {
+    @MainActor
+    func testRecentHistoricalCacheStillUsesStaleValueAndRealTimeInTooltip() throws {
+        let f = try MenuFixture(); defer { f.remove() }
+        let store = f.store()
+        let now = Date()
+        store.now = now
+        store.accounts = [f.account]
+        let observed = now.addingTimeInterval(-30)
+        let cached = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+            windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 67)], credits: 125,
+            sourceCollectedAt: observed)
+        store.readings[f.id] = cached
+        store.rememberMenuReadings()
+        store.setMenuQuota(accountID: f.id, windowID: "weekly", enabled: true)
+        let credits = try XCTUnwrap(store.availableMenuMetrics.first { $0.kind == .credits })
+        store.setMenuMetric(credits, enabled: true)
+        store.readings[f.id] = AccountReading(status: .unavailable, checkedAt: now)
+        XCTAssertEqual(store.menuTitle, "~67% · ~125")
+        let time = try XCTUnwrap(FreshnessLevel.stale.observationText(observedAt: observed, at: now))
+        XCTAssertTrue(store.menuTooltip.contains(time))
+        XCTAssertTrue(store.menuTooltip.contains("~125 点"))
+        XCTAssertEqual(store.menuBarTitle.segments, [.staleValue("~67%"), .text(" · "), .staleValue("~125")])
+    }
+
     @MainActor
     func testServiceGroupingKeepsClaudeCardsAndSwitchesAdjacentWithoutChangingSelectionIDs() throws {
         let f = try MenuFixture(); defer { f.remove() }
@@ -32,19 +57,19 @@ final class MenuRetentionTests: XCTestCase {
         try Data("unavailable fixture".utf8).write(to: f.file)
         await store.refresh()
         XCTAssertEqual(store.menuTitle, "~67%")
-        XCTAssertTrue(store.menuTooltip.contains("上次成功读取"))
+        XCTAssertTrue(store.menuTooltip.contains("上次 "))
         XCTAssertTrue(store.menuTooltip.contains("暂时不可用"))
         XCTAssertNil(store.readings[f.account.id]?.lastSuccessAt)
         XCTAssertFalse(store.readings[f.account.id]!.isFresh(at: Date()))
         XCTAssertNil(store.takeNextExpiryNotice())
         let restored = f.store()
         XCTAssertEqual(restored.menuTitle, "~67%")
-        let data = try JSONDecoder().decode([UUID: MenuReadingCache].self, from: Data(contentsOf: f.state.appendingPathComponent("menu-readings.json")))
-        XCTAssertEqual(data[f.account.id]?.reading.lastSuccessAt, observed)
+        let data = try f.persistedCache()
+        XCTAssertEqual(data[f.account.id.uuidString]?.menu?.reading.lastSuccessAt, observed)
         try f.write(percent: 54)
         await restored.refresh()
         XCTAssertEqual(restored.menuTitle, "54%")
-        XCTAssertFalse(restored.menuTooltip.contains("上次成功读取"))
+        XCTAssertFalse(restored.menuTooltip.contains("上次 "))
     }
 
     @MainActor
@@ -57,6 +82,7 @@ final class MenuRetentionTests: XCTestCase {
                 var account = f.account; account.location += ".different"
                 try JSONEncoder().encode([account]).write(to: f.state.appendingPathComponent("accounts.json"))
                 XCTAssertEqual(f.store().menuTitle, "—")
+                XCTAssertEqual(f.store().menuTitle, "—", "Invalidation must survive a second restart.")
                 continue
             }
             try f.write(percent: nil, status: "needs_auth", email: change == "email" ? "new@example.test" : "old@example.test",
@@ -77,7 +103,7 @@ final class MenuRetentionTests: XCTestCase {
         XCTAssertTrue(store.menuTooltip.contains("需要登录"))
         store.remove(f.account)
         XCTAssertEqual(f.store().menuTitle, "—")
-        let cache = try JSONDecoder().decode([UUID: MenuReadingCache].self, from: Data(contentsOf: f.state.appendingPathComponent("menu-readings.json")))
+        let cache = try f.persistedCache()
         XCTAssertTrue(cache.isEmpty)
     }
 
@@ -85,7 +111,7 @@ final class MenuRetentionTests: XCTestCase {
     func testExplicitInvalidDataClearsFallbackAndDemoDoesNotReplaceLiveCache() async throws {
         let f = try MenuFixture(); defer { f.remove() }
         try f.write(percent: 67); let store = f.store(); try await store.connect(f.account)
-        let file = f.state.appendingPathComponent("menu-readings.json"), before = try Data(contentsOf: file)
+        let file = f.state.appendingPathComponent("reading-cache.json"), before = try Data(contentsOf: file)
         store.loadDemo(); await store.refresh()
         XCTAssertEqual(try Data(contentsOf: file), before)
         store.exitDemo()
@@ -105,6 +131,54 @@ final class MenuRetentionTests: XCTestCase {
             try JSONEncoder().encode([f.account.id: cache]).write(to: f.state.appendingPathComponent("menu-readings.json"))
             let store = f.store()
             XCTAssertEqual(store.menuTitle, "—")
+        }
+    }
+
+    @MainActor
+    func testLegacyCachesMigrateTogetherAndRemainUntouchedAfterRefreshAndRemoval() async throws {
+        let f = try MenuFixture(); defer { f.remove() }
+        let originals = try f.seedLegacyCaches()
+        let store = f.store()
+        XCTAssertEqual(store.readings[f.account.id]?.status, .needsAuth)
+        XCTAssertEqual(store.menuTitle, "~67%")
+        XCTAssertEqual(store.accountEmail(f.account), "legacy@example.test")
+        let record = try XCTUnwrap(f.persistedCache()[f.account.id.uuidString])
+        XCTAssertEqual(record.sourceSignature, AccountEmail.sourceSignature(f.account))
+        XCTAssertEqual(record.reading?.status, .needsAuth)
+        XCTAssertEqual(record.menu?.reading.visibleWindows.first?.remainingPercent, 67)
+        XCTAssertEqual(record.email?.email, "legacy@example.test")
+        XCTAssertEqual(f.store().menuTitle, "~67%")
+        try f.write(percent: 54, email: "legacy@example.test")
+        await store.refresh()
+        XCTAssertEqual(store.menuTitle, "54%")
+        store.remove(f.account)
+        XCTAssertTrue(try f.persistedCache().isEmpty)
+        XCTAssertEqual(f.store().menuTitle, "—")
+        for (name, data) in originals {
+            XCTAssertEqual(try Data(contentsOf: f.state.appendingPathComponent(name)), data, name)
+        }
+    }
+
+    @MainActor
+    func testUnreadableUnifiedCacheNeverFallsBackToLegacyOrOverwritesOriginal() async throws {
+        let f = try MenuFixture(); defer { f.remove() }
+        let originals = try f.seedLegacyCaches()
+        let cache = f.state.appendingPathComponent("reading-cache.json")
+        let broken = Data("unreadable unified cache fixture".utf8)
+        try broken.write(to: cache)
+        let store = f.store()
+        XCTAssertNil(store.readings[f.account.id])
+        XCTAssertNil(store.accountEmail(f.account))
+        XCTAssertEqual(store.menuTitle, "—")
+        XCTAssertNotNil(store.errorMessage)
+        await store.refresh()
+        XCTAssertEqual(try Data(contentsOf: cache), broken)
+        let restarted = f.store()
+        XCTAssertNil(restarted.accountEmail(f.account))
+        XCTAssertEqual(restarted.menuTitle, "—")
+        XCTAssertEqual(try Data(contentsOf: cache), broken)
+        for (name, data) in originals {
+            XCTAssertEqual(try Data(contentsOf: f.state.appendingPathComponent(name)), data, name)
         }
     }
 
@@ -130,6 +204,34 @@ private final class MenuFixture {
         UserDefaults(suiteName: suite)!.set(false, forKey: "showsAgentPrefix.v1")
     }
     @MainActor func store() -> AppStore { AppStore(directory: state, startTimers: false, defaults: UserDefaults(suiteName: suite)!) }
+    func persistedCache() throws -> [String: ReadingCache] {
+        let file = PersistenceFile<[String: ReadingCache]>(name: "reading-cache.json", schemaVersion: 1)
+        guard case let .loaded(cache) = PersistenceStore(directory: state).load(file) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return cache
+    }
+    func seedLegacyCaches() throws -> [String: Data] {
+        let now = Date()
+        let good = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+            windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 67)],
+            email: "legacy@example.test", identityKey: "fixture-identity")
+        let current = AccountReading(status: .needsAuth, checkedAt: now, lastSuccessAt: nil,
+            detail: "需要登录", identityKey: "fixture-identity")
+        let email = RememberedAccountEmail(email: "legacy@example.test",
+            sourceSignature: AccountEmail.sourceSignature(account), identityKey: "fixture-identity")
+        let originals = [
+            "readings.json": try JSONEncoder().encode([account.id: current]),
+            "menu-readings.json": try JSONEncoder().encode([account.id: MenuReadingCache(account: account, reading: good)]),
+            "account-emails.json": try JSONEncoder().encode([account.id: email])
+        ]
+        try JSONEncoder().encode([account]).write(to: state.appendingPathComponent("accounts.json"))
+        let metric = MenuQuotaMetric(accountID: account.id, windowID: "weekly", accountName: "legacy@example.test",
+                                    windowLabel: "每周", group: "default")
+        UserDefaults(suiteName: suite)!.set(try JSONEncoder().encode([metric]), forKey: "menuQuotaMetrics.v1")
+        for (name, data) in originals { try data.write(to: state.appendingPathComponent(name)) }
+        return originals
+    }
     func write(percent: Double?, status: String = "connected", email: String = "old@example.test", identity: String = "one", epoch: String = "12345678-1234-1234-1234-123456789aaa", reason: String? = nil) throws {
         let now = Date()
         var row: [String: Any] = ["status": status, "profile": ["email": email], "identity": ["provider": "fixture", "accountID": identity], "resetHistoryIdentity": epoch,

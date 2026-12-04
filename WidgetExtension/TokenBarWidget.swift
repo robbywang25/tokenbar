@@ -50,7 +50,7 @@ enum TokenBarWidgetTimeline {
         // WidgetKit may delay that read, but can still apply this saved entry.
         // Each account contributes at most one ranking deadline, not an hour of
         // minute ticks. Live urgency keeps its original fresh-only cadence.
-        let liveAccounts = snapshot.accounts.filter { $0.isFresh(at: now) }
+        let liveAccounts = snapshot.accounts.filter { $0.freshnessLevel(at: now) == .fresh }
         let freshness = liveAccounts.compactMap(\.freshUntil).filter { $0 > now && $0 < nextRead }
         let urgency = snapshot.urgencyBoundaryDates(after: now, before: nextRead)
         let ranking = snapshot.accounts.filter { $0.isWithinRankingGrace(at: now) }

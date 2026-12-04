@@ -15,6 +15,12 @@ struct ConnectView: View {
     @State private var discoversAccounts = false
     @State private var isConnecting = false
     @State private var errorMessage: String?
+    private let generation: Int
+
+    init(store: AppStore) {
+        self.store = store
+        self.generation = store.profileGeneration
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -270,12 +276,14 @@ struct ConnectView: View {
         }
         NSApp.activate(ignoringOtherApps: true)
         panel.begin { response in
+            guard store.profileGeneration == generation, !store.isStopped else { return }
             if response == .OK, let url = panel.url { location = url.path }
         }
     }
 
     @MainActor
     private func connect() async {
+        guard store.profileGeneration == generation, !store.isStopped else { return }
         isConnecting = true
         errorMessage = nil
         let trimmedService = serviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -295,6 +303,7 @@ struct ConnectView: View {
             } else {
                 try await store.connect(config, secret: secret.isEmpty ? nil : secret)
             }
+            guard store.profileGeneration == generation, !store.isStopped else { return }
             secret = ""
             dismiss()
         } catch let error as ProviderError {

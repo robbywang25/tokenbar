@@ -37,12 +37,12 @@ extension AppStore {
     private func widgetAccount(_ account: AccountConfig, at date: Date, selection: Set<String>) -> TokenBarWidgetAccount {
         let reading = readings[account.id]
         let observed = reading?.lastSuccessAt.flatMap { value in
-            Self.widgetDate(value) && value <= date.addingTimeInterval(60) ? value : nil
+            Self.widgetDate(value) && value <= date.addingTimeInterval(FreshnessLevel.futureTolerance) ? value : nil
         }
         let rankingObserved: Date? = {
             guard let reading, let observed else { return nil }
             if reading.sourceCollectedAtPresent == true || reading.sourceCollectedAt != nil {
-                guard let source = reading.sourceCollectedAt, Self.widgetDate(source), source <= date.addingTimeInterval(60) else { return nil }
+                guard let source = reading.sourceCollectedAt, Self.widgetDate(source), source <= date.addingTimeInterval(FreshnessLevel.futureTolerance) else { return nil }
                 return min(observed, source)
             }
             return observed
@@ -53,11 +53,8 @@ extension AppStore {
         let plan = rawPlan.flatMap { Self.widgetText($0, maximum: 80) }
         let status = reading.map { TokenBarWidgetStatus(rawValue: $0.displayStatus(at: date).rawValue) ?? .unavailable } ?? .notConfigured
         var freshUntil: Date?
-        if let reading, let observed, reading.isFresh(at: date) {
-            var bounds = [observed.addingTimeInterval(120)]
-            if let source = reading.sourceCollectedAt { bounds.append(source.addingTimeInterval(120)) }
-            bounds.append(contentsOf: reading.visibleWindows.compactMap(\.resetsAt))
-            freshUntil = bounds.filter(Self.widgetDate).min()
+        if let reading, observed != nil, reading.freshnessLevel(at: date) == .fresh {
+            freshUntil = reading.freshnessDeadline.flatMap { Self.widgetDate($0) ? $0 : nil }
         }
 
         var projected: [(metric: TokenBarWidgetMetric, selected: Bool)] = []
@@ -65,9 +62,9 @@ extension AppStore {
         var resetCardExpirations: [Date]?
         var urgencyWindow: QuotaUrgencyWindow?
         if let reading, observed != nil {
-            let isCursor = account.menuAgentPrefix == "Cursor"
+            let allowedWindowIDs = ProviderCatalog.shared.urgencyWindowIDs(provider: account.menuAgentPrefix)
             let windows = reading.windows.filter {
-                $0.group == "default" && !$0.unlimited && (!isCursor || $0.id.caseInsensitiveCompare("api") == .orderedSame)
+                $0.group == "default" && !$0.unlimited && (allowedWindowIDs == nil || allowedWindowIDs!.contains($0.id.lowercased()))
             }.compactMap { window -> QuotaUrgencyWindow? in
                 guard let percent = window.remainingPercent, let start = window.startsAt, let reset = window.resetsAt,
                       Self.widgetDate(start), Self.widgetDate(reset) else { return nil }
@@ -107,6 +104,9 @@ extension AppStore {
             }
         }
         let ordered = projected.filter(\.selected) + projected.filter { !$0.selected }
+        let valueObserved = observed == nil ? nil : reading?.observationTime.flatMap {
+            Self.widgetDate($0) && $0 <= date.addingTimeInterval(FreshnessLevel.futureTolerance) ? $0 : nil
+        }
         var metrics = Array(ordered.prefix(TokenBarWidgetConstants.maximumMetrics).map(\.metric))
         // Keep the selected quota order, but never lose known points behind three windows.
         if let credits = projected.first(where: { $0.metric.id == "credits" })?.metric,
@@ -118,7 +118,8 @@ extension AppStore {
                                      metrics: metrics, resetCards: resetCards, urgencyWindow: urgencyWindow,
                                      rankingObservedAt: rankingObserved, rankingObservedAtPresent: true,
                                      resetCardExpirations: resetCardExpirations, displayOrder: account.accountDisplayOrder,
-                                     widgetPriority: reading?.widgetPriority, unsubscribed: reading?.unsubscribed)
+                                     widgetPriority: reading?.widgetPriority, unsubscribed: reading?.unsubscribed,
+                                     valueObservedAt: valueObserved)
     }
 
     private static func widgetDate(_ date: Date) -> Bool {

@@ -6,6 +6,96 @@ import XCTest
 
 final class DashboardLayoutTests: XCTestCase {
     @MainActor
+    func testDeferredFilterActionCannotChangeTheNextProfile() async throws {
+        let local = try DashboardLayoutFixture(), god = try DashboardLayoutFixture()
+        defer { local.remove(); god.remove() }
+        let restoreAccessibility = try enableAccessibility()
+        defer { restoreAccessibility() }
+        let store = local.makeStore()
+        defer { store.stop() }
+        local.populate(store, crowded: false, stale: false)
+        let host = NSHostingView(rootView: DashboardView(store: store))
+        let window = hiddenWindow(hosting: host)
+        defer { window.contentView = nil; window.close() }
+        _ = try layout(host)
+        let filter = try XCTUnwrap(descendants(of: host).compactMap { $0 as? NSSegmentedControl }.first { control in
+            (0..<control.segmentCount).contains { control.label(forSegment: $0)?.contains("关注") == true }
+        })
+        let favorites = try XCTUnwrap((0..<filter.segmentCount).first { filter.label(forSegment: $0)?.contains("关注") == true })
+        filter.selectedSegment = favorites
+        XCTAssertTrue(filter.sendAction(filter.action, to: filter.target))
+        XCTAssertEqual(store.insightPreferences.filter, .all, "The segmented action is deferred to the next actor turn.")
+        // Reload synchronously so the queued picker action still belongs to
+        // the old generation when it gets its first main-actor turn.
+        store.reloadProfile(StoreProfile(directory: god.state, defaults: god.defaults))
+        await Task.yield()
+        _ = try layout(host)
+        XCTAssertEqual(store.insightPreferences.filter, .all)
+        let saved = god.defaults.data(forKey: "quotaInsightPreferences.v1")
+        XCTAssertNil(saved, "The stale action must not write preferences into the new profile.")
+    }
+
+    @MainActor
+    func testProfileSwitchDiscardsReminderDraftBeforeSavingIntoAnotherProfile() async throws {
+        let local = try DashboardLayoutFixture(), god = try DashboardLayoutFixture()
+        defer { local.remove(); god.remove() }
+        let restoreAccessibility = try enableAccessibility()
+        defer { restoreAccessibility() }
+        let store = local.makeStore()
+        defer { store.stop() }
+        var localPreferences = store.insightPreferences
+        localPreferences.thresholds = [33, 17]; localPreferences.expiryHours = 6
+        store.updateInsightPreferences(localPreferences)
+        let godStore = god.makeStore()
+        var godPreferences = godStore.insightPreferences
+        godPreferences.thresholds = [71, 29]; godPreferences.expiryHours = 48
+        godStore.updateInsightPreferences(godPreferences)
+        godStore.stop()
+        let host = NSHostingView(rootView: DashboardView(store: store))
+        let window = hiddenWindow(hosting: host)
+        defer { window.contentView = nil; window.close() }
+        func settle() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.035))
+            host.layoutSubtreeIfNeeded()
+        }
+        func find(_ text: String) -> AnyObject? {
+            elements(window).first { name($0).contains(text) }
+        }
+        func press(_ text: String, line: UInt = #line) throws {
+            let button = try XCTUnwrap(find(text), text, line: line)
+            XCTAssertEqual(button.accessibilityPerformPress?(), true, text, line: line)
+            settle()
+        }
+        settle()
+        try press("提醒")
+        try press("提醒设置")
+        XCTAssertNotNil(find("保存提醒设置"))
+        XCTAssertNotNil(find("33, 17"))
+
+        await store.switchProfile(to: StoreProfile(directory: god.state, defaults: god.defaults))
+        settle()
+        XCTAssertNil(find("保存提醒设置"), "Switching profiles must unmount the previous profile's draft.")
+        XCTAssertEqual(store.insightPreferences, godPreferences)
+        try press("提醒")
+        try press("提醒设置")
+        XCTAssertNotNil(find("71, 29"))
+        XCTAssertNil(find("33, 17"))
+        try press("保存提醒设置")
+        XCTAssertEqual(store.insightPreferences, godPreferences)
+
+        await store.switchProfile(to: StoreProfile(directory: local.state, defaults: local.defaults))
+        settle()
+        XCTAssertNil(find("保存提醒设置"))
+        XCTAssertEqual(store.insightPreferences, localPreferences)
+        try press("提醒")
+        try press("提醒设置")
+        XCTAssertNotNil(find("33, 17"))
+        try press("保存提醒设置")
+        XCTAssertEqual(store.insightPreferences, localPreferences)
+    }
+
+    @MainActor
     func testCalendarDisplaysEverySameDayItemWithoutSelectionOrHorizontalOverflow() throws {
         let fixture = try DashboardLayoutFixture()
         defer { fixture.remove() }
@@ -61,6 +151,48 @@ final class DashboardLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testCodexCardShowsPermittedUsageEvenWhenWeeklyRemainingIsZero() throws {
+        let fixture = try DashboardLayoutFixture()
+        defer { fixture.remove() }
+        let restoreAccessibility = try enableAccessibility()
+        defer { restoreAccessibility() }
+        let store = fixture.makeStore()
+        fixture.populate(store, crowded: false, stale: false)
+        let account = try XCTUnwrap(store.accounts.first)
+        store.accounts = [account]
+        func reading(ordinaryAllowed: Bool) throws -> AccountReading {
+            let raw: [String: Any] = [
+                "rate_limit": ["allowed": ordinaryAllowed, "primary_window": ["used_percent": 100, "limit_window_seconds": 604800]],
+                "credits": ["has_credits": true, "balance": "42", "overage_limit_reached": false],
+                "spend_control": ["reached": false]
+            ]
+            return try ProviderClient.parseCodex(JSONSerialization.data(withJSONObject: raw), at: store.now)
+        }
+        store.readings = [account.id: try reading(ordinaryAllowed: true)]
+        let host = NSHostingView(rootView: DashboardView(store: store))
+        let window = hiddenWindow(hosting: host)
+        defer { window.contentView = nil; window.close() }
+        func find(_ text: String) -> AnyObject? {
+            elements(window).first { name($0).contains(text) }
+        }
+        _ = try layout(host)
+        XCTAssertNotNil(find("剩余 0%"))
+        XCTAssertNotNil(find("套餐可用"))
+        XCTAssertNil(find("预计使用点数"))
+        store.readings[account.id] = try reading(ordinaryAllowed: false)
+        _ = try layout(host)
+        XCTAssertNotNil(find("预计使用点数"))
+        let disclosure = try XCTUnwrap(find("已折叠"))
+        XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
+        _ = try layout(host)
+        XCTAssertNotNil(find("预计使用点数"))
+        store.now = store.now.addingTimeInterval(121)
+        _ = try layout(host)
+        XCTAssertNil(find("预计使用点数"))
+        XCTAssertNotNil(find(ReadingStatus.stale.title))
+    }
+
+    @MainActor
     func testCardExposesIndependentReadingsAndPinsOnlyTheChosenMetric() throws {
         let fixture = try DashboardLayoutFixture()
         defer { fixture.remove() }
@@ -94,17 +226,19 @@ final class DashboardLayoutTests: XCTestCase {
         XCTAssertNotNil(find("每周，剩余 81%，刻度为采样时的匀速余量 75%，实际多 6 个百分点"))
         XCTAssertNotNil(find("消息，剩余 123 messages"))
         XCTAssertNotNil(find("无限计划，不限量"))
-        XCTAssertNotNil(find("未知窗口，未提供"))
+        XCTAssertNotNil(find("未知窗口，—"))
         XCTAssertNil(find("隐藏窗口"))
         reading.status = .stale
         store.readings[account.id] = reading
         _ = try layout(host)
-        XCTAssertNotNil(find("每周，上次记录，剩余 81%"))
+        XCTAssertNotNil(find("每周，剩余 ~81%"))
+        XCTAssertNotNil(find(AccountReadingPresentation(reading: reading, at: store.now).observation()!))
         XCTAssertNil(find("匀速余量"))
 
         let disclosure = try XCTUnwrap(find("已折叠"))
         XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
         _ = try layout(host)
+        XCTAssertNotNil(find("~81%"), "Expanded and compact cards must expose the same retained value.")
         let pin = try XCTUnwrap(elements(window).first {
             let title = name($0)
             return title.contains("在菜单栏显示 ") && title.contains(" 每周")
@@ -264,11 +398,56 @@ final class DashboardLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testAccountCanBeDisabledFromDetailsAndReenabledInSettings() throws {
+        let fixture = try DashboardLayoutFixture()
+        defer { fixture.remove() }
+        let restoreAccessibility = try enableAccessibility()
+        defer { restoreAccessibility() }
+        let store = fixture.makeStore()
+        defer { store.stop() }
+        fixture.populate(store, crowded: false, stale: false)
+        let account = try XCTUnwrap(store.accounts.first)
+        store.accounts = [account]
+        let identity = store.accountIdentityLabel(account)
+        let host = NSHostingView(rootView: DashboardView(store: store))
+        let window = hiddenWindow(hosting: host)
+        defer { window.contentView = nil; window.close() }
+        func find(_ text: String) -> AnyObject? {
+            elements(window).first { name($0).contains(text) }
+        }
+        func press(_ text: String, line: UInt = #line) throws {
+            let button = try XCTUnwrap(find(text), text, line: line)
+            XCTAssertEqual(button.accessibilityPerformPress?(), true, text, line: line)
+            _ = try layout(host)
+        }
+        _ = try layout(host)
+        try press("已折叠")
+        XCTAssertNotNil(find("关闭此账号"))
+        try press("关闭此账号")
+        XCTAssertTrue(store.enabledAccounts.isEmpty)
+        XCTAssertEqual(store.disabledAccounts.map(\.id), [account.id])
+        XCTAssertNotNil(store.readings[account.id], "Disabling must retain the cached reading.")
+        XCTAssertFalse(store.visibleDashboardAccounts.contains { $0.id == account.id })
+
+        try press("设置")
+        XCTAssertNotNil(find("已关闭账号"))
+        XCTAssertNotNil(find("菜单栏提醒"))
+        XCTAssertNotNil(find("临近重置且仍有余量"))
+        XCTAssertNil(find("显示 Agent 前缀"))
+        try press("重新启用 " + identity)
+        XCTAssertEqual(store.enabledAccounts.map(\.id), [account.id])
+        XCTAssertTrue(store.disabledAccounts.isEmpty)
+    }
+
+    @MainActor
     func testThirtyAccountDashboardKeepsFiniteStableGeometryAcrossRepeatedLayouts() throws {
         let fixture = try DashboardLayoutFixture()
         defer { fixture.remove() }
         let store = fixture.makeStore()
         fixture.populate(store, crowded: true, stale: false)
+        let presetsURL = fixture.state.appendingPathComponent("menu-presets.json")
+        let seededPresets = try Data(contentsOf: presetsURL)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.state.path), ["menu-presets.json"])
         let host = NSHostingView(rootView: DashboardView(store: store))
         let window = hiddenWindow(hosting: host)
         defer { window.contentView = nil; window.close() }
@@ -290,7 +469,9 @@ final class DashboardLayoutTests: XCTestCase {
                 break
             }
         }
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.state.path).isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.state.path), ["menu-presets.json"])
+        XCTAssertEqual(try Data(contentsOf: presetsURL), seededPresets,
+                       "Rendering must not modify the preset state created during upgrade seeding.")
     }
 
     @MainActor
@@ -299,6 +480,9 @@ final class DashboardLayoutTests: XCTestCase {
         defer { fixture.remove() }
         let store = fixture.makeStore()
         fixture.populate(store, crowded: false, stale: false)
+        let presetsURL = fixture.state.appendingPathComponent("menu-presets.json")
+        let seededPresets = try Data(contentsOf: presetsURL)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.state.path), ["menu-presets.json"])
         let host = NSHostingView(rootView: DashboardView(store: store))
         let window = hiddenWindow(hosting: host)
         defer { window.contentView = nil; window.close() }
@@ -329,7 +513,50 @@ final class DashboardLayoutTests: XCTestCase {
                 break
             }
         }
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.state.path).isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.state.path), ["menu-presets.json"])
+        XCTAssertEqual(try Data(contentsOf: presetsURL), seededPresets,
+                       "Rendering must not modify the preset state created during upgrade seeding.")
+    }
+
+    @MainActor
+    func testPresetSwitcherExposesModifiedSaveActionAndKeepsCompactGeometry() throws {
+        let fixture = try DashboardLayoutFixture()
+        defer { fixture.remove() }
+        let restoreAccessibility = try enableAccessibility()
+        defer { restoreAccessibility() }
+        let store = fixture.makeStore()
+        defer { store.stop() }
+        fixture.populate(store, crowded: false, stale: false)
+        store.saveActiveMenuPreset()
+        XCTAssertFalse(store.isMenuPresetModified)
+        let host = NSHostingView(rootView: DashboardView(store: store))
+        let window = hiddenWindow(hosting: host)
+        defer { window.contentView = nil; window.close() }
+        _ = try layout(host)
+        func presetValue() throws -> String? {
+            let switcher = try XCTUnwrap(elements(window).first { name($0).contains("菜单栏组合") } as? NSObject)
+            return switcher.value(forKey: "accessibilityValue") as? String
+        }
+        XCTAssertEqual(try presetValue(), "工作")
+        XCTAssertNil(elements(window).first { name($0).contains("保存到工作") })
+
+        let metric = try XCTUnwrap(store.availableMenuMetrics.first { !store.menuMetricSelected($0) })
+        store.setMenuMetric(metric, enabled: true)
+        _ = try layout(host)
+        XCTAssertTrue(store.isMenuPresetModified)
+        XCTAssertEqual(try presetValue(), "工作，已修改")
+        let save = try XCTUnwrap(elements(window).first { name($0).contains("保存到工作") })
+        XCTAssertEqual(save.accessibilityPerformPress?(), true)
+        _ = try layout(host)
+        XCTAssertFalse(store.isMenuPresetModified)
+        XCTAssertEqual(try presetValue(), "工作")
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(store.activeMenuPreset).selection, store: store),
+                       store.effectiveMenuSelection)
+        XCTAssertNil(elements(window).first { name($0).contains("保存到工作") })
+        XCTAssertEqual(host.fittingSize, Self.panelSize)
+        store.deleteMenuPreset(id: try XCTUnwrap(store.activeMenuPresetID))
+        _ = try layout(host)
+        XCTAssertEqual(try presetValue(), "未选择")
     }
 
     @MainActor
@@ -464,7 +691,7 @@ private struct DashboardLayoutFixture {
             credentialReader: { _, _ in
                 XCTFail("Dashboard layout must not read Keychain credentials.")
                 throw ProviderError.needsAuth
-            }, sshReader: { _ in
+            }, credentialKeychain: OAuthFakeKeychain(), sshReader: { _ in
                 XCTFail("Dashboard layout must not start SSH.")
                 throw ProviderError.unavailable
             })
@@ -501,6 +728,7 @@ private struct DashboardLayoutFixture {
                 planName: crowded ? "Synthetic multi-model subscription" : nil)
             return (account.id, reading)
         })
+        store.rememberMenuChoices()
     }
 }
 

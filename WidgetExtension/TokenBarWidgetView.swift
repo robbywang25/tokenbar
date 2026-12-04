@@ -204,7 +204,7 @@ struct TokenBarWidgetView: View {
                 } else {
                     Text("重置")
                 }
-                Text(resetDate(metric.resetsAt))
+                Text(account.freshnessLevel(at: entry.date).formattedValue(resetDate(metric.resetsAt), observedAt: account.observedAt))
             }
             .font(.system(size: fontSize)).monospacedDigit().foregroundStyle(.secondary)
             .lineLimit(1).minimumScaleFactor(compact ? 0.85 : 1)
@@ -232,8 +232,8 @@ struct TokenBarWidgetView: View {
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = .autoupdatingCurrent
         formatter.dateFormat = "yyyy年M月d日 HH:mm zzzz"
-        let prefix = account.isFresh(at: entry.date) ? "重置时间 " : "上次记录的重置时间 "
-        return metric.label + "，" + prefix + formatter.string(from: date)
+        let value = account.freshnessLevel(at: entry.date).formattedValue(formatter.string(from: date), observedAt: account.observedAt)
+        return metric.label + "，重置时间 " + value
     }
 
     @ViewBuilder
@@ -270,23 +270,18 @@ struct TokenBarWidgetView: View {
     private func resetCardBadge(_ account: TokenBarWidgetAccount) -> some View {
         if let label = account.resetCardsLabel(at: entry.date) {
             Text(label).font(.system(size: 8, weight: .medium))
-                .foregroundStyle(account.isFresh(at: entry.date) ? Color.primary : Color.secondary)
+                .foregroundStyle(account.freshnessLevel(at: entry.date) == .fresh ? Color.primary : Color.secondary)
                 .monospacedDigit().fixedSize(horizontal: true, vertical: false)
         }
     }
 
     private func metricValue(_ metric: TokenBarWidgetMetric, account: TokenBarWidgetAccount, prominent: Bool) -> some View {
-        let fresh = account.isFresh(at: entry.date)
-        let historical = !fresh && account.observedAt != nil && metric.value != "—"
-        let available = fresh || account.observedAt != nil
+        let fresh = account.freshnessLevel(at: entry.date) == .fresh
         let progress = TokenBarWidgetQuotaProgress(metric: metric, account: account, at: entry.date)
-        return (
-            Text(historical ? "上次 " : "").font(.system(size: 8))
-            + Text(available ? metric.value : "—")
-                .font(.system(size: prominent ? 23 : 13, weight: .semibold, design: .rounded))
-        )
-        .foregroundColor(fresh ? progress.map { progressColor($0.tone) } ?? .primary : .secondary)
-        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+        return Text(account.displayValue(metric, at: entry.date))
+            .font(.system(size: prominent ? 23 : 13, weight: .semibold, design: .rounded))
+            .foregroundColor(fresh ? progress.map { progressColor($0.tone) } ?? .primary : .secondary)
+            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
     }
 
     private func identity(_ account: TokenBarWidgetAccount) -> String { account.email ?? "邮箱待确认" }
@@ -297,22 +292,14 @@ struct TokenBarWidgetView: View {
     }
 
     private func observation(_ account: TokenBarWidgetAccount) -> String {
-        let status = account.displayStatus(at: entry.date)
-        guard let observed = account.observedAt else { return status.title + " · 尚无读数" }
-        let date = Calendar.current.isDate(observed, inSameDayAs: entry.date)
-            ? observed.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(Locale(identifier: "en_GB")))
-            : observed.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(Locale(identifier: "en_GB")))
-        if account.isFresh(at: entry.date) { return "采集 " + date }
-        return (status == .stale ? "旧数据" : status.title) + " · " + date
+        account.observationText(at: entry.date)
     }
 
     private func accessibilitySummary(_ account: TokenBarWidgetAccount) -> String {
-        let fresh = account.isFresh(at: entry.date)
         let metrics = account.displayMetrics().map { metric in
-            let value = fresh || account.observedAt != nil ? metric.value : "—"
-            let historical = !fresh && account.observedAt != nil && value != "—"
+            let value = account.displayValue(metric, at: entry.date)
             let reset = metric.id == "credits" ? "" : "，" + resetAccessibility(metric, account: account)
-            return metric.label + "，" + (historical ? "上次 " : "") + value + reset
+            return metric.label + "，" + value + reset
         }.joined(separator: "，")
         let cards = account.resetCardsLabel(at: entry.date).map { "，" + $0 } ?? ""
         let urgency: String

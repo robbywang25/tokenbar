@@ -72,6 +72,57 @@ final class ResetCalendarHistoryTests: XCTestCase {
         }
     }
 
+    func testVerifiedAccountSwapAtSameCredentialLocationQuarantinesAndPreservesOldOwner() throws {
+        let account = config()
+        var first = reading(base.addingTimeInterval(-10), at: base)
+        first.identityKey = AccountIdentity.verifiedKey(provider: "codex", accountID: "synthetic-account-a")
+        first.email = nil
+        var second = reading(base.addingTimeInterval(100), at: base.addingTimeInterval(1))
+        second.identityKey = AccountIdentity.verifiedKey(provider: "codex", accountID: "synthetic-account-b")
+        second.email = nil
+        XCTAssertEqual(AccountIdentity.provenance(of: first.identityKey!), .verified)
+        var history = ResetCalendarHistory()
+        history.incorporate(account: account, previous: nil, next: first, at: base)
+        let original = try XCTUnwrap(history.accounts[account.id]?.archived.first)
+        XCTAssertTrue(history.records(for: account, reading: second).isEmpty)
+        history.incorporate(account: account, previous: first, next: second, at: second.checkedAt)
+        XCTAssertEqual(history.accounts[account.id]?.quarantined?.first?.identityKey, first.identityKey)
+        XCTAssertEqual(history.accounts[account.id]?.quarantined?.first?.archived, [original])
+        XCTAssertEqual(history.records(for: account, reading: second).map(\.resetsAt), [second.windows[0].resetsAt!])
+
+        var next = second
+        next.windows[0].resetsAt = base.addingTimeInterval(200)
+        next.checkedAt = base.addingTimeInterval(2); next.lastSuccessAt = next.checkedAt
+        history.incorporate(account: account, previous: second, next: next, at: next.checkedAt)
+        let restored = try JSONDecoder().decode(ResetCalendarHistory.self, from: JSONEncoder().encode(history))
+        XCTAssertEqual(restored, history)
+        XCTAssertEqual(restored.accounts[account.id]?.quarantined?.first?.archived, [original])
+        XCTAssertFalse(restored.records(for: account, reading: next).contains(original))
+        XCTAssertFalse(restored.records(for: account, reading: nil).contains(original))
+    }
+
+    func testStartupMismatchRetainsQuarantineWithoutActiveHistory() throws {
+        let account = config()
+        var old = reading(base.addingTimeInterval(-10), at: base)
+        old.identityKey = String(repeating: "a", count: 64)
+        var current = AccountReading(status: .connected, checkedAt: base, lastSuccessAt: base)
+        current.identityKey = AccountIdentity.locationKey(provider: "claude", location: "/synthetic/auth.json")
+        XCTAssertEqual(AccountIdentity.provenance(of: current.identityKey!), .locationFallback)
+        XCTAssertTrue(AccountIdentity.conflicts(old.identityKey!, current.identityKey!))
+        var history = ResetCalendarHistory()
+        history.incorporate(account: account, previous: nil, next: old, at: base)
+        let cleaned = history.sanitized(accounts: [account], readings: [account.id: current])
+        XCTAssertTrue(cleaned.records(for: account, reading: current).isEmpty)
+        XCTAssertEqual(cleaned.accounts[account.id]?.quarantined?.first?.archived, history.accounts[account.id]?.archived)
+        XCTAssertFalse(cleaned.accounts.isEmpty, "Quarantine must keep the persistence file alive.")
+        var restored = try JSONDecoder().decode(ResetCalendarHistory.self, from: JSONEncoder().encode(cleaned))
+        restored.incorporate(account: account, previous: nil, next: current, at: base)
+        XCTAssertFalse(restored.accounts.isEmpty)
+        XCTAssertEqual(restored.accounts[account.id]?.quarantined, cleaned.accounts[account.id]?.quarantined)
+        restored.removeAccount(account.id)
+        XCTAssertTrue(restored.accounts.isEmpty)
+    }
+
     func testImportedHistoryIsCalendarOnlyAndHiddenForDisabledAccounts() throws {
         var account = config(), current = reading(base.addingTimeInterval(100), at: base)
         let past = QuotaResetRecord(id: "weekly", label: "旧每周", group: "default", resetsAt: base.addingTimeInterval(-100))
