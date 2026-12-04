@@ -73,25 +73,45 @@ public struct ProviderCatalog: Decodable, Sendable {
         return catalog
     }
 
-    // SwiftPM emits a resource bundle alongside the binary. Standalone app and
-    // widget builds copy the JSON into their own Resources directory instead.
+    // SwiftPM emits a resource bundle alongside the binary or .xctest bundle.
+    // Standalone app and widget builds copy the JSON into their own Resources directory instead.
     public static func load(bundle: Bundle = .main, executableURL: URL? = Bundle.main.executableURL) throws -> ProviderCatalog {
         var candidates = [bundle.url(forResource: "providers", withExtension: "json")]
         let anchor = Bundle(for: ProviderCatalogBundleAnchor.self)
-        var directories = [bundle.resourceURL, anchor.resourceURL, bundle.bundleURL,
-                           bundle.bundleURL.deletingLastPathComponent(), executableURL?.deletingLastPathComponent()]
+        var directories: [URL?] = [
+            bundle.resourceURL,
+            bundle.bundleURL,
+            bundle.bundleURL.deletingLastPathComponent(),
+            executableURL?.deletingLastPathComponent()
+        ]
+        if bundle === Bundle.main {
+            directories.append(contentsOf: [
+                anchor.resourceURL,
+                anchor.bundleURL,
+                anchor.bundleURL.deletingLastPathComponent()
+            ])
+        }
         #if DEBUG
-        if let path = ProcessInfo.processInfo.environment["PACKAGE_RESOURCE_BUNDLE_PATH"]
+        if bundle === Bundle.main,
+           let path = ProcessInfo.processInfo.environment["PACKAGE_RESOURCE_BUNDLE_PATH"]
             ?? ProcessInfo.processInfo.environment["PACKAGE_RESOURCE_BUNDLE_URL"] {
             directories.insert(URL(fileURLWithPath: path), at: 0)
         }
         #endif
-        let resourceBundleName = "TokenBar_TokenBarWidgetShared.bundle"
-        for directory in directories {
-            guard let directory else { continue }
-            let resourceBundle = directory.appendingPathComponent(resourceBundleName)
-            candidates.append(Bundle(url: resourceBundle)?.url(forResource: "providers", withExtension: "json"))
-            candidates.append(resourceBundle.appendingPathComponent("providers.json"))
+        let resourceBundleNames = ["TokenBar_TokenBarWidgetShared.bundle", "tokenbar_TokenBarWidgetShared.bundle"]
+        for case let directory? in directories {
+            for resourceBundleName in resourceBundleNames {
+                let resourceBundle = directory.appendingPathComponent(resourceBundleName)
+                candidates.append(Bundle(url: resourceBundle)?.url(forResource: "providers", withExtension: "json"))
+                candidates.append(resourceBundle.appendingPathComponent("providers.json"))
+            }
+            if bundle === Bundle.main,
+               let entries = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                for entry in entries where entry.lastPathComponent.hasSuffix("_TokenBarWidgetShared.bundle") {
+                    candidates.append(Bundle(url: entry)?.url(forResource: "providers", withExtension: "json"))
+                    candidates.append(entry.appendingPathComponent("providers.json"))
+                }
+            }
         }
         for case let url? in candidates {
             guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
