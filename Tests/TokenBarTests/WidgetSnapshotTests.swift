@@ -148,12 +148,29 @@ final class WidgetSnapshotTests: XCTestCase {
         let row = try XCTUnwrap(snapshot.accounts.first)
         XCTAssertEqual(row.email, "fixture@example.test")
         XCTAssertEqual(row.provider, "Codex")
-        XCTAssertEqual(row.plan, "Pro 25x")
+        XCTAssertEqual(row.plan, "Pro 50x")
+        XCTAssertEqual(store.readings[account.id]?.planMultiplier, 25)
         XCTAssertEqual(row.metrics.map(\.label), ["每周", "剩余点数"])
         XCTAssertEqual(row.metrics.map(\.value), ["42%", "125.5 点"])
         XCTAssertEqual(row.freshUntil, now.addingTimeInterval(120))
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.path),
                        "Projecting widget data must not seed presets or persist private readings")
+    }
+
+    @MainActor
+    func testWidgetUsesPro200AllowanceWhenTheCodexSnapshotHasNoMultiplier() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        let account = AccountConfig(provider: .snapshot, name: "Fixture", method: .snapshotFile,
+                                    location: "/fixture/snapshot.json", sourceAccountID: "codex-2", serviceLabel: "Codex 2")
+        store.accounts = [account]
+        store.readings[account.id] = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+            windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 75)], planName: "ChatGPT Pro 200")
+        let snapshot = try XCTUnwrap(store.widgetSnapshot(at: now))
+        let row = try XCTUnwrap(snapshot.accounts.first)
+        XCTAssertEqual(row.plan, "Pro 20x")
+        XCTAssertNil(store.readings[account.id]?.planMultiplier)
     }
 
     @MainActor

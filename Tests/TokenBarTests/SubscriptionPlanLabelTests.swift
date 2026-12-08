@@ -2,21 +2,11 @@ import XCTest
 @testable import TokenBar
 
 final class SubscriptionPlanLabelTests: XCTestCase {
-    func testObservedTierCompatibleMultipliersMatchTokensCardLabels() {
-        for (tier, multiplier) in [(100, 5), (100, 10), (200, 10), (200, 20), (500, 25)] {
-            XCTAssertEqual(SubscriptionPlanLabel.displayName(planName: "ChatGPT Pro \(tier)", multiplier: multiplier, isCodex: true), "Pro \(multiplier)x")
-        }
-    }
-
-    func testMissingAndConflictingMultipliersUseOnlyConfirmedFallback() {
-        for multiplier: Int? in [nil, 20, 25, 50, 0, -1] {
-            XCTAssertEqual(SubscriptionPlanLabel.displayName(planName: "ChatGPT Pro 100", multiplier: multiplier, isCodex: true), "Pro 100")
-        }
-        for multiplier: Int? in [nil, 5, 25, 50, 0, -1] {
-            XCTAssertEqual(SubscriptionPlanLabel.displayName(planName: "ChatGPT Pro 200", multiplier: multiplier, isCodex: true), "Pro 200")
-        }
-        for multiplier: Int? in [nil, 5, 10, 20, 25, 50, 0, -1] {
-            XCTAssertEqual(SubscriptionPlanLabel.displayName(planName: "ChatGPT Pro 500", multiplier: multiplier, isCodex: true), "Pro 25x")
+    func testCurrentCodexAllowanceUsesTheConfirmedTierForOldAndNewReadings() {
+        for (tier, expected) in [(100, "Pro 10x"), (200, "Pro 20x"), (500, "Pro 50x")] {
+            for multiplier: Int? in [nil, 5, 10, 20, 25, 50, 0, -1] {
+                XCTAssertEqual(SubscriptionPlanLabel.displayName(planName: "ChatGPT Pro \(tier)", multiplier: multiplier, isCodex: true), expected)
+            }
         }
     }
 
@@ -54,9 +44,12 @@ final class SubscriptionPlanLabelTests: XCTestCase {
         var reading = try JSONDecoder().decode(AccountReading.self, from: JSONSerialization.data(withJSONObject: legacy))
         XCTAssertNil(reading.planMultiplier)
         XCTAssertEqual(reading.planName, "ChatGPT Pro 200")
-        reading.planMultiplier = 20
+        XCTAssertEqual(SubscriptionPlanLabel.displayName(planName: reading.planName, multiplier: reading.planMultiplier, isCodex: true), "Pro 20x")
+        XCTAssertNil(reading.planMultiplier)
+        reading.planMultiplier = 10
         XCTAssertEqual(SubscriptionPlanLabel.displayName(planName: reading.planName, multiplier: reading.planMultiplier, isCodex: true), "Pro 20x")
         XCTAssertEqual(reading.planName, "ChatGPT Pro 200")
+        XCTAssertEqual(reading.planMultiplier, 10)
         XCTAssertEqual(try JSONDecoder().decode(AccountReading.self, from: JSONEncoder().encode(reading)), reading)
     }
 }
