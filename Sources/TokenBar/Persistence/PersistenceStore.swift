@@ -26,15 +26,12 @@ enum PersistenceError: Error {
     case unreadable, invalidFile, tooLarge, unsupportedSchema, unavailable
 }
 
-private struct PersistenceEnvelope<Value: Codable>: Codable {
+private struct PersistenceEnvelope<Value: Encodable>: Encodable {
     let schemaVersion: Int
     let value: Value
 }
 
-private struct EncodedPersistenceEnvelope<Value: Encodable>: Encodable {
-    let schemaVersion: Int
-    let value: Value
-}
+extension PersistenceEnvelope: Decodable where Value: Decodable {}
 
 /// A failed read stays quarantined until a new store is created at relaunch.
 final class PersistenceStore {
@@ -48,9 +45,6 @@ final class PersistenceStore {
     var trendEncodeCount: Int { readingEncoders.values.reduce(0) { $0 + $1.trendEncodeCount } }
 
     init(directory: URL) { self.directory = directory }
-
-    // Saves finish synchronously; this is the profile-switch write barrier.
-    func flush() {}
 
     func markUnreadable(name: String) { unreadable.insert(name) }
 
@@ -121,7 +115,7 @@ final class PersistenceStore {
                 readingEncoders[name] = codec
                 data = try codec.encode(readings, schemaVersion: schemaVersion, encoder: encoder)
             } else if let schemaVersion {
-                data = try encoder.encode(EncodedPersistenceEnvelope(schemaVersion: schemaVersion, value: value))
+                data = try encoder.encode(PersistenceEnvelope(schemaVersion: schemaVersion, value: value))
             } else {
                 data = try encoder.encode(value)
             }

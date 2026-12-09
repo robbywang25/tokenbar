@@ -14,7 +14,7 @@ final class StoreCloudSync {
         return "local:" + account.id.uuidString.lowercased()
     }
     func exportCloudRecords() throws -> [String: SyncJSON] {
-        try store.requireWritableAccounts()
+        try store.storePersistence.requireWritableAccounts()
         var records: [String: SyncJSON] = [:]
         for account in store.accounts {
             let key = cloudKey(account)
@@ -68,7 +68,7 @@ final class StoreCloudSync {
     }
 
     func applyCloudRecords(_ records: [String: SyncJSON], switches: Bool) throws {
-        try store.requireWritableAccounts()
+        try store.storePersistence.requireWritableAccounts()
         if let value = records["p:refreshSeconds"]?["value"]?.number { store.updateRefreshInterval(value) }
         if let value = records["p:calendarTimeZone"]?["value"]?.string { store.setCalendarTimeZone(value) }
         for account in store.accounts {
@@ -84,16 +84,16 @@ final class StoreCloudSync {
         }
         store.persistResetCalendarHistoryIfNeeded()
         guard switches else { store.menuPresetsController.completeInitialCloudApply(); store.publishWidgetSnapshot(); return }
-        if let value = records["s:showsAgentPrefix"]?["value"]?.bool { store.setShowsAgentPrefix(value) }
-        if let value = records["s:expiryAlertsEnabled"]?["value"]?.bool { store.setExpiryAlertsEnabled(value) }
+        if let value = records["s:showsAgentPrefix"]?["value"]?.bool { store.menuBarPresenter.setShowsAgentPrefix(value) }
+        if let value = records["s:expiryAlertsEnabled"]?["value"]?.bool { store.storeInsights.setExpiryAlertsEnabled(value) }
         if let value = records["s:quotaInsightPreferences"]?["value"], let preferences = try? value.decode(QuotaInsightPreferences.self) {
             var local = store.insightPreferences
             local.passiveNotices = preferences.passiveNotices
             local.quietStart = preferences.quietStart; local.quietEnd = preferences.quietEnd
             local.thresholds = preferences.thresholds; local.expiryHours = preferences.expiryHours
-            store.updateInsightPreferences(local)
+            store.storeInsights.updateInsightPreferences(local)
         }
-        if let value = records["s:menuBarNoticePreferences"]?["value"], let preferences = try? value.decode(NoticePreferences.self) { store.updateNoticePreferences(preferences) }
+        if let value = records["s:menuBarNoticePreferences"]?["value"], let preferences = try? value.decode(NoticePreferences.self) { store.storeInsights.updateNoticePreferences(preferences) }
         var updated = store.accounts
         let legacyEnabled = records["s:enabledAccounts"]?["value"]?.object ?? [:]
         for index in updated.indices {
@@ -124,7 +124,7 @@ final class StoreCloudSync {
             try store.save(store.snapshotSources, name: "snapshot-sources.json")
             for account in store.accounts where ids.contains(cloudKey(account)) { store.remove(account) }
         }
-        if let value = records["s:autoDiscoverGodAccounts"]?["value"]?.bool, let godSourceID = store.godSourceID { store.setAccountDiscovery(godSourceID, enabled: value) }
+        if let value = records["s:autoDiscoverGodAccounts"]?["value"]?.bool, let godSourceID = store.godSourceID { store.accountRegistry.setAccountDiscovery(godSourceID, enabled: value) }
         // Install saved references before pruning selections for removed accounts.
         if let value = records["s:menuPresets"]?["value"] { try MenuPresetsSync.apply(value, store: store) }
         if let choices = records["s:menuQuotaSelection"]?["value"]?.array {
@@ -135,7 +135,7 @@ final class StoreCloudSync {
         store.publishWidgetSnapshot()
     }
     func promoteSyncedGodAccounts(_ known: Set<String>, source: AccountConfig) throws {
-        try store.requireWritableAccounts()
+        try store.storePersistence.requireWritableAccounts()
         var changed = false
         for index in store.accounts.indices {
             let account = store.accounts[index], key = cloudKey(account)
@@ -148,16 +148,8 @@ final class StoreCloudSync {
         }
         if changed { try store.save(store.accounts, name: "accounts.json") }
     }
-    func importCloudSnapshot(_ data: Data, sourceID: UUID) throws {
-        try store.requireWritableAccounts()
-        guard let source = store.snapshotSources.first(where: { $0.id == sourceID }) else { throw GodError.invalidResponse }
-        guard source.discoversAccounts || store.accounts.contains(where: { $0.snapshotSourceID == sourceID && $0.enabled }) else { return }
-        let catalog = try SnapshotCatalog.parse(data, source: SnapshotSource.locationKey(source.connection), at: Date())
-        try importCloudCatalog(catalog, sourceID: sourceID)
-    }
-
     func importCloudCatalog(_ catalog: SnapshotCatalog, sourceID: UUID) throws {
-        try store.requireWritableAccounts()
+        try store.storePersistence.requireWritableAccounts()
         guard let source = store.snapshotSources.first(where: { $0.id == sourceID }) else { throw GodError.invalidResponse }
         guard source.discoversAccounts || store.accounts.contains(where: { $0.snapshotSourceID == sourceID && $0.enabled }) else { return }
         let owned = store.accounts.filter { $0.snapshotSourceID == sourceID }

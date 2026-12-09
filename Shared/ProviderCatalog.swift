@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 private final class ProviderCatalogBundleAnchor: NSObject {}
 
@@ -185,11 +186,48 @@ public struct ProviderCatalog: Decodable, Sendable {
     }
 
 
-    private static func splitNumberedLabel(_ label: String) -> (base: String, suffix: String) {
+    public static func splitNumberedLabel(_ label: String) -> (base: String, suffix: String) {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let range = trimmed.range(of: " [0-9]{1,3}\\z", options: .regularExpression) else { return (trimmed, "") }
         return (String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines), String(trimmed[range]))
     }
 
     private enum CatalogError: Error { case invalidResource }
+}
+
+public enum ProviderDisplayMetadata {
+    private static let googleBlue = Color(red: 0.259, green: 0.522, blue: 0.957)
+    private static let rows: [(key: String, title: String, kind: String, service: String, symbol: String, color: Color, aliases: [String], ids: [String], prefixes: [String])] = [
+        ("openai", "OpenAI", "codex", "Codex", "terminal", .primary, ["Codex", "ChatGPT", "OpenAI"], ["codex"], ["codex-"]),
+        ("anthropic", "Anthropic", "claude", "Claude Code", "sparkle", Color(red: 0.73, green: 0.43, blue: 0.30), ["Claude Code", "Claude", "Anthropic"], ["claude"], ["claude-"]),
+        ("xai", "xAI", "grok", "Grok Build", "bolt", .purple, ["Grok Build"], ["grok"], ["grok-build"]),
+        ("xai", "xAI", "", "Grok Bot", "bubble.left.and.bubble.right", .indigo, ["Grok Bot", "GrokBot"], ["grok-bot"], []),
+        ("cursor", "Cursor", "", "Cursor", "cursorarrow", .primary, ["Cursor"], ["cursor"], ["cursor-"]),
+        ("google", "Google", "", "Gemini Web", "sparkles", googleBlue, ["Google", "Gemini", "Gemini Web"], ["gemini-web"], ["gemini-web-"]),
+        ("google", "Google", "", "Gemini CLI", "chevron.left.forwardslash.chevron.right", googleBlue, ["Gemini CLI", "Antigravity CLI", "AG CLI"], ["gemini-cli"], ["gemini-cli-"]),
+        ("google", "Google", "", "Gemini API", "cpu", googleBlue, ["Gemini API"], ["gemini-api"], ["gemini-api-"]),
+        ("antigravity", "Antigravity", "", "Antigravity", "diamond", Color(red: 0.486, green: 0.227, blue: 0.929), ["Antigravity"], ["antigravity"], ["antigravity-"]),
+        ("today", "TodayAI", "", "TodayAI", "sun.max", Color(red: 0.055, green: 0.647, blue: 0.914), ["TodayAI", "TodayAI 中国版", "TodayAI 全球版"], [], []),
+        ("other", "其他", "snapshot", "通用 JSON 数据源", "externaldrive", .blue, [], [], [])
+    ]
+
+    public static func native(kind: String) -> (title: String, symbol: String, color: Color) {
+        let row = rows.first { $0.kind == kind } ?? rows.last!
+        return (row.service, row.symbol, row.color)
+    }
+
+    public static func groupTitle(_ key: String) -> String { rows.first { $0.key == key }?.title ?? "其他" }
+
+    public static func presentation(kind: String, service: String, providerKey: @autoclosure () -> String) -> (symbol: String, color: Color) {
+        let base = ProviderCatalog.splitNumberedLabel(service).base
+        if let row = rows.first(where: { $0.aliases.contains(base) }) { return (row.symbol, row.color) }
+        let key = providerKey()
+        if let row = rows.first(where: { $0.key == key && $0.key != "other" }) { return (row.symbol, row.color) }
+        let row = native(kind: kind)
+        return (row.symbol, row.color)
+    }
+
+    public static func fallbackServiceLabel(sourceID: String) -> String {
+        rows.first { $0.ids.contains(sourceID) || $0.prefixes.contains(where: sourceID.hasPrefix) }?.service ?? String(sourceID.prefix(64))
+    }
 }

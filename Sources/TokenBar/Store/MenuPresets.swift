@@ -47,7 +47,7 @@ final class MenuPresetsController {
     var active: MenuPreset? { store.menuPresets.first { $0.id == store.activeMenuPresetID } }
     var isModified: Bool {
         guard let active else { return false }
-        return store.effectiveMenuSelection != MenuPresetsSync.resolvedSelection(active.selection, store: store)
+        return store.menuBarPresenter.effectiveMenuSelection != MenuPresetsSync.resolvedSelection(active.selection, store: store)
     }
 
     func prepareForProfileLoad() {
@@ -86,7 +86,7 @@ final class MenuPresetsController {
 
     func seedIfNeeded() {
         guard isAwaitingSeed, !waitingForInitialCloudApply, !store.isDemo, !readFailed else { return }
-        let selection = store.effectiveMenuSelection
+        let selection = store.menuBarPresenter.effectiveMenuSelection
         guard !selection.isEmpty else { return }
         let retained = MenuPresetsSync.retainedSelection(selection.sorted(), store: store)
         let work = MenuPreset(name: "工作", selection: retained)
@@ -127,7 +127,7 @@ final class MenuPresetsController {
 
     func create(name: String) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preset = MenuPreset(name: name, selection: MenuPresetsSync.retainedSelection(store.effectiveMenuSelection.sorted(), store: store))
+        let preset = MenuPreset(name: name, selection: MenuPresetsSync.retainedSelection(store.menuBarPresenter.effectiveMenuSelection.sorted(), store: store))
         update(MenuPresetState(presets: store.menuPresets + [preset], activeID: preset.id))
     }
 
@@ -159,7 +159,7 @@ final class MenuPresetsController {
     func saveActive() {
         var next = state
         guard let index = next.presets.firstIndex(where: { $0.id == next.activeID }) else { return }
-        next.presets[index].selection = MenuPresetsSync.retainedSelection(store.effectiveMenuSelection.sorted(), store: store)
+        next.presets[index].selection = MenuPresetsSync.retainedSelection(store.menuBarPresenter.effectiveMenuSelection.sorted(), store: store)
         update(next)
     }
 

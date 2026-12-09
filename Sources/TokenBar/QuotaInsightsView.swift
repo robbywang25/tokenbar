@@ -62,7 +62,7 @@ struct QuotaInsightsView: View {
                 }
                 .font(.system(size: 11)).padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
             }
-            let events = store.visibleInsightEvents.reversed()
+            let events = store.storeInsights.visibleInsightEvents.reversed()
             if events.isEmpty {
                 Label("暂无提醒", systemImage: "bell")
                     .foregroundStyle(.secondary)
@@ -71,8 +71,8 @@ struct QuotaInsightsView: View {
             ForEach(events) { event in
                 if let account = store.accounts.first(where: { $0.id == event.accountID }) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(store.insightMessage(event)).font(.subheadline.weight(.medium))
-                        Text(store.accountIdentityLabel(account) + " · " + account.displayService)
+                        Text(store.storeInsights.insightMessage(event)).font(.subheadline.weight(.medium))
+                        Text(store.accountRegistry.accountIdentityLabel(account) + " · " + account.displayService)
                             .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                         Text(event.createdAt.formatted(date: .abbreviated, time: .shortened))
                             .font(.caption2).foregroundStyle(.secondary)
@@ -99,6 +99,6 @@ struct QuotaInsightsView: View {
               numbers.allSatisfy({ (1...99).contains($0) }) else { error = "阈值填写 1–99 的整数，最多 5 个。"; return }
         var value = store.insightPreferences
         value.thresholds = numbers; value.expiryHours = expiryHours
-        store.updateInsightPreferences(value); settings = false; error = nil
+        store.storeInsights.updateInsightPreferences(value); settings = false; error = nil
     }
 }

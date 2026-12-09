@@ -96,7 +96,7 @@ extension AppStore {
 
     func feedCloudSnapshot(_ data: Data, sourceID: UUID) throws {
         guard cloudQuotaSources[sourceID] != nil else { throw GodError.invalidResponse }
-        try requireWritableAccounts()
+        try storePersistence.requireWritableAccounts()
         guard let source = snapshotSources.first(where: { $0.id == sourceID }) else { throw GodError.invalidResponse }
         guard source.discoversAccounts || accounts.contains(where: { $0.snapshotSourceID == sourceID && $0.enabled }) else {
             cloudQuotaSources[sourceID]?.catalog = nil
@@ -104,7 +104,7 @@ extension AppStore {
         }
         let catalog = try SnapshotCatalog.parse(data, source: SnapshotSource.locationKey(source.connection), at: Date())
         cloudQuotaSources[sourceID]?.catalog = catalog
-        try importCloudCatalog(catalog, sourceID: sourceID)
+        try storeCloudSync.importCloudCatalog(catalog, sourceID: sourceID)
     }
 
     func setCloudCatalog(_ catalog: SnapshotCatalog?, sourceID: UUID) {

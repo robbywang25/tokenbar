@@ -77,7 +77,7 @@ enum MenuPresetsSync {
     }
 
     static func encodeMenuSelection(store: AppStore) throws -> SyncJSON {
-        let metrics = portableSelection(Array(store.effectiveMenuSelection), store: store)
+        let metrics = portableSelection(Array(store.menuBarPresenter.effectiveMenuSelection), store: store)
         let choices = metrics.map { metric -> SyncJSON in
             switch metric {
             case .raw(let raw): return .object(["rawID": .string(raw)])

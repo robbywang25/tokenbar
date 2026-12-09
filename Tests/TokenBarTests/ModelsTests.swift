@@ -163,17 +163,17 @@ final class ModelsTests: XCTestCase {
         store.loadDemo()
         XCTAssertTrue(store.isDemo)
         XCTAssertEqual(store.accounts.count, 3)
-        XCTAssertEqual(store.menuTitle, "32%")
-        let metric = try XCTUnwrap(store.availableMenuMetrics.last)
-        store.setMenuQuota(accountID: metric.accountID, windowID: metric.windowID, enabled: true)
-        XCTAssertEqual(store.menuTitle, "32% · 94%")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "32%")
+        let metric = try XCTUnwrap(store.menuBarPresenter.availableMenuMetrics.last)
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == metric.accountID && $0.windowID == metric.windowID }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "32% · 94%")
         XCTAssertNil(defaults.object(forKey: "menuQuotaSelection.v1"))
         XCTAssertNil(defaults.object(forKey: "menuQuotaMetrics.v1"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path), "Demo must not seed real presets or write profile state")
         store.exitDemo()
         XCTAssertTrue(store.accounts.isEmpty)
         XCTAssertTrue(store.readings.isEmpty)
-        XCTAssertEqual(store.menuTitle, "—")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
     }
 
     func testAntigravityMenuPrefixAndAdditiveConfigurationFields() throws {

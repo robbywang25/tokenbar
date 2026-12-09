@@ -14,24 +14,24 @@ final class EmailIdentityTests: XCTestCase {
         defer { environment.clean() }
         try environment.write(email: "person@example.com")
         let store = environment.store()
-        try await store.connect(environment.account)
+        try await store.accountRegistry.connect(environment.account)
         let id = environment.account.id
-        XCTAssertEqual(store.accountIdentityLabel(environment.account), "person@example.com")
-        XCTAssertFalse(store.menuTooltip.contains("Legacy Personal Name"))
+        XCTAssertEqual(store.accountRegistry.accountIdentityLabel(environment.account), "person@example.com")
+        XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("Legacy Personal Name"))
         let permissions = try FileManager.default.attributesOfItem(atPath: environment.state.appendingPathComponent("reading-cache.json").path)[.posixPermissions] as? Int
         XCTAssertEqual(permissions, 0o600)
 
         try environment.write(email: nil, status: "needs_auth")
         await store.refresh()
         XCTAssertEqual(store.readings[id]?.status, .needsAuth)
-        XCTAssertEqual(store.accountIdentityLabel(environment.account), "person@example.com")
-        XCTAssertTrue(store.accountIdentityHelp(environment.account).contains("上次识别"))
-        XCTAssertEqual(store.menuTitle, "~94%")
-        XCTAssertTrue(store.availableMenuMetrics.allSatisfy { $0.accountName == "person@example.com" })
+        XCTAssertEqual(store.accountRegistry.accountIdentityLabel(environment.account), "person@example.com")
+        XCTAssertTrue(store.accountRegistry.accountIdentityHelp(environment.account).contains("上次识别"))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~94%")
+        XCTAssertTrue(store.menuBarPresenter.availableMenuMetrics.allSatisfy { $0.accountName == "person@example.com" })
 
         let restored = environment.store()
-        XCTAssertEqual(restored.accountIdentityLabel(environment.account), "person@example.com")
-        XCTAssertEqual(restored.menuTitle, "~94%")
+        XCTAssertEqual(restored.accountRegistry.accountIdentityLabel(environment.account), "person@example.com")
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~94%")
         restored.remove(environment.account)
         XCTAssertNil(restored.accountEmail(environment.account))
     }
@@ -41,19 +41,19 @@ final class EmailIdentityTests: XCTestCase {
         defer { environment.clean() }
         try environment.write(email: "first@example.com")
         let store = environment.store()
-        try await store.connect(environment.account)
+        try await store.accountRegistry.connect(environment.account)
         try environment.write(email: nil, status: "needs_auth", identity: "different-account")
         await store.refresh()
-        XCTAssertEqual(store.accountIdentityLabel(environment.account), "邮箱待确认")
-        XCTAssertFalse(store.menuTooltip.contains("first@example.com"))
+        XCTAssertEqual(store.accountRegistry.accountIdentityLabel(environment.account), "邮箱待确认")
+        XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("first@example.com"))
 
         try environment.write(email: "second@example.com", identity: "different-account")
         await store.refresh()
-        XCTAssertEqual(store.accountIdentityLabel(environment.account), "second@example.com")
+        XCTAssertEqual(store.accountRegistry.accountIdentityLabel(environment.account), "second@example.com")
         try environment.write(email: nil, identity: "different-account")
         await store.refresh()
         XCTAssertNil(store.accountEmail(environment.account))
-        XCTAssertEqual(store.accountIdentityLabel(environment.account), "邮箱待确认")
+        XCTAssertEqual(store.accountRegistry.accountIdentityLabel(environment.account), "邮箱待确认")
     }
 
     @MainActor func testSourceChangeDoesNotAttachSavedEmailToNewSource() async throws {
@@ -61,16 +61,16 @@ final class EmailIdentityTests: XCTestCase {
         defer { environment.clean() }
         try environment.write(email: "bound@example.com")
         let store = environment.store()
-        try await store.connect(environment.account)
+        try await store.accountRegistry.connect(environment.account)
         var replacement = environment.account
         replacement.location = environment.root.appendingPathComponent("different-source.json").path
         try JSONEncoder().encode([replacement]).write(to: environment.state.appendingPathComponent("accounts.json"))
         let restored = environment.store()
-        XCTAssertEqual(restored.accountIdentityLabel(replacement), "邮箱待确认")
+        XCTAssertEqual(restored.accountRegistry.accountIdentityLabel(replacement), "邮箱待确认")
         XCTAssertNil(restored.readings[replacement.id])
-        XCTAssertTrue(restored.availableMenuMetrics.allSatisfy { !$0.accountName.contains("bound@example.com") && !$0.accountName.contains("Legacy") })
+        XCTAssertTrue(restored.menuBarPresenter.availableMenuMetrics.allSatisfy { !$0.accountName.contains("bound@example.com") && !$0.accountName.contains("Legacy") })
         let restartedAgain = environment.store()
-        XCTAssertEqual(restartedAgain.accountIdentityLabel(replacement), "邮箱待确认")
+        XCTAssertEqual(restartedAgain.accountRegistry.accountIdentityLabel(replacement), "邮箱待确认")
         XCTAssertNil(restartedAgain.readings[replacement.id])
     }
 
@@ -83,17 +83,17 @@ final class EmailIdentityTests: XCTestCase {
             try environment.write(email: "previous@example.test", epoch: firstEpoch)
             let store = environment.store()
             defer { store.stop() }
-            try await store.connect(environment.account)
+            try await store.accountRegistry.connect(environment.account)
             let originalIdentity = store.readings[environment.account.id]?.identityKey
             try environment.write(email: nil, status: status, epoch: nextEpoch)
             await store.refresh()
             XCTAssertEqual(store.readings[environment.account.id]?.identityKey, originalIdentity,
                            "A source slot may retain its key while its account epoch changes.")
             XCTAssertNil(store.accountEmail(environment.account))
-            XCTAssertFalse(store.menuTooltip.contains("previous@example.test"))
+            XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("previous@example.test"))
             if let reading = store.readings[environment.account.id], let window = reading.windows.first {
                 let row = try XCTUnwrap(QuotaAnalysisRow(account: environment.account, reading: reading, window: window,
-                    accountLabel: store.accountIdentityLabel(environment.account), product: "codex"))
+                    accountLabel: store.accountRegistry.accountIdentityLabel(environment.account), product: "codex"))
                 XCTAssertFalse(QuotaRecapCSV.make(rows: [row], range: .hour, now: Date()).contains("previous@example.test"))
             }
             // Clearing the mismatched binding must survive a later response
@@ -114,7 +114,7 @@ final class EmailIdentityTests: XCTestCase {
         try environment.write(email: "same@example.test", epoch: epoch)
         let store = environment.store()
         defer { store.stop() }
-        try await store.connect(environment.account)
+        try await store.accountRegistry.connect(environment.account)
         try environment.write(email: nil, status: "needs_auth", epoch: epoch)
         await store.refresh()
         XCTAssertEqual(store.accountEmail(environment.account), "same@example.test")
@@ -157,15 +157,15 @@ final class EmailIdentityTests: XCTestCase {
         defer { environment.clean() }
         try environment.write(email: "very.long.account.address.for.accessibility@example.com", alert: true)
         let store = environment.store()
-        try await store.connect(environment.account)
+        try await store.accountRegistry.connect(environment.account)
         var notices = store.noticePreferences; notices.quietStart = 0; notices.quietEnd = 0
-        store.updateNoticePreferences(notices)
-        let metric = try XCTUnwrap(store.availableMenuMetrics.first)
+        store.storeInsights.updateNoticePreferences(notices)
+        let metric = try XCTUnwrap(store.menuBarPresenter.availableMenuMetrics.first)
         XCTAssertEqual(metric.id, MenuQuotaMetric.selectionID(accountID: environment.account.id, windowID: "weekly"))
         XCTAssertEqual(metric.accountName, "very.long.account.address.for.accessibility@example.com")
-        XCTAssertEqual(store.takeNextExpiryNotice()?.accountName, metric.accountName)
-        XCTAssertTrue(store.menuTooltip.contains("Codex"), "The tooltip keeps the full service name when the menu uses an icon or plain values.")
-        XCTAssertFalse(store.menuTooltip.contains("Legacy"))
+        XCTAssertEqual(store.storeInsights.nextNotice(at: nil, only: .useBeforeReset)?.expiry?.accountName, metric.accountName)
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("Codex"), "The tooltip keeps the full service name when the menu uses an icon or plain values.")
+        XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("Legacy"))
     }
 
     @MainActor private final class Fixture {

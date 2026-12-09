@@ -56,11 +56,11 @@ final class GodRetryAfterTests: XCTestCase {
             }
             await store.refresh(bypassBackoff: true)
             let key = store.refreshScheduler.refreshSourceKey(source)
-            let delay = try XCTUnwrap(store.refreshBackoff.remaining(key, at: store.now))
+            let delay = try XCTUnwrap(store.refreshScheduler.backoff.remaining(key, at: store.now))
             XCTAssertGreaterThanOrEqual(delay, 898)
             XCTAssertLessThanOrEqual(delay, 900)
-            XCTAssertEqual(store.refreshBackoff.entries[key]?.failures, 1)
-            XCTAssertNil(store.refreshBackoff.entries[store.refreshSourceKey(account)])
+            XCTAssertEqual(store.refreshScheduler.backoff.entries[key]?.failures, 1)
+            XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(account)])
             let requests = backend.quotaRequests
             await store.refresh(bypassBackoff: false)
             XCTAssertEqual(backend.quotaRequests, requests)
@@ -81,7 +81,7 @@ final class GodRetryAfterTests: XCTestCase {
         await workspace.synchronize()
         await workspace.synchronize()
         XCTAssertEqual(workspace.journalWriteCount - before, 0)
-        workspace.store.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
+        workspace.store.menuBarPresenter.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
         await workspace.synchronize()
         XCTAssertGreaterThan(workspace.journalWriteCount, before)
     }

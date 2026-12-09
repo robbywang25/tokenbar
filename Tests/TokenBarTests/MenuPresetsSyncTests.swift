@@ -12,18 +12,18 @@ final class MenuPresetsSyncTests: XCTestCase {
         source.accounts = [original]; target.accounts = [replica]
         let missingWindow = MenuQuotaMetric.selectionID(accountID: original.id, windowID: "removed-window")
         source.menuQuotaSelection = [missingWindow, original.id.uuidString + "#credits"]
-        source.createMenuPreset(name: "工作组合")
+        source.menuPresetsController.create(name: "工作组合")
         let active = try XCTUnwrap(source.activeMenuPresetID)
         let records = try JSONDecoder().decode([String: SyncJSON].self, from: JSONEncoder().encode(source.exportCloudRecords()))
         try target.applyCloudRecords(records, switches: true)
         XCTAssertEqual(target.activeMenuPresetID, active)
         XCTAssertFalse(try XCTUnwrap(target.accounts.first).enabled)
-        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.activeMenuPreset).selection, store: target),
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.menuPresetsController.active).selection, store: target),
                        [replica.id.uuidString + "#credits", MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "removed-window")])
-        XCTAssertEqual(target.effectiveMenuSelection, MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.activeMenuPreset).selection, store: target))
-        XCTAssertFalse(target.isMenuPresetModified)
+        XCTAssertEqual(target.menuBarPresenter.effectiveMenuSelection, MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.menuPresetsController.active).selection, store: target))
+        XCTAssertFalse(target.menuPresetsController.isModified)
         XCTAssertEqual(try target.exportCloudRecords()["s:menuPresets"], records["s:menuPresets"], "Wire metric ordering is stable across account UUIDs.")
-        XCTAssertTrue(target.selectedMenuMetrics.isEmpty, "A preset retains missing metrics without inventing displayed readings.")
+        XCTAssertTrue(target.menuBarPresenter.selectedMenuMetrics.isEmpty, "A preset retains missing metrics without inventing displayed readings.")
     }
 
     @MainActor
@@ -34,15 +34,15 @@ final class MenuPresetsSyncTests: XCTestCase {
         let original = fixture.account(), replica = fixture.account()
         source.accounts = [original]
         source.menuQuotaSelection = [MenuQuotaMetric.selectionID(accountID: original.id, windowID: "weekly")]
-        source.createMenuPreset(name: "生活组合")
+        source.menuPresetsController.create(name: "生活组合")
         try absent.applyCloudRecords(try source.exportCloudRecords(), switches: true)
-        let retained = try XCTUnwrap(absent.activeMenuPreset).selection
+        let retained = try XCTUnwrap(absent.menuPresetsController.active).selection
         XCTAssertEqual(retained.count, 1)
         XCTAssertTrue(retained[0].hasPrefix("cloud-metric:"))
-        XCTAssertFalse(absent.isMenuPresetModified)
+        XCTAssertFalse(absent.menuPresetsController.isModified)
         restored.accounts = [replica]
         try restored.applyCloudRecords(try absent.exportCloudRecords(), switches: true)
-        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(restored.activeMenuPreset).selection, store: restored), [MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "weekly")])
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(restored.menuPresetsController.active).selection, store: restored), [MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "weekly")])
         absent.accounts = [replica]
         XCTAssertEqual(MenuPresetsSync.resolvedSelection(retained, store: absent),
                        [MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "weekly")])
@@ -56,16 +56,16 @@ final class MenuPresetsSyncTests: XCTestCase {
         let account = fixture.account(), replica = fixture.account()
         source.accounts = [account]; target.accounts = [replica]
         source.menuQuotaSelection = [MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")]
-        source.createMenuPreset(name: "待保存组合")
+        source.menuPresetsController.create(name: "待保存组合")
         source.menuQuotaSelection = []
         try target.applyCloudRecords(try source.exportCloudRecords(), switches: true)
-        XCTAssertEqual(target.effectiveMenuSelection, [])
-        XCTAssertTrue(target.isMenuPresetModified)
-        for preset in source.menuPresets { source.deleteMenuPreset(id: preset.id) }
+        XCTAssertEqual(target.menuBarPresenter.effectiveMenuSelection, [])
+        XCTAssertTrue(target.menuPresetsController.isModified)
+        for preset in source.menuPresets { source.menuPresetsController.delete(id: preset.id) }
         try target.applyCloudRecords(try source.exportCloudRecords(), switches: true)
         XCTAssertTrue(target.menuPresets.isEmpty)
         XCTAssertNil(target.activeMenuPresetID)
-        XCTAssertEqual(target.effectiveMenuSelection, [])
+        XCTAssertEqual(target.menuBarPresenter.effectiveMenuSelection, [])
     }
 
     @MainActor
@@ -73,7 +73,7 @@ final class MenuPresetsSyncTests: XCTestCase {
         let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
         let source = fixture.store("source"), target = fixture.store("target")
         defer { source.stop(); target.stop() }
-        source.createMenuPreset(name: "云组合")
+        source.menuPresetsController.create(name: "云组合")
         let before = target.menuPresets, active = target.activeMenuPresetID
         let records = try source.exportCloudRecords()
         try target.applyCloudRecords(records, switches: false)
@@ -96,7 +96,7 @@ final class MenuPresetsSyncTests: XCTestCase {
         let account = fixture.account(), replica = fixture.account()
         source.accounts = [account]; target.accounts = [replica]
         source.menuQuotaSelection = [MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")]
-        source.createMenuPreset(name: "保存组合")
+        source.menuPresetsController.create(name: "保存组合")
         var records = try source.exportCloudRecords()
         let savedPresets = records["s:menuPresets"]
         source.menuQuotaSelection = []
@@ -104,15 +104,15 @@ final class MenuPresetsSyncTests: XCTestCase {
                        "Pinning only edits the existing menu selection record.")
         records["s:menuQuotaSelection"] = .object(["value": .array([])])
         try target.applyCloudRecords(records, switches: true)
-        XCTAssertEqual(target.effectiveMenuSelection, [])
-        XCTAssertTrue(target.isMenuPresetModified)
-        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.activeMenuPreset).selection, store: target),
+        XCTAssertEqual(target.menuBarPresenter.effectiveMenuSelection, [])
+        XCTAssertTrue(target.menuPresetsController.isModified)
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.menuPresetsController.active).selection, store: target),
                        [MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "weekly")])
         records["s:menuQuotaSelection"] = .object(["value": .array([.object([
             "accountID": .string(target.cloudKey(replica)), "windowID": .string("weekly")
         ])])])
         try target.applyCloudRecords(records, switches: true)
-        XCTAssertFalse(target.isMenuPresetModified)
+        XCTAssertFalse(target.menuPresetsController.isModified)
     }
 
     @MainActor
@@ -151,14 +151,14 @@ final class MenuPresetsSyncTests: XCTestCase {
         source.accounts = [original]; target.accounts = [replica]
         let originalMetric = MenuQuotaMetric.selectionID(accountID: original.id, windowID: "weekly")
         source.menuQuotaSelection = [originalMetric]
-        source.createMenuPreset(name: "保留账号")
+        source.menuPresetsController.create(name: "保留账号")
         let wire = try source.exportCloudRecords()
         try target.applyCloudRecords(wire, switches: true)
         source.rememberedMenuMetrics = [MenuQuotaMetric(accountID: original.id, windowID: "weekly", accountName: "Synthetic", windowLabel: "Weekly", group: "default")]
         source.accounts = []
         source.rememberMenuChoices()
-        XCTAssertEqual(source.effectiveMenuSelection, [originalMetric])
-        XCTAssertFalse(source.isMenuPresetModified)
+        XCTAssertEqual(source.menuBarPresenter.effectiveMenuSelection, [originalMetric])
+        XCTAssertFalse(source.menuPresetsController.isModified)
         XCTAssertEqual(try source.exportCloudRecords()["s:menuPresets"], wire["s:menuPresets"])
         // A reload must retain the removed account identity, not only in-memory aliases.
         source.menuPresetsController.load()
@@ -166,12 +166,12 @@ final class MenuPresetsSyncTests: XCTestCase {
         XCTAssertEqual(reexported["s:menuPresets"], wire["s:menuPresets"])
         try target.applyCloudRecords(reexported, switches: true)
         let replicaMetric = MenuQuotaMetric.selectionID(accountID: replica.id, windowID: "weekly")
-        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.activeMenuPreset).selection, store: target), [replicaMetric])
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(target.menuPresetsController.active).selection, store: target), [replicaMetric])
         let returned = fixture.account()
         source.accounts = [returned]
         source.selectMenuPreset(id: try XCTUnwrap(source.activeMenuPresetID))
-        XCTAssertEqual(source.effectiveMenuSelection, [MenuQuotaMetric.selectionID(accountID: returned.id, windowID: "weekly")])
-        XCTAssertFalse(source.isMenuPresetModified)
+        XCTAssertEqual(source.menuBarPresenter.effectiveMenuSelection, [MenuQuotaMetric.selectionID(accountID: returned.id, windowID: "weekly")])
+        XCTAssertFalse(source.menuPresetsController.isModified)
     }
 
     @MainActor
@@ -182,22 +182,22 @@ final class MenuPresetsSyncTests: XCTestCase {
         store.accounts = [account]
         let metric = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")
         store.menuQuotaSelection = [metric]
-        store.createMenuPreset(name: "保留本机引用")
+        store.menuPresetsController.create(name: "保留本机引用")
         let wire = try MenuPresetsSync.encode(store: store)
         store.accounts = []
         for _ in 0..<2 {
             // A pending local pin edit excludes the selection record from this apply.
             try store.applyCloudRecords(["s:menuPresets": .object(["value": wire])], switches: true)
-            XCTAssertEqual(store.effectiveMenuSelection, [metric])
-            XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(store.activeMenuPreset).selection, store: store), [metric])
-            XCTAssertFalse(store.isMenuPresetModified)
+            XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection, [metric])
+            XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(store.menuPresetsController.active).selection, store: store), [metric])
+            XCTAssertFalse(store.menuPresetsController.isModified)
             XCTAssertEqual(try MenuPresetsSync.encode(store: store), wire)
             let choices = try MenuPresetsSync.encodeMenuSelection(store: store)
             XCTAssertEqual(choices.array?.first?["accountID"], .string(store.cloudKey(account)))
             XCTAssertNil(choices.array?.first?["rawID"])
         }
         store.menuPresetsController.load()
-        XCTAssertFalse(store.isMenuPresetModified, "The fallback survives a disk reload after repeated cloud applies")
+        XCTAssertFalse(store.menuPresetsController.isModified, "The fallback survives a disk reload after repeated cloud applies")
     }
 
     @MainActor
@@ -232,7 +232,7 @@ final class MenuPresetsSyncTests: XCTestCase {
             "s:menuQuotaSelection": .object(["value": .array([.object(["rawID": .string(metric)])])])
         ], switches: true)
         XCTAssertEqual(store.menuQuotaSelection, [metric])
-        XCTAssertFalse(store.isMenuPresetModified)
+        XCTAssertFalse(store.menuPresetsController.isModified)
         XCTAssertEqual(store.defaults.stringArray(forKey: AppStore.menuSelectionKey), [metric])
     }
 
@@ -259,11 +259,11 @@ final class MenuPresetsSyncTests: XCTestCase {
         defer { source.stop(); target.stop() }
         let unknown = MenuQuotaMetric.selectionID(accountID: UUID(), windowID: "unknown-window")
         source.menuQuotaSelection = [unknown]
-        source.createMenuPreset(name: "保留组合")
+        source.menuPresetsController.create(name: "保留组合")
         try target.applyCloudRecords(try source.exportCloudRecords(), switches: true)
-        XCTAssertEqual(target.activeMenuPreset?.selection, [unknown])
-        XCTAssertEqual(target.effectiveMenuSelection, [unknown])
-        XCTAssertFalse(target.isMenuPresetModified)
+        XCTAssertEqual(target.menuPresetsController.active?.selection, [unknown])
+        XCTAssertEqual(target.menuBarPresenter.effectiveMenuSelection, [unknown])
+        XCTAssertFalse(target.menuPresetsController.isModified)
     }
 }
 

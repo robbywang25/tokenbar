@@ -214,9 +214,9 @@ final class NoticeCenterTests: XCTestCase {
                 var notices = NoticePreferences()
                 notices.enabled = false; notices.useBeforeReset = false; notices.lowBalance = true
                 notices.newCycle = true; notices.needsLogin = true; notices.quietStart = 9; notices.quietEnd = 11
-                source.updateNoticePreferences(notices)
+                source.storeInsights.updateNoticePreferences(notices)
                 var local = target.insightPreferences; local.codingOnly = true; local.filter = .favorites
-                target.updateInsightPreferences(local)
+                target.storeInsights.updateInsightPreferences(local)
                 let records = try source.exportCloudRecords()
                 XCTAssertNil(records["s:quotaInsightPreferences"])
                 try target.applyCloudRecords(records, switches: false)
@@ -251,7 +251,7 @@ final class NoticeCenterTests: XCTestCase {
             store.insightState.update(accounts: [account], readings: [account.id: r], preferences: store.insightPreferences, now: now)
             store.insightState.notified.insert(try XCTUnwrap(store.insightState.events.first?.id))
             var notices = NoticePreferences(); notices.lowBalance = true; notices.quietEnd = notices.quietStart
-            store.updateNoticePreferences(notices)
+            store.storeInsights.updateNoticePreferences(notices)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let victim = root.appendingPathComponent("protected.json")
             let bytes = Data("synthetic protected state".utf8); try bytes.write(to: victim)

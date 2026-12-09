@@ -156,16 +156,6 @@ struct QuotaAnalysisChart: View {
     }
 }
 
-private struct QuotaAnalysisGrid: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let y = rect.minY + rect.height * part
-            path.move(to: CGPoint(x: rect.minX, y: y)); path.addLine(to: CGPoint(x: rect.maxX, y: y))
-        }
-        return path
-    }
-}
 private struct QuotaAnalysisResetLines: Shape {
     let dates: [Date]
     let from: Date
@@ -180,22 +170,6 @@ private struct QuotaAnalysisResetLines: Shape {
         return path
     }
 }
-private struct QuotaAnalysisDots: Shape {
-    let points: [QuotaBalancePoint]
-    let from: Date
-    let to: Date
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        guard to > from else { return path }
-        for (index, point) in points.enumerated() {
-            if index > 0 && point.connect && index < points.count - 1 && points[index + 1].connect { continue }
-            let center = QuotaTrendLine.position(point, from: from, to: to, in: rect)
-            path.addEllipse(in: CGRect(x: center.x - 2, y: center.y - 2, width: 4, height: 4))
-        }
-        return path
-    }
-}
-
 private struct QuotaAnalysisPlot: View {
     // Leave room for an entire endpoint dot at 0%, 100%, or either time boundary.
     static let inset: CGFloat = 4.5
@@ -211,18 +185,18 @@ private struct QuotaAnalysisPlot: View {
         Canvas { context, size in
             guard size.width > 2 * Self.inset, size.height > 2 * Self.inset else { return }
             let rect = CGRect(origin: .zero, size: size).insetBy(dx: Self.inset, dy: Self.inset)
-            let grid = QuotaAnalysisGrid().path(in: rect)
+            let grid = QuotaTrendGrid(fractions: [0, 0.25, 0.5, 0.75, 1]).path(in: rect)
             context.stroke(grid, with: .color(Color.primary.opacity(0.08)), lineWidth: 1)
             let resets = QuotaAnalysisResetLines(dates: resetDates, from: from, to: to).path(in: rect)
             context.stroke(resets, with: .color(Color.secondary.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [2, 4]))
             let secondaryColor = secondaryStale ? Color.secondary.opacity(0.65) : Color.orange
             let primaryColor = primaryStale ? Color.secondary : Color.accentColor
             let secondaryLine = QuotaTrendLine(points: secondary, from: from, to: to).path(in: rect)
-            let secondaryDots = QuotaAnalysisDots(points: secondary, from: from, to: to).path(in: rect)
+            let secondaryDots = QuotaTrendDots(points: secondary, from: from, to: to).path(in: rect)
             context.stroke(secondaryLine, with: .color(secondaryColor), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [5, 4]))
             context.fill(secondaryDots, with: .color(secondaryColor))
             let primaryLine = QuotaTrendLine(points: primary, from: from, to: to).path(in: rect)
-            let primaryDots = QuotaAnalysisDots(points: primary, from: from, to: to).path(in: rect)
+            let primaryDots = QuotaTrendDots(points: primary, from: from, to: to).path(in: rect)
             context.stroke(primaryLine, with: .color(primaryColor), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
             context.fill(primaryDots, with: .color(primaryColor))
             if let selectedPoint, to > from {

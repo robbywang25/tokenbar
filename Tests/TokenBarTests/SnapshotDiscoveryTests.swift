@@ -8,9 +8,9 @@ final class SnapshotDiscoveryTests: XCTestCase {
     func testSubscribedServiceLabelChangesWithoutReplacingAccountOrMenuChoices() async throws {
         let f = try Fixture(); defer { f.remove() }
         try f.write([row("gemini-web", service: "Gemini")])
-        let store = f.store(); try await store.connectSnapshotSource(f.connection)
+        let store = f.store(); try await store.accountRegistry.connectSnapshotSource(f.connection)
         let original = try XCTUnwrap(store.accounts.first)
-        store.setMenuQuota(accountID: original.id, windowID: "weekly", enabled: true)
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == original.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
         let selection = store.menuQuotaSelection
         let history = store.calendarModel().events.count
         try f.write([row("gemini-web", service: "Gemini Web")])
@@ -35,14 +35,14 @@ final class SnapshotDiscoveryTests: XCTestCase {
         var original = row("custom-logical-id", service: "Custom channel", at: now)
         original["product"] = "gemini-web"
         try f.write([original])
-        let store = f.store(); try await store.connectSnapshotSource(f.connection)
+        let store = f.store(); try await store.accountRegistry.connectSnapshotSource(f.connection)
         let account = try XCTUnwrap(store.accounts.first)
         let reading = store.readings[account.id]
         XCTAssertEqual(account.accountDisplayOrder.providerKey, "google")
         var changed = original
         changed["displayOrder"] = ["version": 1, "providerKey": "google", "providerWeight": 50, "accountWeight": 10]
         let data = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "accounts": [changed]])
-        try store.importCloudSnapshot(data, sourceID: f.connection.id)
+        try store.storeCloudSync.importCloudCatalog(SnapshotCatalog.parse(data, source: SnapshotSource.locationKey(f.connection), at: Date()), sourceID: f.connection.id)
         let updated = try XCTUnwrap(store.accounts.first)
         XCTAssertEqual(updated.id, account.id)
         XCTAssertEqual(updated.sourceAccountID, "custom-logical-id")
@@ -89,10 +89,10 @@ final class SnapshotDiscoveryTests: XCTestCase {
         try JSONEncoder().encode([legacy]).write(to: f.state.appendingPathComponent("accounts.json"))
         let store = f.store()
         await store.refresh()
-        store.setMenuQuota(accountID: legacy.id, windowID: "weekly", enabled: true)
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == legacy.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
         let selection = store.menuQuotaSelection
         var source = f.connection; source.id = UUID()
-        try await store.connectSnapshotSource(source)
+        try await store.accountRegistry.connectSnapshotSource(source)
         XCTAssertEqual(store.accounts.first?.id, legacy.id)
         XCTAssertEqual(store.accounts.first?.snapshotSourceID, source.id)
         let oldHistory = store.calendarModel().events.count
@@ -115,7 +115,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
     func testMalformedSiblingMissingAccountAndFailedDocumentNeverEraseAccountsOrInventZero() async throws {
         let f = try Fixture(); defer { f.remove() }
         try f.write([row("one"), row("two")])
-        let store = f.store(); try await store.connectSnapshotSource(f.connection)
+        let store = f.store(); try await store.accountRegistry.connectSnapshotSource(f.connection)
         let ids = store.accounts.map(\.id)
         let historyCount = store.calendarModel().events.count
         var broken = row("two"); broken["windows"] = [["id": "weekly", "remainingPercent": 900]]
@@ -141,16 +141,16 @@ final class SnapshotDiscoveryTests: XCTestCase {
     func testRemovalSurvivesRefreshRestartAndDisablingDiscoveryKeepsExistingReadings() async throws {
         let f = try Fixture(); defer { f.remove() }
         try f.write([row("one"), row("two")])
-        let store = f.store(); try await store.connectSnapshotSource(f.connection)
+        let store = f.store(); try await store.accountRegistry.connectSnapshotSource(f.connection)
         store.remove(store.accounts[1]); await store.refresh()
         XCTAssertEqual(store.accounts.map(\.sourceAccountID), ["one"])
         let restored = f.store()
         try f.write([row("one"), row("two"), row("three")])
-        restored.setAccountDiscovery(f.connection.id, enabled: false)
+        restored.accountRegistry.setAccountDiscovery(f.connection.id, enabled: false)
         await restored.refresh()
         XCTAssertEqual(restored.accounts.map(\.sourceAccountID), ["one"])
         XCTAssertEqual(restored.readings[restored.accounts[0].id]?.status, .connected)
-        restored.setAccountDiscovery(f.connection.id, enabled: true)
+        restored.accountRegistry.setAccountDiscovery(f.connection.id, enabled: true)
         await restored.refresh()
         XCTAssertEqual(restored.accounts.map(\.sourceAccountID), ["one", "three"])
     }
@@ -159,7 +159,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
     func testEmptySlotsAppearWhenConfiguredAndEmptySubscriptionKeepsDiscovering() async throws {
         let f = try Fixture(); defer { f.remove() }
         try f.write([["id": "pending", "status": "not_configured"], ["id": "chat", "status": "unsupported"]])
-        let store = f.store(); try await store.connectSnapshotSource(f.connection)
+        let store = f.store(); try await store.accountRegistry.connectSnapshotSource(f.connection)
         XCTAssertTrue(store.accounts.isEmpty)
         XCTAssertEqual(store.snapshotSources.count, 1)
         try f.write([row("pending")]); await store.refresh()
@@ -171,8 +171,8 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let f = try Fixture(), other = try Fixture(); defer { f.remove(); other.remove() }
         try f.write((0..<40).map { row("new-\($0)") })
         try other.write([row("new-0", email: "other@example.test")])
-        let store = f.store(); try await store.connectSnapshotSource(f.connection)
-        try await store.connectSnapshotSource(other.connection)
+        let store = f.store(); try await store.accountRegistry.connectSnapshotSource(f.connection)
+        try await store.accountRegistry.connectSnapshotSource(other.connection)
         XCTAssertEqual(store.accounts.count, 41)
         XCTAssertEqual(Set(store.accounts.map(\.id)).count, 41)
         XCTAssertEqual(store.readings[store.accounts.last!.id]?.email, "other@example.test")
@@ -185,7 +185,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         value["displayOrder"] = ["version": 1, "providerKey": "google", "providerWeight": 50, "accountWeight": 10]
         try f.write([value])
         var config = f.connection; config.sourceAccountID = "gemini-web"; config.serviceLabel = "Gemini"
-        let store = f.store(); try await store.connect(config); await store.refresh()
+        let store = f.store(); try await store.accountRegistry.connect(config); await store.refresh()
         XCTAssertEqual(store.accounts.first?.displayOrder?.providerWeight, 50)
         try Data("invalid-json".utf8).write(to: f.snapshot); await store.refresh()
         XCTAssertEqual(store.accounts.first?.displayOrder?.providerWeight, 50)
@@ -197,7 +197,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let f = try Fixture(); defer { f.remove() }
         try f.write([row("one"), row("two")])
         var config = f.connection; config.sourceAccountID = "one"
-        let store = f.store(); try await store.connect(config); await store.refresh()
+        let store = f.store(); try await store.accountRegistry.connect(config); await store.refresh()
         XCTAssertEqual(store.accounts.map(\.sourceAccountID), ["one"])
         XCTAssertTrue(store.snapshotSources.isEmpty)
     }
@@ -206,9 +206,9 @@ final class SnapshotDiscoveryTests: XCTestCase {
     func testDisconnectStopsSourceAndRemovesOnlyItsAccountsAcrossRestart() async throws {
         let f = try Fixture(), other = try Fixture(); defer { f.remove(); other.remove() }
         try f.write([row("one")]); try other.write([row("two")])
-        let store = f.store(); try await store.connectSnapshotSource(f.connection)
-        try await store.connectSnapshotSource(other.connection)
-        store.disconnectSnapshotSource(f.connection.id)
+        let store = f.store(); try await store.accountRegistry.connectSnapshotSource(f.connection)
+        try await store.accountRegistry.connectSnapshotSource(other.connection)
+        store.accountRegistry.disconnectSnapshotSource(f.connection.id)
         let restored = f.store(); await restored.refresh()
         XCTAssertEqual(restored.snapshotSources.map(\.id), [other.connection.id])
         XCTAssertEqual(restored.accounts.map(\.sourceAccountID), ["two"])
@@ -234,7 +234,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
             return Data("fixture-secret".utf8)
         }, credentialKeychain: OAuthFakeKeychain())
         let store = f.store(client)
-        try await store.connectSnapshotSource(source)
+        try await store.accountRegistry.connectSnapshotSource(source)
         let before = counter.count
         await store.refresh()
         XCTAssertEqual(counter.count, before + 1)
@@ -249,7 +249,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
     func testDemoNeverPersistsDiscoveredChangesAndCorruptSourceSettingsArePreserved() async throws {
         let f = try Fixture(); defer { f.remove() }
         try f.write([row("one")]); let store = f.store()
-        try await store.connectSnapshotSource(f.connection)
+        try await store.accountRegistry.connectSnapshotSource(f.connection)
         store.loadDemo(); await store.refresh(); store.exitDemo()
         XCTAssertEqual(store.accounts.map(\.sourceAccountID), ["one"])
         let file = f.state.appendingPathComponent("snapshot-sources.json")
@@ -371,7 +371,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: payload).write(to: f.snapshot, options: .atomic)
 
         let store = f.store()
-        try await store.connectSnapshotSource(f.connection)
+        try await store.accountRegistry.connectSnapshotSource(f.connection)
 
         XCTAssertFalse(store.accounts.contains(where: { $0.sourceAccountID == "chatgpt-dots" }))
         XCTAssertEqual(store.orderedAccounts.map(\.sourceAccountID), ["gemini-web", "gemini-web-3", "gemini-web-2", "antigravity-2"])
