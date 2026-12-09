@@ -180,7 +180,10 @@ final class RefreshScheduler {
                     skippedSources.insert(source.id); continue
                 }
                 lastPolled[sourceKey] = startedAt
+                let collectionStarted = ProcessInfo.processInfo.systemUptime
+                let isGod = store.cloudQuotaSources[source.id] != nil
                 if let error = await store.beforeSourceRefresh?(source.id) {
+                    Diagnostics.shared.recordCollection(account: source.connection, startedAt: collectionStarted, status: error.readingStatus, error: error, isGod: isGod)
                     guard store.revision == currentRevision, store.profileGeneration == generation else { group.cancelAll(); break }
                     sourceErrors[source.id] = error
                     backoff.record(sourceKey, status: error.readingStatus, error: error, at: Date())
@@ -192,17 +195,26 @@ final class RefreshScheduler {
                 if let cloud = store.cloudQuotaSources[source.id] {
                     do {
                         catalogs[source.id] = try cloud.fetchCatalog()
+                        Diagnostics.shared.recordCollection(account: source.connection, startedAt: collectionStarted, status: .connected, isGod: true)
                         backoff.reset(sourceKey)
                     } catch {
                         let error = error as? ProviderError ?? .unavailable
+                        Diagnostics.shared.recordCollection(account: source.connection, startedAt: collectionStarted, status: error.readingStatus, error: error, isGod: true)
                         sourceErrors[source.id] = error
                         backoff.record(sourceKey, status: error.readingStatus, error: error, at: Date())
                     }
                     continue
                 }
                 group.addTask {
-                    do { return (source.id, sourceKey, .success(try await provider.fetchCatalog(source.connection, range: !collectible.isEmpty ? requestedRange : .hour))) }
-                    catch { return (source.id, sourceKey, .failure(error as? ProviderError ?? .unavailable)) }
+                    do {
+                        let catalog = try await provider.fetchCatalog(source.connection, range: !collectible.isEmpty ? requestedRange : .hour)
+                        Diagnostics.shared.recordCollection(account: source.connection, startedAt: collectionStarted, status: .connected)
+                        return (source.id, sourceKey, .success(catalog))
+                    } catch {
+                        let error = error as? ProviderError ?? .unavailable
+                        Diagnostics.shared.recordCollection(account: source.connection, startedAt: collectionStarted, status: error.readingStatus, error: error)
+                        return (source.id, sourceKey, .failure(error))
+                    }
                 }
             }
             for await (id, sourceKey, result) in group {
@@ -234,9 +246,15 @@ final class RefreshScheduler {
             for config in configs where config.snapshotSourceID == nil {
                 lastPolled[refreshSourceKey(config)] = startedAt
                 group.addTask {
-                    do { return (config.id, try await provider.fetch(config, range: requestedRange), nil) }
+                    let collectionStarted = ProcessInfo.processInfo.systemUptime
+                    do {
+                        let reading = try await provider.fetch(config, range: requestedRange)
+                        Diagnostics.shared.recordCollection(account: config, startedAt: collectionStarted, status: reading.status)
+                        return (config.id, reading, nil)
+                    }
                     catch {
                         let error = error as? ProviderError ?? .unavailable
+                        Diagnostics.shared.recordCollection(account: config, startedAt: collectionStarted, status: error.readingStatus, error: error)
                         return (config.id, AccountReading(status: error.readingStatus,
                             checkedAt: Date(), lastSuccessAt: nil, detail: error.message), error)
                     }
@@ -330,6 +348,12 @@ final class RefreshScheduler {
     var pollInterval: TimeInterval {
         let connections = store.accounts.filter(\.enabled) + store.snapshotSources.filter(\.discoversAccounts).map(\.connection)
         return connections.map { pollingInterval(for: $0) }.min() ?? store.refreshSeconds
+    }
+
+    var diagnosticsPollingState: Diagnostics.PollingState {
+        .init(interval: pollInterval, nextPollIn: poll?.fireDate.timeIntervalSinceNow,
+              panelVisible: panelVisible, windowVisible: windowVisible,
+              active: running && !pausedForSleep && !store.isStopped, sleeping: pausedForSleep)
     }
 
     private func pollIsDue(_ account: AccountConfig, key: String, at date: Date) -> Bool {
