@@ -240,53 +240,77 @@ final class PerformanceBaselineTests: XCTestCase {
     }
 
     @MainActor
-    func testHiddenHourModel() async throws {
+    func testHiddenAndVisibleHourModels() async throws {
         let fixture = try Fixture(); defer { fixture.remove() }
         let store = fixture.store(); defer { store.stop() }
-        store.readings = fixture.readings; store.menuBarPresenter.rememberMenuReadings(); store.now = fixture.now
-        let interval = store.refreshSeconds
-        XCTAssertEqual(interval, 10)
-        let rounds = Int(3_600 / interval)
-        // No scheduler clock seam: model ideal 10s polls while awake, excluding startup and UserDefaults I/O.
-        for advances in [false, true] {
-            store.readings = fixture.readings; store.menuBarPresenter.rememberMenuReadings(); store.now = fixture.now
-            var decision = WidgetSnapshotPublisher.shouldPublish(try XCTUnwrap(store.widgetSnapshot(at: fixture.now)),
-                previousDigests: nil, previousEarliestFreshUntil: nil, at: fixture.now)
-            var widgetWrites = 0, widgetBytes = 0, readingBytes = 0
-            var state = QuotaInsightState()
-            state.update(accounts: store.accounts, readings: store.readings, preferences: store.insightPreferences, now: fixture.now)
-            let initialState = state
-            for tick in 1...rounds {
-                let date = fixture.now.addingTimeInterval(Double(tick) * interval)
-                store.now = date
-                if advances {
-                    store.readings = fixture.readings.mapValues { reading in
-                        var next = reading
-                        next.checkedAt = date; next.lastSuccessAt = date; next.sourceCollectedAt = date
-                        return next
+        // Use direct connections for this model; the other benchmarks retain fake HTTPS snapshots.
+        store.accounts = fixture.accounts.enumerated().map { index, account in
+            var next = account
+            next.provider = [.codex, .claude, .grok][index % 3]
+            next.method = next.provider == .grok ? .grokCLI : .localFile
+            return next
+        }
+        for visible in [false, true] {
+            store.refreshScheduler.setVisibility(panel: visible, refreshIfNeeded: false)
+            let interval = try XCTUnwrap(store.accounts.filter(\.enabled).map {
+                store.refreshScheduler.pollingInterval(for: $0)
+            }.max())
+            XCTAssertEqual(interval, visible ? 10 : 60)
+            let lead = WidgetSnapshotPublisher.leaseRenewalLeadTime(pollInterval: interval)
+            let rounds = Int(3_600 / interval)
+            let visibility = visible ? "visible" : "hidden"
+            for advances in [false, true] {
+                store.readings = fixture.readings; store.menuBarPresenter.rememberMenuReadings(); store.now = fixture.now
+                var decision = WidgetSnapshotPublisher.shouldPublish(try XCTUnwrap(store.widgetSnapshot(at: fixture.now)),
+                    previousDigests: nil, previousEarliestFreshUntil: nil, at: fixture.now, leadTime: lead)
+                var widgetWrites = 0, widgetBytes = 0, readingBytes = 0
+                var state = QuotaInsightState()
+                state.update(accounts: store.accounts, readings: store.readings, preferences: store.insightPreferences, now: fixture.now)
+                let initialState = state
+                for tick in 1...rounds {
+                    let date = fixture.now.addingTimeInterval(Double(tick) * interval)
+                    store.now = date
+                    if advances {
+                        store.readings = fixture.readings.mapValues { reading in
+                            var next = reading
+                            next.checkedAt = date; next.lastSuccessAt = date; next.sourceCollectedAt = date
+                            return next
+                        }
+                        store.menuBarPresenter.rememberMenuReadings()
+                        if tick == 1 || tick == rounds {
+                            XCTAssertTrue(store.storePersistence.persistReadings())
+                            let size = try Data(contentsOf: fixture.state.appendingPathComponent(ReadingCache.file.name)).count
+                            if tick == 1 { readingBytes = size } else { XCTAssertEqual(size, readingBytes) }
+                        }
                     }
-                    store.menuBarPresenter.rememberMenuReadings()
-                    if tick == 1 || tick == rounds {
-                        XCTAssertTrue(store.storePersistence.persistReadings())
-                        let size = try Data(contentsOf: fixture.state.appendingPathComponent(ReadingCache.file.name)).count
-                        if tick == 1 { readingBytes = size } else { XCTAssertEqual(size, readingBytes) }
+                    state.update(accounts: store.accounts, readings: store.readings, preferences: store.insightPreferences, now: date)
+                    let snapshot = try XCTUnwrap(store.widgetSnapshot(at: date))
+                    let next = WidgetSnapshotPublisher.shouldPublish(snapshot, previousDigests: decision.digests,
+                        previousEarliestFreshUntil: decision.earliestFreshUntil, at: date, leadTime: lead)
+                    if next.publish {
+                        widgetWrites += 1; widgetBytes += try JSONEncoder().encode(snapshot).count
+                        decision = next
                     }
                 }
-                state.update(accounts: store.accounts, readings: store.readings, preferences: store.insightPreferences, now: date)
-                let snapshot = try XCTUnwrap(store.widgetSnapshot(at: date))
-                let next = WidgetSnapshotPublisher.shouldPublish(snapshot, previousDigests: decision.digests,
-                    previousEarliestFreshUntil: decision.earliestFreshUntil, at: date)
-                if next.publish {
-                    widgetWrites += 1; widgetBytes += try JSONEncoder().encode(snapshot).count
-                    decision = next
+                XCTAssertEqual(state, initialState, "This stable fixture should not add insight-file writes")
+                let readingWrites = advances ? rounds : 0
+                if advances { XCTAssertEqual(widgetWrites, visible ? 45 : 60) }
+                let name = visibility + (advances ? "_hour_fresh_observations" : "_first_hour_fixed_source")
+                print("PERF_MODEL name=\(name) seconds=3600 pollSeconds=\(Int(interval)) rounds=\(rounds) providerRequests=\(rounds * fixture.accounts.count) clockTicks=240 readingWrites=\(readingWrites) widgetWrites=\(widgetWrites) writes=\(readingWrites + widgetWrites) bytesWritten=\(readingWrites * readingBytes + widgetBytes) evidence=RefreshScheduler.pollingInterval,WidgetSnapshotPublisher.shouldPublish scope=awake_\(visibility)_direct_sources_no_sleep_no_errors_no_startup_no_UserDefaults_physical_IO")
+                if !advances {
+                    var steadyWrites = 0
+                    for tick in (rounds + 1)...(rounds * 2) {
+                        let date = fixture.now.addingTimeInterval(Double(tick) * interval)
+                        let next = WidgetSnapshotPublisher.shouldPublish(try XCTUnwrap(store.widgetSnapshot(at: date)),
+                            previousDigests: decision.digests, previousEarliestFreshUntil: decision.earliestFreshUntil,
+                            at: date, leadTime: lead)
+                        if next.publish { steadyWrites += 1; decision = next }
+                    }
+                    XCTAssertEqual(steadyWrites, 0)
+                    print("PERF_MODEL name=\(visibility)_steady_hour_already_stale seconds=3600 pollSeconds=\(Int(interval)) rounds=\(rounds) providerRequests=\(rounds * store.accounts.count) widgetWrites=\(steadyWrites) writes=\(steadyWrites) bytesWritten=0 evidence=RefreshScheduler.pollingInterval,WidgetSnapshotPublisher.shouldPublish scope=awake_\(visibility)_direct_sources_identical_old_source_timestamps_after_initial_stale_transition_no_UserDefaults_physical_IO")
                 }
             }
-            XCTAssertEqual(state, initialState, "This stable fixture should not add insight-file writes")
-            let readingWrites = advances ? rounds : 0
-            let name = advances ? "hidden_hour_fresh_observations" : "hidden_first_hour_fixed_source"
-            print("PERF_MODEL name=\(name) seconds=3600 pollSeconds=\(Int(interval)) rounds=\(rounds) providerRequests=\(rounds * fixture.accounts.count) clockTicks=240 readingWrites=\(readingWrites) widgetWrites=\(widgetWrites) writes=\(readingWrites + widgetWrites) bytesWritten=\(readingWrites * readingBytes + widgetBytes) evidence=Sources/TokenBar/AppStore.swift:82,Sources/TokenBar/Store/RefreshScheduler.swift:57,220,296,314,Sources/TokenBar/Persistence/PersistenceStore.swift:103,118,Sources/TokenBar/WidgetSnapshotPublisher.swift:92 scope=awake_hidden_no_sleep_no_errors_no_startup_no_UserDefaults_physical_IO")
         }
-        print("PERF_MODEL name=hidden_steady_hour_already_stale seconds=3600 rounds=\(rounds) providerRequests=\(rounds * fixture.accounts.count) writes=0 bytesWritten=0 evidence=Sources/TokenBar/Store/RefreshScheduler.swift:220,314,Sources/TokenBar/WidgetSnapshotPublisher.swift:106 scope=identical_old_source_timestamps_after_initial_stale_transition_no_UserDefaults_physical_IO")
     }
 
     @MainActor
