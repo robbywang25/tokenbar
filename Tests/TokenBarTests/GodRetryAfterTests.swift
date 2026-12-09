@@ -120,6 +120,58 @@ final class GodRetryAfterTests: XCTestCase {
     }
 
     @MainActor
+    func testFourSyncConflictsDoNotAdvanceLastSyncedAndKeepPendingEdits() async throws {
+        let backend = GodRetryBackend()
+        GodRetryURLProtocol.handler = { backend.respond($0) }
+        let fixture = try GodRetryFixture()
+        defer { fixture.remove(); GodRetryURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        let previous = try XCTUnwrap(workspace.lastSynced)
+        workspace.now = { previous.addingTimeInterval(60) }
+        workspace.store.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
+        backend.patchConflicts = 4
+        let reads = backend.syncReads
+        await workspace.synchronize()
+        XCTAssertEqual(backend.syncReads - reads, 4)
+        XCTAssertEqual(workspace.lastSynced, previous)
+        XCTAssertEqual(workspace.syncFailures, 1)
+        let retry = try XCTUnwrap(workspace.syncRetryAt)
+        workspace.now = { retry }
+        let requests = backend.syncRequests
+        await workspace.synchronize()
+        XCTAssertEqual(backend.syncRequests - requests, 2, "The unacknowledged patch must still be sent")
+        XCTAssertEqual(workspace.lastSynced, retry)
+        XCTAssertEqual(workspace.syncFailures, 0)
+    }
+
+    @MainActor
+    func testRetryAfterFromConflictDoesNotLeakIntoNextSyncTransportFailure() async throws {
+        let backend = GodRetryBackend()
+        GodRetryURLProtocol.handler = { backend.respond($0) }
+        let fixture = try GodRetryFixture()
+        defer { fixture.remove(); GodRetryURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        let instant = Date()
+        workspace.now = { instant }
+        workspace.store.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
+        var requests = 0
+        GodRetryURLProtocol.handler = { request in
+            guard request.url?.path == "/api/tokenbar/v1/sync" else { return backend.respond(request) }
+            requests += 1
+            if requests == 1 { return backend.respond(request) }
+            if requests == 2 { return (409, Data("{}".utf8), ["Retry-After": "900"]) }
+            throw URLError(.notConnectedToInternet)
+        }
+        await workspace.synchronize()
+        XCTAssertEqual(requests, 3)
+        XCTAssertEqual(try XCTUnwrap(workspace.syncRetryAt).timeIntervalSince(instant), 15, accuracy: 0.1)
+    }
+
+    @MainActor
     func testGodWakeNotificationsSynchronizeOnlyOnceAfterSleep() async throws {
         let backend = GodRetryBackend()
         GodRetryURLProtocol.handler = { backend.respond($0) }
@@ -229,6 +281,7 @@ private final class GodRetryFixture {
 private final class GodRetryBackend: @unchecked Sendable {
     private let lock = NSLock()
     var syncStatus = 200
+    var patchConflicts = 0
     var syncRequests = 0
     var syncReads = 0
     var sessionRequests = 0
@@ -269,6 +322,7 @@ private final class GodRetryBackend: @unchecked Sendable {
             if request.httpMethod != "PATCH" { syncReads += 1 }
             if syncStatus != 200 { return (syncStatus, Data("{}".utf8), retryAfter.map { ["Retry-After": $0] } ?? [:]) }
             if request.httpMethod == "PATCH" {
+                if patchConflicts > 0 { patchConflicts -= 1; return (409, Data("{}".utf8), [:]) }
                 var body = request.httpBody ?? Data()
                 if let stream = request.httpBodyStream {
                     stream.open(); defer { stream.close() }
@@ -290,16 +344,18 @@ private final class GodRetryBackend: @unchecked Sendable {
 }
 
 private final class GodRetryURLProtocol: URLProtocol {
-    static var handler: ((URLRequest) -> (Int, Data, [String: String]))?
+    static var handler: ((URLRequest) throws -> (Int, Data, [String: String]))?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         guard let handler = Self.handler else { client?.urlProtocol(self, didFailWithError: URLError(.cancelled)); return }
-        let (status, data, headers) = handler(request)
-        let fields = headers.merging(["Content-Type": "application/json"]) { old, _ in old }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: fields)!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
+        do {
+            let (status, data, headers) = try handler(request)
+            let fields = headers.merging(["Content-Type": "application/json"]) { old, _ in old }
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: fields)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
     override func stopLoading() {}
 }

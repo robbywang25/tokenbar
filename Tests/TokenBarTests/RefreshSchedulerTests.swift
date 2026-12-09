@@ -204,6 +204,131 @@ final class RefreshSchedulerTests: XCTestCase {
     }
 
     @MainActor
+    func testUnscheduledRequestDuringScheduledRefreshStillFetchesRecentAccounts() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]], gateFirst: true)
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        let running = Task { await scheduler.refresh(bypassBackoff: false, scheduled: true) }
+        await probe.waitUntilStarted()
+        for scheduled in [true, false, true] {
+            await scheduler.refresh(bypassBackoff: false, scheduled: scheduled)
+        }
+        await probe.release()
+        await running.value
+        let counts = await probe.counts()
+        XCTAssertEqual(counts["/a"], 2)
+    }
+
+    @MainActor
+    func testScheduledRequestDuringUnscheduledRefreshDoesNotRefetchRecentAccounts() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]], gateFirst: true)
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        let running = Task { await scheduler.refresh(bypassBackoff: false) }
+        await probe.waitUntilStarted()
+        await scheduler.refresh(bypassBackoff: false, scheduled: true)
+        await probe.release()
+        await running.value
+        let counts = await probe.counts()
+        XCTAssertEqual(counts["/a"], 1)
+    }
+
+    @MainActor
+    func testWakeDoesNotArmCatchUpPollBeforeImmediateRefreshFinishes() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        var instant = Date()
+        scheduler.now = { instant }
+        scheduler.start()
+        await scheduler.refresh()
+        scheduler.pauseForIdle()
+        instant = instant.addingTimeInterval(61)
+        var rounds = 0
+        store.beforeRefresh = {
+            rounds += 1
+            XCTAssertNil(scheduler.diagnosticsPollingState.nextPollIn)
+            scheduler.schedulePoll()
+            XCTAssertNil(scheduler.diagnosticsPollingState.nextPollIn)
+        }
+        await scheduler.resumeFromIdle()
+        XCTAssertEqual(rounds, 1)
+        XCTAssertGreaterThan(try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn), 9)
+    }
+
+    @MainActor
+    func testVisibilityRefreshWaitsToArmPollAndPopoverDefersCatchUpTimer() async throws {
+        for refreshIfNeeded in [true, false] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+            let store = fixture.store(probe)
+            defer { store.stop() }
+            let scheduler = store.refreshScheduler
+            var instant = Date()
+            scheduler.now = { instant }
+            scheduler.start()
+            await scheduler.refresh()
+            instant = instant.addingTimeInterval(61)
+            var rounds = 0
+            let finished = expectation(description: "visibility refresh finished")
+            store.beforeRefresh = {
+                rounds += 1
+                XCTAssertNil(scheduler.diagnosticsPollingState.nextPollIn)
+                finished.fulfill()
+            }
+            // No reading makes the visibility refresh necessary.
+            store.readings = [:]
+            scheduler.setVisibility(panel: true, refreshIfNeeded: refreshIfNeeded)
+            if !refreshIfNeeded {
+                XCTAssertGreaterThan(try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn), 9)
+                await scheduler.refresh()
+            }
+            await fulfillment(of: [finished], timeout: 2)
+            for _ in 0..<1000 where store.isRefreshing { await Task.yield() }
+            XCTAssertEqual(rounds, 1)
+        }
+    }
+
+    @MainActor
+    func testBackwardClockChangeMakesPollDueAndRebasesNextTimer() async throws {
+        for scheduleBeforeRefresh in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+            let store = fixture.store(probe)
+            defer { store.stop() }
+            let scheduler = store.refreshScheduler
+            var instant = Date().addingTimeInterval(7200)
+            scheduler.now = { instant }
+            scheduler.start()
+            await scheduler.refresh(bypassBackoff: false, scheduled: true)
+            instant = instant.addingTimeInterval(-7200)
+            if scheduleBeforeRefresh {
+                scheduler.schedulePoll()
+                XCTAssertLessThan(try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn), 1)
+            }
+            await scheduler.refresh(bypassBackoff: false, scheduled: true)
+            var counts = await probe.counts()
+            XCTAssertEqual(counts["/a"], 2)
+            XCTAssertGreaterThan(try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn), 9)
+            XCTAssertLessThan(try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn), 11)
+            await scheduler.refresh(bypassBackoff: false, scheduled: true)
+            counts = await probe.counts()
+            XCTAssertEqual(counts["/a"], 2)
+        }
+    }
+
+    @MainActor
     func testQueuedManualBypassSurvivesLaterTimerRequest() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

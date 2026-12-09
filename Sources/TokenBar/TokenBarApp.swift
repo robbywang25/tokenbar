@@ -38,7 +38,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     private let popover = NSPopover()
     private var standaloneWindow: NSWindow?
     private let standalonePanel = DashboardPanelState()
-    private let cloud = GodWorkspace()
+    private let cloud: GodWorkspace
     private var store: AppStore { cloud.store }
     private var observation: AnyCancellable?
     private let expiryNotice = ExpiryNoticeController()
@@ -48,6 +48,12 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     private var popoverPolicy = PopoverPolicy(signingInWithCode: false, fileExporterPresented: false)
     private var statusInteraction = StatusItemInteraction()
     private var installedStatusState: (segments: [MenuBarTitle.Segment], accessibilityTitle: String, toolTip: String)?
+
+    init(cloud: GodWorkspace? = nil, standaloneWindow: NSWindow? = nil) {
+        self.cloud = cloud ?? GodWorkspace()
+        self.standaloneWindow = standaloneWindow
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -190,6 +196,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             NSApp.activate(ignoringOtherApps: true)
             if existing.isMiniaturized { existing.deminiaturize(nil) }
             existing.makeKeyAndOrderFront(nil)
+            updateStandaloneVisibility()
             return
         }
         let screenFrame = statusItem.button?.window?.screen?.visibleFrame
@@ -199,7 +206,6 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         standalonePanel.section = section
         standalonePanel.expandedAccounts = panel.expandedAccounts
         standalonePanel.isVisible = true
-        store.refreshScheduler.setVisibility(window: true)
 
         let desiredSize: NSSize = section == .accounts
             ? NSSize(width: min(520, screenFrame.width - 40), height: min(720, screenFrame.height - 60))
@@ -212,6 +218,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             existing.setContentSize(desiredSize)
             NSApp.activate(ignoringOtherApps: true)
             existing.makeKeyAndOrderFront(nil)
+            updateStandaloneVisibility()
             return
         }
 
@@ -235,22 +242,35 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         standaloneWindow = window
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        updateStandaloneVisibility()
+    }
+
+    private func updateStandaloneVisibility(closing: Bool = false) {
+        guard let window = standaloneWindow else { return }
+        store.refreshScheduler.setVisibility(window: !StandaloneWindowPolicy.countdownsPaused(
+            isVisible: window.isVisible && !closing, isMiniaturized: window.isMiniaturized,
+            occlusionVisible: window.occlusionState.contains(.visible)))
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === standaloneWindow else { return }
+        updateStandaloneVisibility()
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
         guard (notification.object as? NSWindow) === standaloneWindow else { return }
-        store.refreshScheduler.setVisibility(window: false)
+        updateStandaloneVisibility()
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
         guard (notification.object as? NSWindow) === standaloneWindow else { return }
-        store.refreshScheduler.setVisibility(window: true)
+        updateStandaloneVisibility()
     }
 
     func windowWillClose(_ notification: Notification) {
         guard (notification.object as? NSWindow) === standaloneWindow else { return }
         standalonePanel.isVisible = false
-        store.refreshScheduler.setVisibility(window: false)
+        updateStandaloneVisibility(closing: true)
         panel.section = standalonePanel.section
         panel.expandedAccounts = standalonePanel.expandedAccounts
     }

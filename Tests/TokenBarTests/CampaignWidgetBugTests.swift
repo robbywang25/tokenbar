@@ -164,13 +164,19 @@ final class CampaignWidgetBugTests: XCTestCase {
         XCTAssertTrue(WidgetSnapshotPublisher.shouldPublish(next, previousDigests: baseline.digests,
             previousEarliestFreshUntil: baseline.earliestFreshUntil, at: next.generatedAt).publish)
     }
-    func testTimelineDropsRankingAndCardEntriesAtOrBeyondNextRead() {
+    func testTimelineKeepsRankingAndCardExpiryBeyondNextReadButDropsSupersededRefreshEntries() {
         let nextRead = now.addingTimeInterval(900)
         let row = TokenBarWidgetAccount(id: UUID(), email: nil, provider: "Codex", plan: nil, status: .connected,
             observedAt: now, freshUntil: now.addingTimeInterval(120), metrics: [], resetCards: 3,
             resetCardExpirations: [now.addingTimeInterval(300), nextRead, nextRead.addingTimeInterval(1)])
         let dates = TokenBarWidgetTimeline.dates(snapshot: TokenBarWidgetSnapshot(generatedAt: now, accounts: [row]), after: now, before: nextRead)
-        XCTAssertEqual(dates, [now, now.addingTimeInterval(120), now.addingTimeInterval(300)])
+        XCTAssertEqual(dates, [now, now.addingTimeInterval(120), now.addingTimeInterval(300), nextRead,
+            nextRead.addingTimeInterval(1), now.addingTimeInterval(3600)])
+        var longFresh = row
+        longFresh.freshUntil = nextRead.addingTimeInterval(100)
+        let extended = TokenBarWidgetTimeline.dates(snapshot: TokenBarWidgetSnapshot(generatedAt: now, accounts: [longFresh]), after: now, before: nextRead)
+        XCTAssertFalse(extended.contains(nextRead.addingTimeInterval(100)))
+        XCTAssertFalse(extended.contains(now.addingTimeInterval(60)))
     }
 
     func testTotalAccountCountRemainsCompatibleAndRejectsImpossibleCounts() throws {

@@ -12,7 +12,7 @@ public enum TokenBarWidgetTimeline {
         let ranking = snapshot.accounts.filter { $0.isWithinRankingGrace(at: now) }
             .compactMap(\.rankingExpiresAt).filter { $0 > now }
         let cardExpirations = snapshot.resetCardBoundaryDates(after: now)
-        return Set([now] + (freshness + urgency + ranking + cardExpirations).filter { $0 > now && $0 < nextRead }).sorted()
+        return Set([now] + freshness + urgency + ranking + cardExpirations).sorted()
     }
 }
 
