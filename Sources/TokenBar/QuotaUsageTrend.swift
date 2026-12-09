@@ -34,20 +34,23 @@ struct QuotaUsageTrend: Codable, Equatable {
     }
 
     static func parse(_ raw: Any?) -> Self? {
-        guard let value = raw as? [String: Any], value["metric"] as? String == "quota",
+        guard let value = raw as? NSDictionary, value["metric"] as? String == "quota",
               value["unit"] as? String == "percentage-points",
               let status = value["status"] as? String, ["ready", "stale", "collecting", "unavailable"].contains(status),
               let from = instant(value["from"]), let to = instant(value["to"]),
               let bucket = number(value["bucketSeconds"]),
               [(3_600.0, 300.0), (86_400, 3_600), (604_800, 21_600)].contains(where: { to.timeIntervalSince(from) == $0.0 && bucket == $0.1 }),
               let coverage = number(value["coverageSeconds"]), coverage >= 0, coverage <= to.timeIntervalSince(from),
-              let rows = value["balancePoints"] as? [[String: Any]], rows.count <= 512 else { return nil }
+              let rows = value["balancePoints"] as? NSArray, rows.count <= 512 else { return nil }
         var points: [QuotaBalancePoint] = []
-        for row in rows {
-            guard let at = instant(row["at"]), at >= from, at <= to,
+        points.reserveCapacity(rows.count)
+        let atKey = "at" as NSString, remainingKey = "remaining" as NSString, connectKey = "connect" as NSString
+        for rawRow in rows {
+            guard let row = rawRow as? NSDictionary,
+                  let at = instant(row[atKey]), at >= from, at <= to,
                   points.last.map({ at > $0.at }) ?? true,
-                  let remaining = number(row["remaining"]), (0...100).contains(remaining),
-                  let connectNumber = row["connect"] as? NSNumber,
+                  let remaining = number(row[remainingKey]), (0...100).contains(remaining),
+                  let connectNumber = row[connectKey] as? NSNumber,
                   CFGetTypeID(connectNumber) == CFBooleanGetTypeID() else { return nil }
             let connected = points.last.map { connectNumber.boolValue && remaining <= $0.remaining } ?? false
             points.append(QuotaBalancePoint(at: at, remaining: remaining, connect: connected))
@@ -76,8 +79,12 @@ struct QuotaUsageTrend: Codable, Equatable {
         // fixed grammar directly: constructing formatters for each of thousands
         // of history points blocks the native UI, and shared mutable formatters
         // would be unsafe when independent sources parse concurrently.
-        guard let text = raw as? String, (20...35).contains(text.utf8.count) else { return nil }
-        let bytes = Array(text.utf8)
+        guard var text = raw as? String else { return nil }
+        return text.withUTF8 { instant(bytes: $0) }
+    }
+
+    private static func instant(bytes: UnsafeBufferPointer<UInt8>) -> Date? {
+        guard (20...35).contains(bytes.count) else { return nil }
         guard bytes[4] == 45, bytes[7] == 45, bytes[10] == 84,
               bytes[13] == 58, bytes[16] == 58 else { return nil }
         func digits(_ start: Int, _ length: Int) -> Int? {
