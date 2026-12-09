@@ -200,7 +200,9 @@ final class NoticeCenter {
     }
 
     static func key(_ accountID: UUID, window: String?, cycle: Date, kind: NoticeKind, threshold: Int? = nil) -> String {
-        let value = accountID.uuidString + "/" + (window ?? "") + "@" + String(cycle.timeIntervalSince1970) + "|" + kind.rawValue + (threshold.map { "|" + String($0) } ?? "")
+        var value: String = accountID.uuidString + "/" + (window ?? "")
+        value += "@" + String(cycle.timeIntervalSince1970) + "|" + kind.rawValue
+        if let threshold { value += "|" + String(threshold) }
         return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
