@@ -340,6 +340,24 @@ final class RefreshSchedulerTests: XCTestCase {
     }
 
     @MainActor
+    func testSmallBackwardClockChangeDoesNotStretchNextPoll() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        var instant = Date()
+        scheduler.now = { instant }
+        scheduler.start()
+        await scheduler.refresh(bypassBackoff: false, scheduled: true)
+        instant = instant.addingTimeInterval(-30)
+        scheduler.schedulePoll()
+        let next = try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn)
+        XCTAssertLessThanOrEqual(next, store.refreshSeconds + 0.5)
+    }
+
+    @MainActor
     func testBackwardClockChangeMakesPollDueAndRebasesNextTimer() async throws {
         for scheduleBeforeRefresh in [false, true] {
             let fixture = try Fixture()

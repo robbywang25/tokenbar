@@ -370,7 +370,7 @@ final class RefreshScheduler {
     }
 
     private func rebaseFuturePoll(_ key: String, at date: Date, interval: TimeInterval) {
-        if let last = lastPolled[key], last.timeIntervalSince(date) > ObservationClock.futureTolerance {
+        if let last = lastPolled[key], last.timeIntervalSince(date) > 1 {
             lastPolled[key] = date.addingTimeInterval(-interval)
         }
     }
