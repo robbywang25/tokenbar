@@ -104,8 +104,8 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         observeStore(store)
         Task {
             if CommandLine.arguments.contains("--demo") { store.loadDemo() }
-            else if CommandLine.arguments.contains("--connect-local") { await store.connectLocalAccounts() }
-            else { await store.refresh() }
+            else if CommandLine.arguments.contains("--connect-local") { await store.accountRegistry.connectLocalAccounts() }
+            else { await store.refreshScheduler.refresh() }
             if CommandLine.arguments.contains("--show"), !popover.isShown { togglePopover() }
         }
     }
@@ -185,7 +185,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     @objc private func selectStatusPreset(_ sender: NSMenuItem) {
         guard let choice = sender.representedObject as? PresetMenuChoice,
               choice.generation == store.profileGeneration, !store.isStopped else { return }
-        store.selectMenuPreset(id: choice.id)
+        store.menuPresetsController.select(id: choice.id)
     }
 
     func openStandaloneWindow(section: DashboardSection) {
@@ -297,7 +297,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             let generation = store.profileGeneration
             Task {
                 guard store.profileGeneration == generation, !store.isStopped else { return }
-                await store.refresh()
+                await store.refreshScheduler.refresh()
             }
         }
     }
@@ -335,11 +335,11 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 
     private func showExpiryNoticeIfNeeded() {
-        guard !popover.isShown, standaloneWindow?.isVisible != true, !expiryNotice.isVisible, store.passiveNoticesAllowed,
+        guard !popover.isShown, standaloneWindow?.isVisible != true, !expiryNotice.isVisible, store.storeInsights.passiveNoticesAllowed,
               let button = statusItem?.button, let window = button.window,
               let screen = window.screen else { return }
         let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
-        if let notice = store.takeNextNotice() {
+        if let notice = store.storeInsights.takeNextNotice() {
             if let expiry = notice.expiry { expiryNotice.show(expiry, below: rect, on: screen) }
             else { expiryNotice.show(title: notice.title, message: notice.message, below: rect, on: screen) }
         }

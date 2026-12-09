@@ -54,7 +54,7 @@ final class GodRetryAfterTests: XCTestCase {
                 formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
                 backend.retryAfter = formatter.string(from: Date().addingTimeInterval(900))
             }
-            await store.refresh(bypassBackoff: true)
+            await store.refreshScheduler.refresh(bypassBackoff: true)
             let key = store.refreshScheduler.refreshSourceKey(source)
             let delay = try XCTUnwrap(store.refreshScheduler.backoff.remaining(key, at: store.now))
             XCTAssertGreaterThanOrEqual(delay, 898)
@@ -62,7 +62,7 @@ final class GodRetryAfterTests: XCTestCase {
             XCTAssertEqual(store.refreshScheduler.backoff.entries[key]?.failures, 1)
             XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(account)])
             let requests = backend.quotaRequests
-            await store.refresh(bypassBackoff: false)
+            await store.refreshScheduler.refresh(bypassBackoff: false)
             XCTAssertEqual(backend.quotaRequests, requests)
         }
     }
@@ -180,7 +180,7 @@ final class GodRetryAfterTests: XCTestCase {
         let workspace = fixture.workspace(startTimers: true)
         defer { workspace.stop() }
         await workspace.store.initialRestoreTask?.value
-        await workspace.store.refresh()
+        await workspace.store.refreshScheduler.refresh()
         XCTAssertNotNil(workspace.lastSynced)
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {

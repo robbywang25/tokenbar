@@ -298,7 +298,7 @@ struct ConnectView: View {
         isConnecting = true
         errorMessage = nil
         let before = Set(store.accounts.map(\.id))
-        await store.connectLocalAccounts()
+        await store.accountRegistry.connectLocalAccounts()
         guard store.profileGeneration == generation, !store.isStopped else { return }
         isConnecting = false
         let added = Set(store.accounts.map(\.id)).subtracting(before)

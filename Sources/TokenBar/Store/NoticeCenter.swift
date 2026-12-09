@@ -20,10 +20,7 @@ struct NoticePreferences: Codable, Equatable {
     }
 
     func isQuiet(at now: Date, timeZone: TimeZone) -> Bool {
-        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
-        let hour = calendar.component(.hour, from: now)
-        guard quietStart != quietEnd else { return false }
-        return quietStart < quietEnd ? hour >= quietStart && hour < quietEnd : hour >= quietStart || hour < quietEnd
+        QuotaInsightPreferences(quietStart: quietStart, quietEnd: quietEnd).isQuiet(at: now, timeZone: timeZone)
     }
 
     func allows(_ kind: NoticeKind) -> Bool {
@@ -143,7 +140,7 @@ final class NoticeCenter {
             let eventKind = NoticeKind(event.kind)
             candidates.append(Candidate(key: Self.key(for: event), cycle: cycle,
                 notice: MenuBarNotice(title: identity(account) + " · " + account.displayService,
-                    message: Self.message(event, reading: reading), kind: eventKind, expiry: nil)))
+                    message: event.message(windowLabel: reading.windows.first { $0.id == event.windowID }?.label ?? "额度"), kind: eventKind, expiry: nil)))
         }
         if preferences.useBeforeReset {
             for account in active {
@@ -227,15 +224,5 @@ final class NoticeCenter {
         receipts = migrated.map { Receipt(key: $0.key, retainUntil: $0.value) }.sorted { $0.key < $1.key }
         do { try persistence.save(receipts, to: Self.receiptFile) }
         catch { writeFailed = true; readFailed = true }
-    }
-
-    private static func message(_ event: QuotaInsightEvent, reading: AccountReading) -> String {
-        let label = reading.windows.first { $0.id == event.windowID }?.label ?? "额度"
-        switch event.kind {
-        case .low: return label + "剩余 " + (event.remaining?.formatted(.number.precision(.fractionLength(0...1))) ?? "—") + "%（低于 " + String(event.threshold ?? 0) + "%）"
-        case .reset: return label + "已确认进入新周期"
-        case .expiry: return "重置卡将于 " + (event.deadline?.formatted(date: .abbreviated, time: .shortened) ?? "未提供") + " 到期"
-        case .authentication: return "需要重新登录额度来源"
-        }
     }
 }

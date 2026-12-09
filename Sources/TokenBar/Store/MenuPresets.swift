@@ -152,7 +152,7 @@ final class MenuPresetsController {
         guard persist() else { install(previous); return }
         store.menuQuotaSelection = MenuPresetsSync.resolvedSelection(preset.selection, store: store)
         // Preserve unavailable selections; catalog availability only controls rendering.
-        store.rememberMenuChoices()
+        store.menuBarPresenter.rememberMenuChoices()
         store.publishWidgetSnapshot()
     }
 

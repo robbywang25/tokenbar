@@ -14,7 +14,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let selection = store.menuQuotaSelection
         let history = store.calendarModel().events.count
         try f.write([row("gemini-web", service: "Gemini Web")])
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         let updated = try XCTUnwrap(store.accounts.first)
         XCTAssertEqual(updated.id, original.id)
         XCTAssertEqual(updated.name, original.name)
@@ -22,7 +22,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         XCTAssertEqual(updated.menuAgentPrefix, "Gemini Web")
         XCTAssertEqual(store.menuQuotaSelection, selection)
         XCTAssertEqual(store.calendarModel().events.count, history)
-        let restored = f.store(); await restored.refresh()
+        let restored = f.store(); await restored.refreshScheduler.refresh()
         XCTAssertEqual(restored.accounts.first?.id, original.id)
         XCTAssertEqual(restored.accounts.first?.serviceLabel, "Gemini Web")
         XCTAssertEqual(restored.menuQuotaSelection, selection)
@@ -88,7 +88,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         legacy.sourceAccountID = "claude-1"; legacy.serviceLabel = "Claude Code"
         try JSONEncoder().encode([legacy]).write(to: f.state.appendingPathComponent("accounts.json"))
         let store = f.store()
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == legacy.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
         let selection = store.menuQuotaSelection
         var source = f.connection; source.id = UUID()
@@ -97,16 +97,16 @@ final class SnapshotDiscoveryTests: XCTestCase {
         XCTAssertEqual(store.accounts.first?.snapshotSourceID, source.id)
         let oldHistory = store.calendarModel().events.count
         try f.write([row("claude-2", email: "new@example.test"), row("claude-1")])
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accounts.map(\.sourceAccountID), ["claude-1", "claude-2"])
         XCTAssertEqual(store.menuQuotaSelection, selection)
         XCTAssertGreaterThan(store.calendarModel().events.count, oldHistory)
         let newAccount = try XCTUnwrap(store.accounts.last)
-        XCTAssertEqual(store.accountEmail(newAccount), "new@example.test")
+        XCTAssertEqual(store.accountRegistry.accountEmail(newAccount), "new@example.test")
         XCTAssertEqual(store.readings[newAccount.id]?.status, .connected)
         XCTAssertEqual(store.widgetSnapshot()?.accounts.count, 2)
         let restored = f.store()
-        await restored.refresh()
+        await restored.refreshScheduler.refresh()
         XCTAssertEqual(restored.accounts.map(\.id), store.accounts.map(\.id))
         XCTAssertEqual(restored.menuQuotaSelection, selection)
     }
@@ -120,19 +120,19 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let historyCount = store.calendarModel().events.count
         var broken = row("two"); broken["windows"] = [["id": "weekly", "remainingPercent": 900]]
         try f.write([row("one"), broken, row("three")])
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accounts.count, 3)
         XCTAssertEqual(store.readings[ids[0]]?.status, .connected)
         XCTAssertEqual(store.readings[ids[1]]?.reason, "invalid_data")
         XCTAssertTrue(store.readings[ids[1]]!.windows.isEmpty)
-        try f.write([row("one")]); await store.refresh()
+        try f.write([row("one")]); await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accounts.count, 3)
         XCTAssertEqual(store.readings[ids[1]]?.status, .unavailable)
         XCTAssertGreaterThanOrEqual(store.calendarModel().events.count, historyCount)
-        try Data("bad-json".utf8).write(to: f.snapshot); await store.refresh()
+        try Data("bad-json".utf8).write(to: f.snapshot); await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accounts.count, 3)
         XCTAssertEqual(store.readings[ids[0]]?.status, .unavailable)
-        try f.write([row("one"), row("two")]); await store.refresh()
+        try f.write([row("one"), row("two")]); await store.refreshScheduler.refresh()
         XCTAssertEqual(store.readings[ids[1]]?.status, .connected)
         XCTAssertEqual(store.accounts[1].id, ids[1])
     }
@@ -142,16 +142,16 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let f = try Fixture(); defer { f.remove() }
         try f.write([row("one"), row("two")])
         let store = f.store(); try await store.accountRegistry.connectSnapshotSource(f.connection)
-        store.remove(store.accounts[1]); await store.refresh()
+        store.accountRegistry.remove(store.accounts[1]); await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accounts.map(\.sourceAccountID), ["one"])
         let restored = f.store()
         try f.write([row("one"), row("two"), row("three")])
         restored.accountRegistry.setAccountDiscovery(f.connection.id, enabled: false)
-        await restored.refresh()
+        await restored.refreshScheduler.refresh()
         XCTAssertEqual(restored.accounts.map(\.sourceAccountID), ["one"])
         XCTAssertEqual(restored.readings[restored.accounts[0].id]?.status, .connected)
         restored.accountRegistry.setAccountDiscovery(f.connection.id, enabled: true)
-        await restored.refresh()
+        await restored.refreshScheduler.refresh()
         XCTAssertEqual(restored.accounts.map(\.sourceAccountID), ["one", "three"])
     }
 
@@ -162,7 +162,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let store = f.store(); try await store.accountRegistry.connectSnapshotSource(f.connection)
         XCTAssertTrue(store.accounts.isEmpty)
         XCTAssertEqual(store.snapshotSources.count, 1)
-        try f.write([row("pending")]); await store.refresh()
+        try f.write([row("pending")]); await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accounts.map(\.sourceAccountID), ["pending"])
     }
 
@@ -185,9 +185,9 @@ final class SnapshotDiscoveryTests: XCTestCase {
         value["displayOrder"] = ["version": 1, "providerKey": "google", "providerWeight": 50, "accountWeight": 10]
         try f.write([value])
         var config = f.connection; config.sourceAccountID = "gemini-web"; config.serviceLabel = "Gemini"
-        let store = f.store(); try await store.accountRegistry.connect(config); await store.refresh()
+        let store = f.store(); try await store.accountRegistry.connect(config); await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accounts.first?.displayOrder?.providerWeight, 50)
-        try Data("invalid-json".utf8).write(to: f.snapshot); await store.refresh()
+        try Data("invalid-json".utf8).write(to: f.snapshot); await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accounts.first?.displayOrder?.providerWeight, 50)
         XCTAssertEqual(f.store().accounts.first?.displayOrder?.providerWeight, 50)
     }
@@ -197,7 +197,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let f = try Fixture(); defer { f.remove() }
         try f.write([row("one"), row("two")])
         var config = f.connection; config.sourceAccountID = "one"
-        let store = f.store(); try await store.accountRegistry.connect(config); await store.refresh()
+        let store = f.store(); try await store.accountRegistry.connect(config); await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accounts.map(\.sourceAccountID), ["one"])
         XCTAssertTrue(store.snapshotSources.isEmpty)
     }
@@ -209,7 +209,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let store = f.store(); try await store.accountRegistry.connectSnapshotSource(f.connection)
         try await store.accountRegistry.connectSnapshotSource(other.connection)
         store.accountRegistry.disconnectSnapshotSource(f.connection.id)
-        let restored = f.store(); await restored.refresh()
+        let restored = f.store(); await restored.refreshScheduler.refresh()
         XCTAssertEqual(restored.snapshotSources.map(\.id), [other.connection.id])
         XCTAssertEqual(restored.accounts.map(\.sourceAccountID), ["two"])
         XCTAssertNil(store.errorMessage)
@@ -236,10 +236,10 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let store = f.store(client)
         try await store.accountRegistry.connectSnapshotSource(source)
         let before = counter.count
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(counter.count, before + 1)
         XCTAssertEqual(store.accounts.count, 2)
-        let restored = f.store(client); await restored.refresh()
+        let restored = f.store(client); await restored.refreshScheduler.refresh()
         XCTAssertEqual(restored.accounts.map(\.id), store.accounts.map(\.id))
         let saved = try String(contentsOf: f.state.appendingPathComponent("snapshot-sources.json"))
         XCTAssertFalse(saved.contains("fixture-secret"))
@@ -250,11 +250,11 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let f = try Fixture(); defer { f.remove() }
         try f.write([row("one")]); let store = f.store()
         try await store.accountRegistry.connectSnapshotSource(f.connection)
-        store.loadDemo(); await store.refresh(); store.exitDemo()
+        store.loadDemo(); await store.refreshScheduler.refresh(); store.exitDemo()
         XCTAssertEqual(store.accounts.map(\.sourceAccountID), ["one"])
         let file = f.state.appendingPathComponent("snapshot-sources.json")
         try Data("corrupted-settings".utf8).write(to: file)
-        let restored = f.store(); await restored.refresh()
+        let restored = f.store(); await restored.refreshScheduler.refresh()
         XCTAssertEqual(restored.accounts.count, 1)
         XCTAssertEqual(restored.readings[restored.accounts[0].id]?.status, .unavailable)
         XCTAssertEqual(try String(contentsOf: file), "corrupted-settings")
@@ -383,7 +383,7 @@ final class SnapshotDiscoveryTests: XCTestCase {
         var customPayload = payload
         customPayload["accounts"] = [web2, hiddenDots, agy2, web1, web3]
         try JSONSerialization.data(withJSONObject: customPayload).write(to: f.snapshot, options: .atomic)
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.orderedAccounts.first?.sourceAccountID, "gemini-web-2")
     }
 

@@ -32,7 +32,7 @@ final class StoreCloudSync {
             if !history.isEmpty {
                 var value: [String: SyncJSON] = ["kind": .string("history"), "accountID": .string(key), "events": try SyncJSON.encode(history)]
                 if let epoch = GodSyncProjection.epoch(reading) { value["epoch"] = .string(epoch) }
-                if let email = store.accountEmail(account) { value["emailDigest"] = .string(GodAuthentication.digest(email.lowercased())) }
+                if let email = store.accountRegistry.accountEmail(account) { value["emailDigest"] = .string(GodAuthentication.digest(email.lowercased())) }
                 records["h:" + key] = .object(value)
             }
         }
@@ -82,7 +82,7 @@ final class StoreCloudSync {
             if let old = value["emailDigest"]?.string, let email = AccountEmail.validated(reference?.email), old != GodAuthentication.digest(email.lowercased()) { continue }
             store.resetCalendarHistory.mergeSynced(incoming, account: account, reading: current, at: store.now)
         }
-        store.persistResetCalendarHistoryIfNeeded()
+        store.storePersistence.persistResetCalendarHistoryIfNeeded()
         guard switches else { store.menuPresetsController.completeInitialCloudApply(); store.publishWidgetSnapshot(); return }
         if let value = records["s:showsAgentPrefix"]?["value"]?.bool { store.menuBarPresenter.setShowsAgentPrefix(value) }
         if let value = records["s:expiryAlertsEnabled"]?["value"]?.bool { store.storeInsights.setExpiryAlertsEnabled(value) }
@@ -102,7 +102,7 @@ final class StoreCloudSync {
         }
         if updated != store.accounts {
             let reenables = zip(store.accounts, updated).filter { !$0.0.enabled && $0.1.enabled }.map { $0.1 }
-            try store.save(updated, name: "accounts.json")
+            try store.storePersistence.save(updated, name: "accounts.json")
             store.accounts = updated
             store.revision += 1
             if !reenables.isEmpty {
@@ -111,7 +111,7 @@ final class StoreCloudSync {
                     guard let store, store.profileGeneration == generation, !store.isStopped else { return }
                     await store.recoverOAuthCredentials(for: reenables)
                     guard store.profileGeneration == generation, !store.isStopped else { return }
-                    await store.refresh()
+                    await store.refreshScheduler.refresh()
                 }
             }
         }
@@ -121,15 +121,15 @@ final class StoreCloudSync {
                 if store.snapshotSources[index].id == store.godSourceID { store.snapshotSources[index].excludedAccountIDs = Set(ids.filter { $0.hasPrefix("god:") }.map { String($0.dropFirst(4)) }) }
                 if store.snapshotSources[index].id == store.syncedSourceID { store.snapshotSources[index].excludedAccountIDs = ids }
             }
-            try store.save(store.snapshotSources, name: "snapshot-sources.json")
-            for account in store.accounts where ids.contains(cloudKey(account)) { store.remove(account) }
+            try store.storePersistence.save(store.snapshotSources, name: "snapshot-sources.json")
+            for account in store.accounts where ids.contains(cloudKey(account)) { store.accountRegistry.remove(account) }
         }
         if let value = records["s:autoDiscoverGodAccounts"]?["value"]?.bool, let godSourceID = store.godSourceID { store.accountRegistry.setAccountDiscovery(godSourceID, enabled: value) }
         // Install saved references before pruning selections for removed accounts.
         if let value = records["s:menuPresets"]?["value"] { try MenuPresetsSync.apply(value, store: store) }
         if let choices = records["s:menuQuotaSelection"]?["value"]?.array {
             store.menuQuotaSelection = try MenuPresetsSync.decodeMenuSelection(choices, store: store)
-            store.rememberMenuChoices()
+            store.menuBarPresenter.rememberMenuChoices()
         }
         store.menuPresetsController.completeInitialCloudApply()
         store.publishWidgetSnapshot()
@@ -146,7 +146,7 @@ final class StoreCloudSync {
             store.accounts[index].cloudAccountID = key
             changed = true
         }
-        if changed { try store.save(store.accounts, name: "accounts.json") }
+        if changed { try store.storePersistence.save(store.accounts, name: "accounts.json") }
     }
     func importCloudCatalog(_ catalog: SnapshotCatalog, sourceID: UUID) throws {
         try store.storePersistence.requireWritableAccounts()
@@ -166,23 +166,23 @@ final class StoreCloudSync {
             return
         }
         store.revision += 1
-        guard store.reconcileSnapshotAccounts([sourceID: catalog]) else { throw PersistenceError.unavailable }
+        guard store.accountRegistry.reconcileSnapshotAccounts([sourceID: catalog]) else { throw PersistenceError.unavailable }
         let entries = Dictionary(catalog.entries.map { ($0.id, $0.reading) }, uniquingKeysWith: { _, last in last })
         for account in store.accounts where account.snapshotSourceID == sourceID && account.enabled {
             if let reading = entries[account.sourceAccountID] {
-                store.recordResetHistory(account: account, previous: store.readingCache[account.id]?.reading, next: reading)
+                store.storePersistence.recordResetHistory(account: account, previous: store.readingCache[account.id]?.reading, next: reading)
                 store.setReading(reading, for: account)
             }
         }
-        store.rememberAccountEmails(); store.rememberMenuReadings(); store.rememberMenuChoices()
+        store.accountRegistry.rememberAccountEmails(); store.menuBarPresenter.rememberMenuReadings(); store.menuBarPresenter.rememberMenuChoices()
         try persistImportedSnapshot()
         store.publishWidgetSnapshot()
     }
 
     private func persistImportedSnapshot() throws {
         // A matching in-memory snapshot may be a retry after a failed disk write.
-        let readingsSaved = store.persistReadings()
-        let historySaved = store.persistResetCalendarHistoryIfNeeded()
+        let readingsSaved = store.storePersistence.persistReadings()
+        let historySaved = store.storePersistence.persistResetCalendarHistoryIfNeeded()
         guard readingsSaved, historySaved else { throw PersistenceError.unavailable }
     }
 

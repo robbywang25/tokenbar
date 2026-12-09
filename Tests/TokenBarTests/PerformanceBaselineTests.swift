@@ -164,7 +164,7 @@ final class PerformanceBaselineTests: XCTestCase {
         let fixture = try Fixture(); defer { fixture.remove() }
         let store = fixture.store(); defer { store.stop() }
         store.readings = fixture.readings
-        store.rememberMenuReadings()
+        store.menuBarPresenter.rememberMenuReadings()
         store.menuQuotaSelection = Set(store.menuBarPresenter.availableMenuMetrics.map(\.id))
         store.now = fixture.now
         try await measure("dashboard_model_30") {
@@ -201,7 +201,7 @@ final class PerformanceBaselineTests: XCTestCase {
     func testWidgetProjectionAndPublish() async throws {
         let fixture = try Fixture(); defer { fixture.remove() }
         let store = fixture.store(); defer { store.stop() }
-        store.readings = fixture.readings; store.rememberMenuReadings(); store.now = fixture.now
+        store.readings = fixture.readings; store.menuBarPresenter.rememberMenuReadings(); store.now = fixture.now
         try await measure("widget_projection_30") {
             XCTAssertFalse(try XCTUnwrap(store.widgetSnapshot(at: fixture.now)).accounts.isEmpty)
         }
@@ -217,12 +217,12 @@ final class PerformanceBaselineTests: XCTestCase {
         let store = fixture.store(); defer { store.stop() }
         let publication = Publication(directory: fixture.widget)
         store.onWidgetSnapshotChange = { publication.submit($0) }
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.readings.count, 30)
         XCTAssertTrue(store.issues.isEmpty)
         let initialRequests = await fixture.probe.count
         try await measure("refresh_unchanged_30x512", root: fixture.root) {
-            await store.refresh(bypassBackoff: false)
+            await store.refreshScheduler.refresh(bypassBackoff: false)
             XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle.isEmpty)
             XCTAssertTrue(store.issues.isEmpty)
             XCTAssertNil(publication.error)
@@ -232,7 +232,7 @@ final class PerformanceBaselineTests: XCTestCase {
         print("PERF_REQUESTS name=refresh_unchanged requestsPerRound=30 measuredAndWarmupRequests=\(unchangedRequests)")
         try await measure("refresh_changed_30x512", root: fixture.root) {
             await fixture.probe.toggle()
-            await store.refresh(bypassBackoff: false)
+            await store.refreshScheduler.refresh(bypassBackoff: false)
             XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle.isEmpty)
             XCTAssertTrue(store.issues.isEmpty)
             XCTAssertNil(publication.error)
@@ -243,13 +243,13 @@ final class PerformanceBaselineTests: XCTestCase {
     func testHiddenHourModel() async throws {
         let fixture = try Fixture(); defer { fixture.remove() }
         let store = fixture.store(); defer { store.stop() }
-        store.readings = fixture.readings; store.rememberMenuReadings(); store.now = fixture.now
+        store.readings = fixture.readings; store.menuBarPresenter.rememberMenuReadings(); store.now = fixture.now
         let interval = store.refreshSeconds
         XCTAssertEqual(interval, 10)
         let rounds = Int(3_600 / interval)
         // No scheduler clock seam: model ideal 10s polls while awake, excluding startup and UserDefaults I/O.
         for advances in [false, true] {
-            store.readings = fixture.readings; store.rememberMenuReadings(); store.now = fixture.now
+            store.readings = fixture.readings; store.menuBarPresenter.rememberMenuReadings(); store.now = fixture.now
             var decision = WidgetSnapshotPublisher.shouldPublish(try XCTUnwrap(store.widgetSnapshot(at: fixture.now)),
                 previousDigests: nil, previousEarliestFreshUntil: nil, at: fixture.now)
             var widgetWrites = 0, widgetBytes = 0, readingBytes = 0
@@ -265,9 +265,9 @@ final class PerformanceBaselineTests: XCTestCase {
                         next.checkedAt = date; next.lastSuccessAt = date; next.sourceCollectedAt = date
                         return next
                     }
-                    store.rememberMenuReadings()
+                    store.menuBarPresenter.rememberMenuReadings()
                     if tick == 1 || tick == rounds {
-                        XCTAssertTrue(store.persistReadings())
+                        XCTAssertTrue(store.storePersistence.persistReadings())
                         let size = try Data(contentsOf: fixture.state.appendingPathComponent(ReadingCache.file.name)).count
                         if tick == 1 { readingBytes = size } else { XCTAssertEqual(size, readingBytes) }
                     }

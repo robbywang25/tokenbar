@@ -728,7 +728,7 @@ private struct DashboardLayoutFixture {
                 planName: crowded ? "Synthetic multi-model subscription" : nil)
             return (account.id, reading)
         })
-        store.rememberMenuChoices()
+        store.menuBarPresenter.rememberMenuChoices()
     }
 }
 

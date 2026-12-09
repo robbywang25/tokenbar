@@ -55,10 +55,10 @@ final class GodWorkspace: ObservableObject {
         epoch += 1; let run = epoch
         preparing = true
         defer { if run == epoch { preparing = false } }
-        let migration = user.quotaAccess ? try store.exportCloudRecords() : [:]
+        let migration = user.quotaAccess ? try store.storeCloudSync.exportCloudRecords() : [:]
         let bindings = store.accounts.map { account in
-            MigrationBinding(key: store.cloudKey(account), sourceAccountID: account.sourceAccountID,
-                email: store.accountEmail(account), epoch: store.readings[account.id]?.resetHistoryIdentity,
+            MigrationBinding(key: store.storeCloudSync.cloudKey(account), sourceAccountID: account.sourceAccountID,
+                email: store.accountRegistry.accountEmail(account), epoch: store.readings[account.id]?.resetHistoryIdentity,
                 registered: account.snapshotSourceID.map { authentication.connection?.migrationSourceIDs?.contains($0) == true } ?? false)
         }
         let identity = GodAuthentication.digest(configuration.apiURL + "\n" + user.id)
@@ -97,7 +97,7 @@ final class GodWorkspace: ObservableObject {
             }, onSavedStateChange: { [weak self] in self?.captureLocalEdits() }))
         guard epoch == run else { return }
         if !user.quotaAccess { quarantineQuotas() }
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         guard epoch == run else { return }
         // Only the authenticated quota owner may migrate this Mac's pre-login
         // records. Other God subjects always start from their own cloud profile.
@@ -215,7 +215,7 @@ final class GodWorkspace: ObservableObject {
             guard epoch == run, store.trendRange == range else { return nil }
             catalogMetadata = catalog.serverCatalog
             store.setCloudCatalog(catalog, sourceID: Self.godID)
-            store.setQuotaSourceAuthorization(Self.godID, allowed: true)
+            store.accountRegistry.setQuotaSourceAuthorization(Self.godID, allowed: true)
             var records: [String: SyncJSON] = [:]
             for entry in catalog.entries where entry.shouldDiscover {
                 let config = AccountConfig(provider: .snapshot, name: entry.serviceLabel, method: .snapshotFile,
@@ -224,7 +224,7 @@ final class GodWorkspace: ObservableObject {
             }
             canonicalAccounts = records
             if let source = store.snapshotSources.first(where: { $0.id == Self.godID }) {
-                try store.promoteSyncedGodAccounts(Set(records.keys.map { String($0.dropFirst(2)) }), source: source.connection)
+                try store.storeCloudSync.promoteSyncedGodAccounts(Set(records.keys.map { String($0.dropFirst(2)) }), source: source.connection)
             }
             return nil
         } catch is CancellationError { return .unavailable }
@@ -239,21 +239,21 @@ final class GodWorkspace: ObservableObject {
 
     private func quarantineQuotas() {
         canonicalAccounts = [:]
-        store.setQuotaSourceAuthorization(Self.godID, allowed: false)
+        store.accountRegistry.setQuotaSourceAuthorization(Self.godID, allowed: false)
         store.setCloudCatalog(nil, sourceID: Self.godID)
         syncMessage = "额度授权暂不可用，稍后刷新会重新验证。"
     }
 
     private func localRecords() throws -> [String: SyncJSON] {
-        var records = try store.exportCloudRecords()
+        var records = try store.storeCloudSync.exportCloudRecords()
         // Read-only replicas retain the originating device's identity guards;
         // they must not echo their local cache path-derived identity upstream.
         for account in store.accounts where account.snapshotSourceID == Self.sharedID {
-            let key = "a:" + store.cloudKey(account)
+            let key = "a:" + store.storeCloudSync.cloudKey(account)
             if let original = sharedAccounts[key] { records[key] = original }
         }
         for (key, value) in canonicalAccounts { records[key] = value }
-        records = store.preservingAccountSwitches(in: records, syncSwitches: syncSwitches)
+        records = store.storeCloudSync.preservingAccountSwitches(in: records, syncSwitches: syncSwitches)
         if !syncSwitches { records = records.filter { !$0.key.hasPrefix("s:") } }
         return records
     }
@@ -286,7 +286,7 @@ final class GodWorkspace: ObservableObject {
             // current local layout and drops unsent switch-only mutations.
             if enabled {
                 applying = true
-                try store.applyCloudRecords(journal.remote.records.filter { $0.key.hasPrefix("s:") || $0.key.hasPrefix("a:") }, switches: true)
+                try store.storeCloudSync.applyCloudRecords(journal.remote.records.filter { $0.key.hasPrefix("s:") || $0.key.hasPrefix("a:") }, switches: true)
                 applying = false
             }
             journal.baseline = try localRecords(); try persistJournal()
@@ -361,11 +361,11 @@ final class GodWorkspace: ObservableObject {
         defer { if epoch == run { applying = false } }
         let awaitingPresetSeed = store.menuPresetsController.isAwaitingSeed
         var cache: [SyncJSON] = []
-        let activeKeys = Set(canonicalAccounts.keys).union(store.accounts.filter { $0.snapshotSourceID != Self.sharedID }.map { "a:" + store.cloudKey($0) })
+        let activeKeys = Set(canonicalAccounts.keys).union(store.accounts.filter { $0.snapshotSourceID != Self.sharedID }.map { "a:" + store.storeCloudSync.cloudKey($0) })
         for (key, value) in records where key.hasPrefix("a:") {
             if value == .null {
                 sharedAccounts.removeValue(forKey: key)
-                for account in store.accounts where account.snapshotSourceID == Self.sharedID && "a:" + store.cloudKey(account) == key { store.remove(account) }
+                for account in store.accounts where account.snapshotSourceID == Self.sharedID && "a:" + store.storeCloudSync.cloudKey(account) == key { store.accountRegistry.remove(account) }
             } else { sharedAccounts[key] = value }
         }
         for (key, value) in sharedAccounts where !activeKeys.contains(key) {
@@ -374,11 +374,11 @@ final class GodWorkspace: ObservableObject {
         let snapshot = SyncJSON.object(["schemaVersion": .number(1), "accounts": .array(cache)])
         let data = try JSONEncoder().encode(snapshot)
         try store.feedCloudSnapshot(data, sourceID: Self.sharedID)
-        try store.applyCloudRecords(records, switches: syncSwitches)
+        try store.storeCloudSync.applyCloudRecords(records, switches: syncSwitches)
         if syncSwitches, awaitingPresetSeed, !store.menuPresetsController.isAwaitingSeed,
            records["s:menuPresets"] == nil {
             // Capture migration seeds before the sync baseline absorbs them.
-            journal.pending["s:menuPresets"] = try store.exportCloudRecords()["s:menuPresets"]
+            journal.pending["s:menuPresets"] = try store.storeCloudSync.exportCloudRecords()["s:menuPresets"]
         }
     }
 
@@ -404,7 +404,7 @@ final class GodWorkspace: ObservableObject {
             let run = epoch
             Task { [weak self] in
                 guard let self, self.epoch == run else { return }
-                await self.store.refresh()
+                await self.store.refreshScheduler.refresh()
             }
         }
     }

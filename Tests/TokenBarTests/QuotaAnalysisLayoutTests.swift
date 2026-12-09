@@ -19,10 +19,10 @@ final class QuotaAnalysisLayoutTests: XCTestCase {
         XCTAssertTrue(PopoverPolicy(signingInWithCode: authentication.isSigningIn && !(authentication.userCode ?? "").isEmpty, fileExporterPresented: false).dismissesOnFocusLoss)
         store.isPresentingFileExporter = true
         XCTAssertFalse(PopoverPolicy(signingInWithCode: authentication.isSigningIn && !(authentication.userCode ?? "").isEmpty, fileExporterPresented: store.isPresentingFileExporter).dismissesOnFocusLoss)
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertTrue(store.isPresentingFileExporter)
         XCTAssertFalse(PopoverPolicy(signingInWithCode: authentication.isSigningIn && !(authentication.userCode ?? "").isEmpty, fileExporterPresented: store.isPresentingFileExporter).dismissesOnFocusLoss)
-        XCTAssertFalse(try store.exportCloudRecords().keys.contains { $0.lowercased().contains("export") })
+        XCTAssertFalse(try store.storeCloudSync.exportCloudRecords().keys.contains { $0.lowercased().contains("export") })
         store.isPresentingFileExporter = false
         XCTAssertTrue(PopoverPolicy(signingInWithCode: authentication.isSigningIn && !(authentication.userCode ?? "").isEmpty, fileExporterPresented: store.isPresentingFileExporter).dismissesOnFocusLoss)
     }

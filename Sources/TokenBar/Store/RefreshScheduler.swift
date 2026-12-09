@@ -158,9 +158,9 @@ final class RefreshScheduler {
         let requestedRange = store.trendRange
         let generation = store.profileGeneration
         defer { if store.profileGeneration == generation { store.isRefreshing = false } }
-        store.rememberMenuReadings()
-        store.rememberAccountEmails()
-        store.rememberMenuChoices()
+        store.menuBarPresenter.rememberMenuReadings()
+        store.accountRegistry.rememberAccountEmails()
+        store.menuBarPresenter.rememberMenuChoices()
         store.isRefreshing = true
         let currentRevision = store.revision
         await store.beforeRefresh?()
@@ -243,7 +243,7 @@ final class RefreshScheduler {
         for source in store.snapshotSources where !sourceReadIsAuthorized(source.id) {
             catalogs.removeValue(forKey: source.id)
         }
-        store.reconcileSnapshotAccounts(catalogs)
+        store.accountRegistry.reconcileSnapshotAccounts(catalogs)
         let configs = store.accounts.filter { account in
             guard account.enabled, !historyOnly || account.provider == .snapshot else { return false }
             if let source = account.snapshotSourceID, skippedSources.contains(source) { return false }
@@ -321,7 +321,7 @@ final class RefreshScheduler {
                 if let identity = reading.identityKey, !identities.insert(identity).inserted {
                     reading = AccountReading(status: .notConfigured, checkedAt: Date(), lastSuccessAt: nil, detail: ProviderError.duplicate.message, reason: "duplicate")
                 }
-                store.recordResetHistory(account: config, previous: baseline[id], next: reading)
+                store.storePersistence.recordResetHistory(account: config, previous: baseline[id], next: reading)
                 store.setReading(reading, for: config)
                 if config.provider == .snapshot, let order = reading.displayOrder,
                    let index = store.accounts.firstIndex(where: { $0.id == id }), store.accounts[index].displayOrder != order {
@@ -330,15 +330,15 @@ final class RefreshScheduler {
                 }
             }
             if orderChanged {
-                do { try store.save(store.accounts, name: "accounts.json") }
+                do { try store.storePersistence.save(store.accounts, name: "accounts.json") }
                 catch { store.setIssue(.accountsWriteFailed, "账号排序暂未保存，下次刷新会重试。") }
             }
         }
-        if store.revision == currentRevision { store.lastRefresh = Date(); store.rememberMenuReadings(); store.rememberAccountEmails(); store.rememberMenuChoices(); store.persistReadings(); store.persistResetCalendarHistoryIfNeeded() }
+        if store.revision == currentRevision { store.lastRefresh = Date(); store.menuBarPresenter.rememberMenuReadings(); store.accountRegistry.rememberAccountEmails(); store.menuBarPresenter.rememberMenuChoices(); store.storePersistence.persistReadings(); store.storePersistence.persistResetCalendarHistoryIfNeeded() }
         guard store.revision == currentRevision, store.profileGeneration == generation else { return }
         store.now = Date()
         store.isRefreshing = false
-        if store.revision == currentRevision { store.updateInsights() }
+        if store.revision == currentRevision { store.storeInsights.updateInsights() }
         if store.revision == currentRevision { store.publishWidgetSnapshot() }
     }
     private func recordHealth(_ reading: AccountReading, account: AccountConfig, error: ProviderError? = nil) {

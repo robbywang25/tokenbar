@@ -175,8 +175,8 @@ final class AppStore: ObservableObject {
         refreshScheduler.stop()
         beforeRefresh = nil; beforeSourceRefresh = nil; onSavedStateChange = nil
         if !isDemo {
-            persistReadings()
-            persistResetCalendarHistoryIfNeeded()
+            storePersistence.persistReadings()
+            storePersistence.persistResetCalendarHistoryIfNeeded()
             storeInsights.persistInsights()
         }
         directory = profile.directory
@@ -247,7 +247,7 @@ final class AppStore: ObservableObject {
         let generation = profileGeneration
         Task { [weak self] in
             guard let self, self.profileGeneration == generation else { return }
-            await self.refresh(historyOnly: true)
+            await self.refreshScheduler.refresh(historyOnly: true)
         }
     }
 
@@ -385,7 +385,7 @@ final class AppStore: ObservableObject {
             grok.id: AccountReading(status: .connected, checkedAt: base, lastSuccessAt: base,
                 windows: [QuotaWindow(id: "week", label: "每周", remainingPercent: 94, resetsAt: base.addingTimeInterval(36000), startsAt: base.addingTimeInterval(-568800))], email: "builder@example.com")
         ]
-        rememberMenuChoices(persist: false)
+        menuBarPresenter.rememberMenuChoices(persist: false)
     }
 
     func exitDemo() {

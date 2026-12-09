@@ -47,9 +47,9 @@ final class StoreProfileSwitchTests: XCTestCase {
         let reading = AccountReading(status: .connected, checkedAt: Date(), lastSuccessAt: Date(),
             windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 42)])
         store.accounts = [account]
-        try store.save(store.accounts, name: "accounts.json")
+        try store.storePersistence.save(store.accounts, name: "accounts.json")
         store.setReading(reading, for: account)
-        store.rememberMenuReadings()
+        store.menuBarPresenter.rememberMenuReadings()
         store.menuBarPresenter.setShowsAgentPrefix(false)
         store.setCalendarTimeZone("UTC")
         store.setCalendarCodingOnly(true)
@@ -57,7 +57,7 @@ final class StoreProfileSwitchTests: XCTestCase {
         var notices = store.noticePreferences; notices.lowBalance = true; notices.useBeforeReset = false
         store.storeInsights.updateNoticePreferences(notices)
         let selection = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")
-        store.menuQuotaSelection = [selection]; store.rememberMenuChoices()
+        store.menuQuotaSelection = [selection]; store.menuBarPresenter.rememberMenuChoices()
         // The profile boundary also flushes readings which have not been persisted yet.
         var published = 0
         store.onWidgetSnapshotChange = { _ in published += 1 }
@@ -75,7 +75,7 @@ final class StoreProfileSwitchTests: XCTestCase {
             location: fixture.god.appendingPathComponent("independent.json").path)
         godAccount.enabled = false
         store.accounts = [godAccount]
-        try store.save(store.accounts, name: "accounts.json")
+        try store.storePersistence.save(store.accounts, name: "accounts.json")
         var godNotices = store.noticePreferences; godNotices.enabled = false
         store.storeInsights.updateNoticePreferences(godNotices)
         await store.switchProfile(to: fixture.localProfile)
@@ -158,13 +158,13 @@ final class StoreProfileSwitchTests: XCTestCase {
         store.beforeRefresh = {
             await withCheckedContinuation { continuation in firstResume = continuation; firstStarted.fulfill() }
         }
-        let first = Task { await store.refresh() }
+        let first = Task { await store.refreshScheduler.refresh() }
         await fulfillment(of: [firstStarted], timeout: 3)
         await store.switchProfile(to: fixture.godProfile)
         store.beforeRefresh = {
             await withCheckedContinuation { continuation in secondResume = continuation; secondStarted.fulfill() }
         }
-        let second = Task { await store.refresh() }
+        let second = Task { await store.refreshScheduler.refresh() }
         await fulfillment(of: [secondStarted], timeout: 3)
         firstResume?.resume()
         await first.value

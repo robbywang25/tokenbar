@@ -146,7 +146,7 @@ final class HistoryRangeTests: XCTestCase {
         let store = AppStore(directory: root, startTimers: false, defaults: defaults)
         var calls = 0
         store.beforeRefresh = { calls += 1; if calls == 1 { try? await Task.sleep(nanoseconds: 80_000_000) } }
-        let task = Task { await store.refresh() }
+        let task = Task { await store.refreshScheduler.refresh() }
         while !store.isRefreshing { await Task.yield() }
         store.setTrendRange(.day); store.setTrendRange(.hour)
         await task.value
@@ -154,7 +154,7 @@ final class HistoryRangeTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(calls, 2)
         XCTAssertEqual(store.trendRange, .hour)
         XCTAssertEqual(AppStore(directory: root, startTimers: false, defaults: defaults).trendRange, .hour)
-        XCTAssertFalse(try store.exportCloudRecords().keys.contains { $0.contains("trendRange") })
+        XCTAssertFalse(try store.storeCloudSync.exportCloudRecords().keys.contains { $0.contains("trendRange") })
     }
 }
 

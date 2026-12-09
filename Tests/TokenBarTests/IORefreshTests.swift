@@ -45,7 +45,7 @@ final class IORefreshTests: XCTestCase {
         defer { store.stop() }
         XCTAssertEqual(store.accounts, accounts)
         XCTAssertTrue(store.accountsReadFailed)
-        XCTAssertThrowsError(try store.save(accounts, name: "accounts.json"))
+        XCTAssertThrowsError(try store.storePersistence.save(accounts, name: "accounts.json"))
         XCTAssertEqual(try Data(contentsOf: url), bytes)
     }
 

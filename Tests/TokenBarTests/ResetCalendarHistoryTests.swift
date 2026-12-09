@@ -171,7 +171,7 @@ final class ResetCalendarHistoryTests: XCTestCase {
         try JSONEncoder().encode([f.account.id: cached]).write(to: f.state.appendingPathComponent("readings.json"))
         try f.publish(reset: Date().addingTimeInterval(3600))
         let store = f.store();XCTAssertEqual(store.calendarModel().events.filter { $0.status == .expired }.count, 1)
-        await store.refresh();XCTAssertEqual(store.calendarModel().events.count, 2)
+        await store.refreshScheduler.refresh();XCTAssertEqual(store.calendarModel().events.count, 2)
         let file = f.state.appendingPathComponent(ResetCalendarHistory.fileName)
         let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
         XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
@@ -180,7 +180,7 @@ final class ResetCalendarHistoryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), before)
         store.exitDemo();XCTAssertEqual(store.calendarModel().events.count, 2)
         let restored = f.store();XCTAssertEqual(restored.calendarModel().events.count, 2)
-        restored.remove(f.account);XCTAssertFalse(FileManager.default.fileExists(atPath: file.path));XCTAssertTrue(f.store().calendarModel().events.isEmpty)
+        restored.accountRegistry.remove(f.account);XCTAssertFalse(FileManager.default.fileExists(atPath: file.path));XCTAssertTrue(f.store().calendarModel().events.isEmpty)
     }
 
     @MainActor func testCorruptArchiveIsPreservedAndWriteFailuresRemainVisible() async throws {

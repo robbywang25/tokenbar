@@ -40,12 +40,12 @@ final class WidgetPublicationTests: XCTestCase {
         XCTAssertEqual(snapshots.count, 3)
 
         try write(percent: 42)
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(snapshots.count, 4, "A complete refresh publishes once, after applying all account results.")
         XCTAssertEqual(snapshots.last?.accounts.first?.metrics.first?.value, "42%")
         store.loadDemo()
         store.publishWidgetSnapshot()
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(snapshots.count, 4, "Demo must never replace the real shared state.")
         store.exitDemo()
         XCTAssertEqual(snapshots.count, 5)
@@ -53,11 +53,11 @@ final class WidgetPublicationTests: XCTestCase {
 
         // An unreadable source must publish its failure, not retain a current balance.
         try FileManager.default.removeItem(at: input)
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(snapshots.count, 6)
         XCTAssertFalse(try XCTUnwrap(snapshots.last?.accounts.first).isFresh(at: Date()))
         XCTAssertTrue(try XCTUnwrap(snapshots.last?.accounts.first).metrics.isEmpty)
-        store.remove(config)
+        store.accountRegistry.remove(config)
         XCTAssertEqual(snapshots.count, 7)
         XCTAssertTrue(try XCTUnwrap(snapshots.last).accounts.isEmpty)
     }

@@ -14,9 +14,9 @@ final class RefreshBoundaryTests: XCTestCase {
         defer { store.stop() }
         let independent = try fixture.independentFileAccount()
         store.accounts.append(independent)
-        let refresh = Task { await store.refresh() }
+        let refresh = Task { await store.refreshScheduler.refresh() }
         await gate.waitUntilStarted()
-        store.setQuotaSourceAuthorization(fixture.source.id, allowed: false)
+        store.accountRegistry.setQuotaSourceAuthorization(fixture.source.id, allowed: false)
         XCTAssertEqual(store.readings[fixture.account.id]?.status, .needsAuth)
         await gate.release()
         await refresh.value
@@ -37,10 +37,10 @@ final class RefreshBoundaryTests: XCTestCase {
         let gate = ReadGate(data: fixture.document)
         let store = fixture.store(client: ProviderClient(sshReader: { _ in await gate.read() }))
         defer { store.stop() }
-        let refresh = Task { await store.refresh() }
+        let refresh = Task { await store.refreshScheduler.refresh() }
         await gate.waitUntilStarted()
-        store.setQuotaSourceAuthorization(fixture.source.id, allowed: false)
-        store.setQuotaSourceAuthorization(fixture.source.id, allowed: true)
+        store.accountRegistry.setQuotaSourceAuthorization(fixture.source.id, allowed: false)
+        store.accountRegistry.setQuotaSourceAuthorization(fixture.source.id, allowed: true)
         await gate.release()
         await refresh.value
         XCTAssertEqual(store.readings[fixture.account.id]?.status, .needsAuth)
@@ -65,9 +65,9 @@ final class RefreshBoundaryTests: XCTestCase {
         var independent = fixture.account
         independent.id = UUID(); independent.snapshotSourceID = nil
         secondStore.accounts.append(independent)
-        let refresh = Task { await secondStore.refresh() }
+        let refresh = Task { await secondStore.refreshScheduler.refresh() }
         await gate.waitUntilStarted()
-        secondStore.setQuotaSourceAuthorization(fixture.source.id, allowed: false)
+        secondStore.accountRegistry.setQuotaSourceAuthorization(fixture.source.id, allowed: false)
         await gate.release()
         await refresh.value
         for account in secondStore.accounts where account.snapshotSourceID == fixture.source.id {
@@ -84,7 +84,7 @@ final class RefreshBoundaryTests: XCTestCase {
         defer { fixture.remove() }
         let gate = ReadGate(data: fixture.document)
         let store = fixture.store(client: ProviderClient(sshReader: { _ in await gate.read() }))
-        let refresh = Task { await store.refresh() }
+        let refresh = Task { await store.refreshScheduler.refresh() }
         await gate.waitUntilStarted()
         store.setTrendRange(.day)
         store.stop()
@@ -93,7 +93,7 @@ final class RefreshBoundaryTests: XCTestCase {
         // Allow a queued range task to run, then exercise a callback that had
         // already captured the retired profile before its timers were stopped.
         for _ in 0..<20 { await Task.yield() }
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         for _ in 0..<20 { await Task.yield() }
         XCTAssertNil(store.lastRefresh)
         XCTAssertNil(store.readings[fixture.account.id])

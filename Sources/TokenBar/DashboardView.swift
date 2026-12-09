@@ -175,7 +175,7 @@ private struct ProfileDashboardView: View {
                 Button("移除账号", role: .destructive) {
                     accountPendingRemoval = nil
                     guard store.profileGeneration == generation, !store.isStopped else { return }
-                    store.remove(account)
+                    store.accountRegistry.remove(account)
                 }
                 Button("改为关闭此账号") {
                     accountPendingRemoval = nil
@@ -269,7 +269,7 @@ private struct ProfileDashboardView: View {
                 ForEach(store.menuPresets) { preset in
                     Button {
                         guard store.profileGeneration == generation, !store.isStopped else { return }
-                        store.selectMenuPreset(id: preset.id)
+                        store.menuPresetsController.select(id: preset.id)
                     } label: {
                         if store.activeMenuPresetID == preset.id {
                             Label(preset.name, systemImage: "checkmark")
@@ -286,7 +286,7 @@ private struct ProfileDashboardView: View {
                     if store.menuPresetsController.isModified, let active = store.menuPresetsController.active {
                         Button("放弃未保存修改") {
                             guard store.profileGeneration == generation, !store.isStopped else { return }
-                            store.selectMenuPreset(id: active.id)
+                            store.menuPresetsController.select(id: active.id)
                         }
                     }
                     if let active = store.menuPresetsController.active {
@@ -506,7 +506,7 @@ private struct ProfileDashboardView: View {
             Button {
                 Task {
                     guard store.profileGeneration == generation, !store.isStopped else { return }
-                    await store.refresh()
+                    await store.refreshScheduler.refresh()
                 }
             } label: {
                 if store.isRefreshing {
@@ -959,7 +959,7 @@ private struct ProfileDashboardView: View {
     private func accountDetails(_ account: AccountConfig, reading: AccountReading, fresh: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Divider()
-            if let email = store.accountEmail(account) {
+            if let email = store.accountRegistry.accountEmail(account) {
                 Label(email, systemImage: "envelope")
                     .font(.caption).foregroundStyle(.secondary)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
