@@ -185,6 +185,13 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     func openStandaloneWindow(section: DashboardSection) {
         if popover.isShown { popover.close() }
         expiryNotice.dismissImmediately()
+        if let existing = standaloneWindow,
+           StandaloneWindowPolicy.reusesContent(isVisible: existing.isVisible, isMiniaturized: existing.isMiniaturized) {
+            NSApp.activate(ignoringOtherApps: true)
+            if existing.isMiniaturized { existing.deminiaturize(nil) }
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
         let screenFrame = statusItem.button?.window?.screen?.visibleFrame
             ?? NSScreen.main?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -199,7 +206,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
 
         if let existing = standaloneWindow {
             existing.contentViewController = NSHostingController(
-                rootView: StandaloneDashboardWindowRoot(cloud: cloud, panel: standalonePanel)
+                rootView: StandaloneDashboardWindowRoot(cloud: cloud, panel: standalonePanel, window: existing)
             )
             existing.setContentSize(desiredSize)
             NSApp.activate(ignoringOtherApps: true)
@@ -222,7 +229,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentViewController = NSHostingController(
-            rootView: StandaloneDashboardWindowRoot(cloud: cloud, panel: standalonePanel)
+            rootView: StandaloneDashboardWindowRoot(cloud: cloud, panel: standalonePanel, window: window)
         )
         standaloneWindow = window
         NSApp.activate(ignoringOtherApps: true)
@@ -317,6 +324,15 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
 private struct StandaloneDashboardWindowRoot: View {
     @ObservedObject var cloud: GodWorkspace
     @ObservedObject var panel: DashboardPanelState
+    let window: NSWindow
+    @State private var countdownsPaused = true
+
+    private func updateCountdowns() {
+        countdownsPaused = StandaloneWindowPolicy.countdownsPaused(
+            isVisible: window.isVisible, isMiniaturized: window.isMiniaturized,
+            occlusionVisible: window.occlusionState.contains(.visible)
+        )
+    }
 
     var body: some View {
         if panel.isVisible {
@@ -329,6 +345,13 @@ private struct StandaloneDashboardWindowRoot: View {
                     fillsWindow: true
                 )
                 .frame(width: geometry.size.width, height: geometry.size.height)
+            }
+            .environment(\.dashboardCountdownsPaused, countdownsPaused)
+            .onAppear { updateCountdowns() }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification, object: window)
+                .merge(with: NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification, object: window),
+                       NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification, object: window))) { _ in
+                updateCountdowns()
             }
         } else {
             Color.clear

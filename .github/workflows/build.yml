@@ -28,6 +28,8 @@ jobs:
           xcrun --sdk macosx --show-sdk-version
       - name: Test provider parsing and quota behavior
         run: swift test
+      - name: Test release verifier
+        run: python3 -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - name: Check WidgetKit extension source without signing credentials
         run: |
           SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
