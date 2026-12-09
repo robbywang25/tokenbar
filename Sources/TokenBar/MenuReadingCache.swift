@@ -30,10 +30,19 @@ struct MenuReadingCache: Codable, Equatable {
         return true
     }
 
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        var compact = reading
+        compact.windows.indices.forEach { compact.windows[$0].usageTrend = nil }
+        try container.encode(sourceSignature, forKey: .sourceSignature)
+        try container.encode(compact, forKey: .reading)
+    }
+
     init(account: AccountConfig, reading: AccountReading) {
         sourceSignature = AccountEmail.sourceSignature(account)
         self.reading = reading
         self.reading.windows = reading.visibleWindows.filter { $0.remainingPercent != nil }
+        self.reading.windows.indices.forEach { self.reading.windows[$0].usageTrend = nil }
         self.reading.resetHistory = nil
         self.reading.resetCards = []
         self.reading.resetCardsAvailable = nil

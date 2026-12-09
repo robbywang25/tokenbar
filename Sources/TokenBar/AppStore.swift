@@ -103,6 +103,7 @@ final class AppStore: ObservableObject {
     @Published var showsAgentPrefix = true
     // Installed by the application delegate, never by isolated data tests.
     var onWidgetSnapshotChange: ((TokenBarWidgetSnapshot) -> Void)?
+    var initialRestoreTask: Task<Void, Never>?
     var beforeRefresh: (() async -> Void)?
     var beforeSourceRefresh: ((UUID) async -> ProviderError?)?
     var onSavedStateChange: (() -> Void)?
@@ -174,6 +175,7 @@ final class AppStore: ObservableObject {
     // Logout must revoke access synchronously before its caller can use the store.
     func reloadProfile(_ profile: StoreProfile) {
         isSwitchingProfile = true
+        initialRestoreTask = nil
         profileGeneration += 1
         revision += 1
         refreshScheduler.stop()

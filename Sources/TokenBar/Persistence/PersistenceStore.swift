@@ -39,6 +39,7 @@ private struct EncodedPersistenceEnvelope<Value: Encodable>: Encodable {
 /// A failed read stays quarantined until a new store is created at relaunch.
 final class PersistenceStore {
     let directory: URL
+    private(set) var writeCounts: [String: Int] = [:]
     private var unreadable: Set<String> = []
     private var lastBytes: [String: Data] = [:]
 
@@ -142,6 +143,7 @@ final class PersistenceStore {
             guard closeResult == 0 else { throw PersistenceError.unavailable }
             guard renameat(directoryFD, temporary, directoryFD, name) == 0 else { throw PersistenceError.unavailable }
             lastBytes[name] = data
+            writeCounts[name, default: 0] += 1
             return true
         }
     }

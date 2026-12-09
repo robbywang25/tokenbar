@@ -123,6 +123,8 @@ final class GodAuthentication: ObservableObject {
     private let storage: GodSessionStorage
     private var loginTask: Task<Void, Never>?
     private var refreshTask: Task<GodToken, Error>?
+    var now: () -> Date = Date.init
+    private var discoveries: [String: (Discovery, Date)] = [:]
     private var generation = 0
     private var loginGeneration = 0
     /// Production opens the verification page in the preferred browser. Tests
@@ -382,6 +384,7 @@ final class GodAuthentication: ObservableObject {
     private struct Discovery { var device: URL; var token: URL; var revoke: URL }
     private func discover(_ config: GodConfiguration) async throws -> Discovery {
         guard GodIssuerPolicy.accepted.contains(config.issuer) else { throw GodError.invalidResponse }
+        if let cached = discoveries[config.issuer], now().timeIntervalSince(cached.1) < 3_600 { return cached.0 }
         let issuer = try GodHTTP.origin(config.issuer)
         let response = try await http.send(URLRequest(url: URL(string: config.issuer + "/.well-known/openid-configuration")!), limit: 131072)
         guard response.status == 200, let object = try JSONSerialization.jsonObject(with: response.data) as? [String: Any], object["issuer"] as? String == config.issuer,
@@ -391,7 +394,9 @@ final class GodAuthentication: ObservableObject {
             guard let value = object[key] as? String, let url = URL(string: value), GodHTTP.sameOrigin(url, issuer), url.query == nil, url.path == path else { throw GodError.invalidResponse }
             return url
         }
-        return try Discovery(device: endpoint("device_authorization_endpoint", "/api/oidc/device-authorization"), token: endpoint("token_endpoint", "/api/oidc/token"), revoke: endpoint("revocation_endpoint", "/api/oidc/revocation"))
+        let value = try Discovery(device: endpoint("device_authorization_endpoint", "/api/oidc/device-authorization"), token: endpoint("token_endpoint", "/api/oidc/token"), revoke: endpoint("revocation_endpoint", "/api/oidc/revocation"))
+        discoveries[config.issuer] = (value, now())
+        return value
     }
     private func post(_ url: URL, _ values: [String: String]) async throws -> GodHTTPResponse {
         var request = URLRequest(url: url); request.httpMethod = "POST"; request.httpBody = GodHTTP.form(values)

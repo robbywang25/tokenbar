@@ -40,7 +40,7 @@ struct ClaudeProvider: QuotaProvider {
     }
 
     private func usage(_ token: String) async throws -> Data {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0"
+        let version = ProviderClient.appVersion()
         return try await client.get("https://api.anthropic.com/api/oauth/usage", headers: ["Authorization": "Bearer \(token)", "anthropic-beta": "oauth-2025-04-20", "User-Agent": "TokenBar/\(version)"])
     }
 }
