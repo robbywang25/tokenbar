@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import TokenBarWidgetShared
 
 struct NoticePreferences: Codable, Equatable {
     var enabled = true
@@ -127,7 +128,7 @@ final class NoticeCenter {
         let active = accounts.filter(\.enabled)
         var candidates: [Candidate] = []
         for event in insightState.events where preferences.allows(NoticeKind(event.kind)) {
-            guard now.timeIntervalSince(event.createdAt) >= 0, now.timeIntervalSince(event.createdAt) <= 60,
+            guard now.timeIntervalSince(event.createdAt) >= -ObservationClock.futureTolerance, now.timeIntervalSince(event.createdAt) <= 60,
                   let account = active.first(where: { $0.id == event.accountID }), let reading = readings[account.id],
                   insightState.isActionable(event, account: account, reading: reading, preferences: insightPreferences, now: now) else { continue }
             let cycle = event.deadline ?? event.createdAt
@@ -193,11 +194,11 @@ final class NoticeCenter {
         // Unknown quota cycles share a stable sentinel. Login notices instead
         // use their episode time so a later login failure can be reported.
         let cycle = event.deadline ?? (event.kind == .low ? Date(timeIntervalSince1970: 0) : event.createdAt)
-        return key(event.accountID, window: event.windowID, cycle: cycle, kind: NoticeKind(event.kind))
+        return key(event.accountID, window: event.windowID, cycle: cycle, kind: NoticeKind(event.kind), threshold: event.kind == .low ? event.threshold : nil)
     }
 
-    static func key(_ accountID: UUID, window: String?, cycle: Date, kind: NoticeKind) -> String {
-        let value = accountID.uuidString + "/" + (window ?? "") + "@" + String(cycle.timeIntervalSince1970) + "|" + kind.rawValue
+    static func key(_ accountID: UUID, window: String?, cycle: Date, kind: NoticeKind, threshold: Int? = nil) -> String {
+        let value = accountID.uuidString + "/" + (window ?? "") + "@" + String(cycle.timeIntervalSince1970) + "|" + kind.rawValue + (threshold.map { "|" + String($0) } ?? "")
         return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 

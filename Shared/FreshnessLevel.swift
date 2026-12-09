@@ -1,11 +1,15 @@
 import Foundation
 
+public enum ObservationClock {
+    public static let futureTolerance: TimeInterval = 60
+}
+
 /// Display freshness is independent of transport health and ranking grace.
 public enum FreshnessLevel: String, Codable, Equatable, Sendable {
     case fresh, stale
 
     public static let maximumAge: TimeInterval = 120
-    public static let futureTolerance: TimeInterval = 60
+    public static let futureTolerance = ObservationClock.futureTolerance
 
     public static func deadline(observedAt: Date?, sourceObservedAt: Date? = nil,
                                 sourceTimeRequired: Bool = false, additionalObservations: [Date] = [],

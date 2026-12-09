@@ -27,6 +27,16 @@ final class QuotaUsageTrendTests: XCTestCase {
         return try ProviderClient.parseSnapshot(data, at: now)
     }
 
+    func testSlightlyFutureTrendStillForecastsAndCalculatesCyclePace() throws {
+        let trend = try XCTUnwrap(QuotaUsageTrend.parse(rawTrend()))
+        let w = window(trend: trend), r = reading([w])
+        let skewedNow = now.addingTimeInterval(-60)
+        XCTAssertNotNil(trend.analysis(window: w, reading: r, now: skewedNow).forecast)
+        XCTAssertNotNil(QuotaUsageAnalysis.cyclePace(window: w, reading: r, now: skewedNow))
+        XCTAssertNil(trend.analysis(window: w, reading: r, now: now.addingTimeInterval(-61)).forecast)
+        XCTAssertNil(QuotaUsageAnalysis.cyclePace(window: w, reading: r, now: now.addingTimeInterval(-61)))
+    }
+
     func testIndependentWindowHistoryNeverBorrowsSiblingOrLegacyTrend() throws {
         let parsed = try snapshot(trends: [rawTrend(), NSNull()])
         XCTAssertEqual(parsed.windows[0].usageTrend?.balancePoints.last?.remaining, 75)

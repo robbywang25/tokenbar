@@ -49,11 +49,15 @@ public struct TokenBarWidgetSnapshot: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var generatedAt: Date
     public var accounts: [TokenBarWidgetAccount]
+    public var totalAccountCount: Int?
 
-    public init(schemaVersion: Int = 1, generatedAt: Date, accounts: [TokenBarWidgetAccount]) {
+    public var accountCount: Int { totalAccountCount ?? accounts.filter(\.isEligibleForWidget).count }
+
+    public init(schemaVersion: Int = 1, generatedAt: Date, accounts: [TokenBarWidgetAccount], totalAccountCount: Int? = nil) {
         self.schemaVersion = schemaVersion
         self.generatedAt = generatedAt
         self.accounts = accounts
+        self.totalAccountCount = totalAccountCount
     }
 
     public func rankedAccounts(at now: Date) -> [TokenBarWidgetAccount] {
@@ -172,7 +176,7 @@ public struct TokenBarWidgetAccount: Codable, Equatable, Identifiable, Sendable 
 
     public func isWithinRankingGrace(at now: Date) -> Bool {
         guard let anchor = rankingAnchor, let expiry = rankingExpiresAt,
-              now.timeIntervalSince1970.isFinite, anchor <= now.addingTimeInterval(60) else { return false }
+              now.timeIntervalSince1970.isFinite, anchor <= now.addingTimeInterval(ObservationClock.futureTolerance) else { return false }
         return now < expiry
     }
 
@@ -180,7 +184,7 @@ public struct TokenBarWidgetAccount: Codable, Equatable, Identifiable, Sendable 
     /// observations follow them; observations at least an hour old go last.
     public func rankingTier(at now: Date) -> Int {
         guard let anchor = rankingAnchor, let expiry = rankingExpiresAt,
-              now.timeIntervalSince1970.isFinite, anchor <= now.addingTimeInterval(60) else { return 1 }
+              now.timeIntervalSince1970.isFinite, anchor <= now.addingTimeInterval(ObservationClock.futureTolerance) else { return 1 }
         return now < expiry ? 0 : 2
     }
 
@@ -194,7 +198,7 @@ public struct TokenBarWidgetAccount: Codable, Equatable, Identifiable, Sendable 
 
     /// Keep reset cards independent and reserve the second visual slot for points.
     /// Old snapshots may still contain a reset-cards metric; do not repeat it.
-    public func displayMetrics(limit: Int = 2) -> [TokenBarWidgetMetric] {
+    public func displayMetrics(limit: Int = TokenBarWidgetConstants.maximumMetrics) -> [TokenBarWidgetMetric] {
         let visible = metrics.filter { $0.id != "reset-cards" }
         guard limit > 0 else { return [] }
         guard limit > 1, let credits = visible.first(where: { $0.id == "credits" }),
@@ -262,7 +266,8 @@ public enum TokenBarWidgetSnapshotError: Error, Equatable {
 public extension TokenBarWidgetSnapshot {
     func validate() throws {
         guard schemaVersion == 1, Self.validDate(generatedAt), accounts.count <= TokenBarWidgetConstants.maximumAccounts,
-              Set(accounts.map(\.id)).count == accounts.count else { throw TokenBarWidgetSnapshotError.invalidSnapshot }
+              Set(accounts.map(\.id)).count == accounts.count,
+              totalAccountCount.map({ $0 >= accounts.count && $0 <= 1000 }) ?? true else { throw TokenBarWidgetSnapshotError.invalidSnapshot }
         for account in accounts {
             guard Self.safeText(account.provider, maximum: 16),
                   account.plan.map({ Self.safeText($0, maximum: 80) }) ?? true,
@@ -293,7 +298,7 @@ public extension TokenBarWidgetSnapshot {
             let rankingAnchor = account.rankingObservedAtPresent == true ? account.rankingObservedAt : account.rankingObservedAt ?? account.observedAt
             if let ranking = rankingAnchor {
                 guard let observed = account.observedAt, ranking <= observed,
-                      ranking <= generatedAt.addingTimeInterval(60) else { throw TokenBarWidgetSnapshotError.invalidSnapshot }
+                      ranking <= generatedAt.addingTimeInterval(ObservationClock.futureTolerance) else { throw TokenBarWidgetSnapshotError.invalidSnapshot }
                 if let until = account.freshUntil, until > ranking.addingTimeInterval(FreshnessLevel.maximumAge) {
                     throw TokenBarWidgetSnapshotError.invalidSnapshot
                 }

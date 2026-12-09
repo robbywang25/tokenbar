@@ -1,4 +1,5 @@
 import Foundation
+import TokenBarWidgetShared
 import CryptoKit
 
 enum ResetCalendarInstant {
@@ -31,10 +32,16 @@ struct ResetCalendarHistory: Codable, Equatable {
         var archived: [QuotaResetRecord] = []
         var quarantined: [QuarantinedHistory]? = nil
 
+        mutating func updateIdentity(from reading: AccountReading) {
+            if let identity = reading.identityKey, !identity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { identityKey = identity }
+            if let email = ResetCalendarHistory.emailDigest(reading.email) { verifiedEmailDigest = email }
+            if let epoch = reading.resetHistoryIdentity, !epoch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { sourceHistoryIdentity = epoch }
+        }
+
         func conflicts(with reading: AccountReading) -> Bool {
-            if let identityKey, let current = reading.identityKey, AccountIdentity.conflicts(identityKey, current) { return true }
+            if let identityKey, let current = reading.identityKey, !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, AccountIdentity.conflicts(identityKey, current) { return true }
             if let verifiedEmailDigest, let current = ResetCalendarHistory.emailDigest(reading.email), verifiedEmailDigest != current { return true }
-            if let sourceHistoryIdentity, let current = reading.resetHistoryIdentity, sourceHistoryIdentity != current { return true }
+            if let sourceHistoryIdentity, let current = reading.resetHistoryIdentity, !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, sourceHistoryIdentity != current { return true }
             return false
         }
     }
@@ -84,11 +91,7 @@ struct ResetCalendarHistory: Codable, Equatable {
         let signature = AccountEmail.sourceSignature(account)
         var value = accounts[account.id] ?? AccountHistory(sourceSignature: signature)
         if value.sourceSignature != signature || reading.map(value.conflicts) == true { value = Self.quarantining(value, signature: signature) }
-        if let reading {
-            value.identityKey = reading.identityKey
-            value.verifiedEmailDigest = Self.emailDigest(reading.email)
-            value.sourceHistoryIdentity = reading.resetHistoryIdentity
-        }
+        if let reading { value.updateIdentity(from: reading) }
         value.archived = Self.normalized(value.archived + records.filter { $0.resetsAt <= now })
         accounts[account.id] = value
     }
@@ -148,9 +151,7 @@ struct ResetCalendarHistory: Codable, Equatable {
         } else {
             archiveElapsedPending(at: now, in: &state)
         }
-        if let identity = next.identityKey { state.identityKey = identity }
-        if let email = Self.emailDigest(next.email) { state.verifiedEmailDigest = email }
-        if let epoch = next.resetHistoryIdentity { state.sourceHistoryIdentity = epoch }
+        state.updateIdentity(from: next)
         state.pending = Self.normalized(state.pending)
         state.archived = Self.normalized(state.archived)
         if state.pending.isEmpty && state.archived.isEmpty && state.quarantined == nil { accounts.removeValue(forKey: account.id) }
@@ -164,10 +165,10 @@ struct ResetCalendarHistory: Codable, Equatable {
 
     private static func observationTime(_ reading: AccountReading, at now: Date) -> Date? {
         guard [.connected, .stale].contains(reading.status),
-              let success = reading.lastSuccessAt, ResetCalendarInstant.isValid(success), success <= now,
+              let success = reading.lastSuccessAt, ResetCalendarInstant.isValid(success), success <= now.addingTimeInterval(ObservationClock.futureTolerance),
               reading.visibleWindows.contains(where: { QuotaResetRecord(window: $0) != nil }) else { return nil }
         if reading.sourceCollectedAtPresent == true || reading.sourceCollectedAt != nil {
-            guard let source = reading.sourceCollectedAt, ResetCalendarInstant.isValid(source), source <= now else { return nil }
+            guard let source = reading.sourceCollectedAt, ResetCalendarInstant.isValid(source), source <= now.addingTimeInterval(ObservationClock.futureTolerance) else { return nil }
             return min(source, success)
         }
         return success

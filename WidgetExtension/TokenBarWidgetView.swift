@@ -45,15 +45,15 @@ struct TokenBarWidgetView: View {
         HStack {
             Text("TokenBar").font(.system(size: 10, weight: .semibold, design: .rounded))
             Spacer(minLength: 4)
-            if entry.snapshot.accounts.count > accounts.count {
-                Text("另 \(entry.snapshot.accounts.count - accounts.count) 个")
+            if entry.snapshot.accountCount > accounts.count {
+                Text("另 \(entry.snapshot.accountCount - accounts.count) 个")
                     .font(.system(size: 9)).foregroundStyle(.secondary)
             }
         }
     }
 
     private func smallAccount(_ account: TokenBarWidgetAccount) -> some View {
-        let metrics = account.displayMetrics()
+        let metrics = account.displayMetrics(limit: family == .systemLarge ? 3 : 2)
         return VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 4) {
                 Text("TokenBar").font(.system(size: 10, weight: .semibold, design: .rounded))
@@ -113,7 +113,7 @@ struct TokenBarWidgetView: View {
     }
 
     private func accountRow(_ account: TokenBarWidgetAccount, compact: Bool) -> some View {
-        let metrics = account.displayMetrics()
+        let metrics = account.displayMetrics(limit: family == .systemLarge ? 3 : 2)
         return VStack(alignment: .leading, spacing: 1) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -142,7 +142,7 @@ struct TokenBarWidgetView: View {
                                     resetTime(metric, account: account, fontSize: 8, compact: true)
                                 }
                             }
-                            .frame(width: 78, alignment: .trailing)
+                            .frame(width: metrics.count > 2 ? 62 : 78, alignment: .trailing)
                         }
                     }
                 }
@@ -299,7 +299,7 @@ struct TokenBarWidgetView: View {
     }
 
     private func accessibilitySummary(_ account: TokenBarWidgetAccount) -> String {
-        let metrics = account.displayMetrics().map { metric in
+        let metrics = account.displayMetrics(limit: family == .systemLarge ? 3 : 2).map { metric in
             let value = account.displayValue(metric, at: entry.date)
             let reset = metric.id == "credits" ? "" : "，" + resetAccessibility(metric, account: account)
             return metric.label + "，" + value + reset

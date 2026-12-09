@@ -1,4 +1,5 @@
 import Foundation
+import TokenBarWidgetShared
 import CryptoKit
 
 enum QuotaAccountFilter: String, Codable, CaseIterable {
@@ -116,7 +117,7 @@ struct QuotaInsightState: Codable, Equatable {
 
     mutating func update(accounts: [AccountConfig], readings: [UUID: AccountReading], preferences: QuotaInsightPreferences, now: Date) {
         let cutoff = now.addingTimeInterval(-45 * 86_400)
-        seen = seen.filter { $0.value >= cutoff && $0.value <= now.addingTimeInterval(60) }
+        seen = seen.filter { $0.value >= cutoff && $0.value <= now.addingTimeInterval(ObservationClock.futureTolerance) }
         let configuredIDs = Set(accounts.map(\.id))
         let disabledPrefixes = accounts.filter { !$0.enabled }.map { $0.id.uuidString + "/" }
         identities = identities.filter { configuredIDs.contains($0.key) }
@@ -139,7 +140,7 @@ struct QuotaInsightState: Codable, Equatable {
             }
             let authStatus: ReadingStatus = reading.status == .needsAuth ? .needsAuth : reading.isFresh(at: now) ? .connected : oldAuth?.identity == who && oldAuth?.status == .needsAuth ? .needsAuth : reading.status
             next[authKey] = Observation(identity: who, status: authStatus)
-            guard reading.isFresh(at: now), let observed = reading.lastSuccessAt, observed <= now else {
+            guard reading.isFresh(at: now), let observed = reading.lastSuccessAt, observed <= now.addingTimeInterval(ObservationClock.futureTolerance) else {
                 for (key, value) in previous where key.hasPrefix(account.id.uuidString + "/") && key != authKey && value.identity == who && next.count < 2048 { next[key] = value }
                 continue
             }
@@ -163,8 +164,11 @@ struct QuotaInsightState: Codable, Equatable {
                     else if remaining <= Double(threshold) && seen[id] == nil { crossed.append((threshold, id)) }
                 }
                 if let severe = crossed.min(by: { $0.0 < $1.0 }) {
-                    events.append(QuotaInsightEvent(id: Self.digest(severe.1 + "|" + String(now.timeIntervalSince1970)), accountID: account.id, identity: who, windowID: window.id,
-                        kind: .low, createdAt: now, remaining: remaining, threshold: severe.0, deadline: reset))
+                    let eventID = Self.digest(severe.1 + "|" + String(now.timeIntervalSince1970))
+                    if !events.contains(where: { $0.id == eventID }) {
+                        events.append(QuotaInsightEvent(id: eventID, accountID: account.id, identity: who, windowID: window.id,
+                            kind: .low, createdAt: now, remaining: remaining, threshold: severe.0, deadline: reset))
+                    }
                     for (_, id) in crossed { seen[id] = now }
                 }
                 if next.count < 2048 { next[key] = Observation(identity: who, status: .connected, resetAt: reset, cycleAt: cycle) }

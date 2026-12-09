@@ -54,12 +54,12 @@ final class WidgetQuotaProgressTests: XCTestCase {
             .init(id: "short", label: "5 小时", value: "63%", remainingPercent: 63),
             .init(id: "weekly", label: "每周", value: "12%", remainingPercent: 12)
         ]
-        let meters = row.displayMetrics().compactMap { TokenBarWidgetQuotaProgress(metric: $0, account: row, at: now) }
+        let meters = row.displayMetrics(limit: 2).compactMap { TokenBarWidgetQuotaProgress(metric: $0, account: row, at: now) }
         XCTAssertEqual(meters.map(\.remainingPercent), [63, 12])
         XCTAssertEqual(meters.map(\.tone), [.healthy, .low])
         row.metrics.append(.init(id: "credits", label: "剩余点数", value: "100 点", remainingPercent: nil))
-        XCTAssertEqual(row.displayMetrics().map(\.id), ["short", "credits"])
-        XCTAssertEqual(row.displayMetrics().compactMap { TokenBarWidgetQuotaProgress(metric: $0, account: row, at: now) }.count, 1)
+        XCTAssertEqual(row.displayMetrics(limit: 2).map(\.id), ["short", "credits"])
+        XCTAssertEqual(row.displayMetrics(limit: 2).compactMap { TokenBarWidgetQuotaProgress(metric: $0, account: row, at: now) }.count, 1)
     }
 
     private func account() -> TokenBarWidgetAccount {
