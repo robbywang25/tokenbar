@@ -397,7 +397,7 @@ final class GrokBillingReader: @unchecked Sendable {
                 process.terminationHandler = { [weak self] _ in self?.finish(.failure(ProviderError.unavailable)) }
                 do {
                     try process.run()
-                    let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0"
+                    let version = ProviderClient.appVersion()
                     send(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientCapabilities": [:], "clientInfo": ["name": "TokenBar", "version": version]]])
                     DispatchQueue.global().asyncAfter(deadline: .now() + 20) { [weak self] in self?.finish(.failure(ProviderError.unavailable)) }
                 } catch { finish(.failure(ProviderError.unavailable)) }

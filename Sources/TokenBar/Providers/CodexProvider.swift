@@ -26,13 +26,16 @@ struct CodexProvider: QuotaProvider {
         reading.identityKey = stableID.map { AccountIdentity.verifiedKey(provider: "codex", accountID: $0) }
             ?? AccountIdentity.locationKey(provider: "codex", location: location.identityLocation)
         // Optional card metadata must not discard a valid quota response.
-        if reading.resetCardsAvailable != nil,
+        let cardKey = reading.identityKey ?? location.identityLocation
+        if let available = reading.resetCardsAvailable,
+           await client.codexCardDetails.shouldFetch(cardKey, available: available, at: client.now()),
            let details = try? await client.get("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", headers: headers(auth, token: token)),
            let detailObject = try? ProviderClient.object(details),
            let count = ProviderClient.nonnegativeInteger(detailObject["available_count"]),
            let cards = detailObject["credits"] as? [[String: Any]] {
             reading.resetCardsAvailable = count
             reading.resetCards = ProviderClient.cards(cards)
+            await client.codexCardDetails.record(cardKey, at: client.now())
         }
         return reading
     }
@@ -99,4 +102,12 @@ extension ProviderClient {
         return nil
     }
 
+}
+
+actor CodexCardDetails {
+    private var checked: [String: Date] = [:]
+    func shouldFetch(_ key: String, available: Int, at now: Date) -> Bool {
+        available > 0 || checked[key].map { now.timeIntervalSince($0) >= 300 } == true
+    }
+    func record(_ key: String, at now: Date) { checked[key] = now }
 }

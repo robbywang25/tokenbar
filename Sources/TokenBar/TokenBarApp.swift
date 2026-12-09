@@ -192,6 +192,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         standalonePanel.section = section
         standalonePanel.expandedAccounts = panel.expandedAccounts
         standalonePanel.isVisible = true
+        store.refreshScheduler.setVisibility(window: true)
 
         let desiredSize: NSSize = section == .accounts
             ? NSSize(width: min(520, screenFrame.width - 40), height: min(720, screenFrame.height - 60))
@@ -229,9 +230,20 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         window.makeKeyAndOrderFront(nil)
     }
 
+    func windowDidMiniaturize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === standaloneWindow else { return }
+        store.refreshScheduler.setVisibility(window: false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === standaloneWindow else { return }
+        store.refreshScheduler.setVisibility(window: true)
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard (notification.object as? NSWindow) === standaloneWindow else { return }
         standalonePanel.isVisible = false
+        store.refreshScheduler.setVisibility(window: false)
         panel.section = standalonePanel.section
         panel.expandedAccounts = standalonePanel.expandedAccounts
     }
@@ -246,6 +258,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             updateAvailableScreenSize()
             NSApp.activate(ignoringOtherApps: true)
             panel.isVisible = true
+            store.refreshScheduler.setVisibility(panel: true, refreshIfNeeded: false)
             setPopoverSize(panel.section.panelSize(available: panel.availableScreenSize))
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if let window = popover.contentViewController?.view.window {
@@ -285,6 +298,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         // Unmount the dashboard once the close animation finishes; the hidden
         // hosting view would otherwise keep rendering every second.
         panel.isVisible = false
+        store.refreshScheduler.setVisibility(panel: false)
         showExpiryNoticeIfNeeded()
     }
 

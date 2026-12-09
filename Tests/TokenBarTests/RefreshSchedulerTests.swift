@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import TokenBar
@@ -452,6 +453,122 @@ final class RefreshSchedulerTests: XCTestCase {
         let counts = await probe.counts()
         XCTAssertNil(counts["/source"])
         XCTAssertFalse(store.accounts[0].enabled)
+    }
+
+    @MainActor
+    func testRefreshRoundWritesReadingCacheOnceForMultipleAccounts() async throws {
+        let fixture = try Fixture(accountCount: 2)
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)], "/b": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let before = store.persistence.writeCounts["reading-cache.json", default: 0]
+        await store.refresh()
+        XCTAssertEqual(store.persistence.writeCounts["reading-cache.json", default: 0] - before, 1)
+        XCTAssertEqual(store.readings.count, 2)
+    }
+
+    @MainActor
+    func testHiddenDirectPollingBacksOffWhileJSONKeepsCadenceAndVisibilityRefreshesOldData() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        let direct = AccountConfig(provider: .claude, name: "Fixture", method: .localFile, location: "/tmp/missing-" + UUID().uuidString)
+        let ssh = AccountConfig(provider: .snapshot, name: "Fixture", method: .snapshotSSH, location: "/tmp/quota.json", sshHost: "synthetic")
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 60)
+        XCTAssertEqual(scheduler.pollingInterval(for: ssh), 60)
+        XCTAssertEqual(scheduler.pollingInterval(for: fixture.accounts[0]), 10)
+        store.accounts.append(direct)
+        await scheduler.refresh(bypassBackoff: false, scheduled: true)
+        let checkedAt = store.readings[direct.id]?.checkedAt
+        scheduler.backoff.reset(scheduler.refreshSourceKey(direct))
+        await scheduler.refresh(bypassBackoff: false, scheduled: true)
+        XCTAssertEqual(store.readings[direct.id]?.checkedAt, checkedAt)
+        var rounds = 0
+        store.beforeRefresh = { rounds += 1 }
+        scheduler.setVisibility(window: true)
+        for _ in 0..<100 where rounds == 0 { await Task.yield() }
+        XCTAssertEqual(rounds, 1)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 10)
+        scheduler.setVisibility(panel: true, window: false)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 10)
+        scheduler.setVisibility(panel: false)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 60)
+        store.updateRefreshInterval(120)
+        XCTAssertEqual(scheduler.pollingInterval(for: fixture.accounts[0]), 60)
+    }
+
+    @MainActor
+    func testWakeNotificationsResumeTimersAndCoalesceIntoOneRefresh() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        scheduler.start()
+        XCTAssertEqual(scheduler.activeTimerCount, 2)
+        scheduler.pauseForIdle()
+        scheduler.pauseForIdle()
+        XCTAssertEqual(scheduler.activeTimerCount, 0)
+        await scheduler.resumeFromIdle()
+        await scheduler.resumeFromIdle()
+        await scheduler.resumeFromIdle()
+        XCTAssertEqual(scheduler.activeTimerCount, 2)
+        let counts = await probe.counts()
+        XCTAssertEqual(counts["/a"], 1)
+        scheduler.pauseForIdle()
+        scheduler.stop()
+        await scheduler.resumeFromIdle()
+        XCTAssertEqual(scheduler.activeTimerCount, 0)
+    }
+
+    @MainActor
+    func testLaunchRefreshWaitsForRestoreAndSkipsObsoleteLocalProfile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let directory = fixture.root.appendingPathComponent("Profile")
+        store.initialRestoreTask = Task { @MainActor in
+            await Task.yield()
+            store.reloadProfile(StoreProfile(directory: directory, defaults: UserDefaults(suiteName: fixture.suite)!))
+            await store.refresh()
+        }
+        await store.refresh()
+        XCTAssertEqual(store.storageDirectory, directory)
+        XCTAssertNotNil(store.lastRefresh)
+        let counts = await probe.counts()
+        XCTAssertNil(counts["/a"])
+    }
+
+    @MainActor
+    func testFullDayWaitingEscalatesThroughRefreshAndRetainsStartAcrossRounds() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: [:])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let account = AccountConfig(provider: .codex, name: "Fixture", method: .keychain, location: "synthetic-" + UUID().uuidString)
+        store.accounts = [account]
+        let since = Date().addingTimeInterval(-86_400)
+        var waiting = AccountReading(status: .awaitingClientRefresh, checkedAt: since, lastSuccessAt: nil)
+        waiting.awaitingClientRefreshSince = since
+        store.setReading(waiting, for: account)
+        // The provider's retryable wait is returned from a credential with no refresh token.
+        let client = ProviderClient(credentialReader: { _, _ in Data(#"{"tokens":{"access_token":"synthetic-token"}}"#.utf8) },
+            credentialKeychain: OAuthFakeKeychain(), httpReader: { _ in throw ProviderError.unauthorized })
+        let other = AppStore(directory: fixture.root, client: client, startTimers: false, defaults: UserDefaults(suiteName: fixture.suite)!)
+        defer { other.stop() }
+        other.accounts = [account]
+        other.setReading(waiting, for: account)
+        await other.refresh()
+        XCTAssertEqual(other.readings[account.id]?.status, .needsAuth)
+        XCTAssertEqual(other.readings[account.id]?.awaitingClientRefreshSince, since)
     }
 
     private func row(_ id: String, status: String = "connected", percent: Double = 77, extras: [String: Any] = [:]) -> [String: Any] {

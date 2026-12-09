@@ -3,6 +3,11 @@ import TokenBarWidgetShared
 
 /// Dispatches validated accounts to their provider; readers never log payloads.
 struct ProviderClient {
+    let codexCardDetails = CodexCardDetails()
+    static let fallbackVersion = "0"
+    static func appVersion(bundle: Bundle = .main) -> String {
+        (bundle.infoDictionary?["CFBundleShortVersionString"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackVersion
+    }
     let configuration: URLSessionConfiguration
     let now: () -> Date
     let credentialReader: @Sendable (String, String?) throws -> Data

@@ -21,12 +21,18 @@ final class StorePersistence {
             store.snapshotSources = []; store.snapshotSourcesReadFailed = true
             store.setIssue(.snapshotSourcesUnreadable, "账号同步设置未能读取，原文件已保留。")
         }
-        let accountsFile = PersistenceFile<[AccountConfig]>(name: "accounts.json", validate: {
-            guard $0.count <= 1_000, Set($0.map(\.id)).count == $0.count else { throw ProviderError.invalidData }
+        let accountsFile = PersistenceFile<RecoverableAccounts>(name: "accounts.json", validate: {
+            guard $0.values.count <= 1_000, Set($0.values.map(\.id)).count == $0.values.count else { throw ProviderError.invalidData }
         })
         switch store.persistence.load(accountsFile) {
         case .missing: store.accounts = []; store.clearIssue(.accountsUnreadable)
-        case .loaded(let value): store.accounts = value; store.clearIssue(.accountsUnreadable)
+        case .loaded(let value):
+            store.accounts = value.values
+            if value.hadInvalidEntries {
+                store.accountsReadFailed = true
+                store.persistence.markUnreadable(name: "accounts.json")
+                store.setIssue(.accountsUnreadable, AppIssue.accountsUnreadableMessage)
+            } else { store.clearIssue(.accountsUnreadable) }
         case .unreadable:
             store.accounts = []; store.accountsReadFailed = true
             store.setIssue(.accountsUnreadable, AppIssue.accountsUnreadableMessage)
@@ -192,4 +198,22 @@ final class StorePersistence {
         }
     }
 
+}
+
+private struct RecoverableAccounts: Codable {
+    var values: [AccountConfig] = []
+    var hadInvalidEntries = false
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        guard (container.count ?? 0) <= 1_000 else { throw ProviderError.invalidData }
+        while !container.isAtEnd {
+            let entry = try container.superDecoder()
+            if let account = try? AccountConfig(from: entry) { values.append(account) }
+            else { hadInvalidEntries = true }
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.unkeyedContainer()
+        for account in values { try container.encode(account) }
+    }
 }

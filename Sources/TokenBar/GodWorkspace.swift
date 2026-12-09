@@ -24,6 +24,11 @@ final class GodWorkspace: ObservableObject {
     private var preparing = false
     private var journalReadFailed = false
     private var journal = GodSyncJournal()
+    private var persistedJournal: GodSyncJournal?
+    private(set) var journalWriteCount = 0
+    private(set) var syncFailures = 0
+    private(set) var syncRetryAt: Date?
+    var now: () -> Date = Date.init
     private var canonicalAccounts: [String: SyncJSON] = [:]
     private var sharedAccounts: [String: SyncJSON] = [:]
     private var syncTimer: Timer?
@@ -40,7 +45,9 @@ final class GodWorkspace: ObservableObject {
         authentication = GodAuthentication(directory: base, http: http, storage: storage)
         authentication.onSignIn = { [weak self] user, config in try await self?.activate(user, configuration: config) }
         authentication.onSignOut = { [weak self] in self?.returnToLocal() }
-        if startTimers && !CommandLine.arguments.contains("--demo") { Task { await authentication.restore() } }
+        if startTimers && !CommandLine.arguments.contains("--demo") {
+            store.initialRestoreTask = Task { await authentication.restore() }
+        }
     }
 
     private func activate(_ user: GodUser, configuration: GodConfiguration) async throws {
@@ -73,6 +80,8 @@ final class GodWorkspace: ObservableObject {
                 try journal.remote.validate()
             } else { journal = GodSyncJournal() }
         } catch { journal = GodSyncJournal(); journalReadFailed = true }
+        persistedJournal = journalReadFailed ? nil : (FileManager.default.fileExists(atPath: stateFile.path) ? journal : nil)
+        syncFailures = 0; syncRetryAt = nil
         stopSyncSchedule()
         editTask?.cancel(); editTask = nil
         profile = directory; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
@@ -117,11 +126,9 @@ final class GodWorkspace: ObservableObject {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             syncSleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.epoch == run else { return }
-                    if self.syncPausedForSleep {
-                        self.syncPausedForSleep = false
-                        self.armSyncTimer(run: run)
-                    }
+                    guard let self, self.epoch == run, self.syncPausedForSleep else { return }
+                    self.syncPausedForSleep = false
+                    self.armSyncTimer(run: run)
                     await self.synchronize()
                 }
             })
@@ -289,13 +296,16 @@ final class GodWorkspace: ObservableObject {
 
     func synchronize(seeds: [String: SyncJSON] = [:]) async {
         guard !isSyncing, !preparing, !journalReadFailed, profile != nil, authentication.hasSession else { return }
+        guard syncRetryAt.map({ $0 <= now() }) ?? true else { return }
         let run = epoch
+        var serverRetryAt: Date?
         isSyncing = true
         defer { if epoch == run { isSyncing = false } }
         do {
             if journal.initialized { journal.capture(try localRecords(), switches: syncSwitches) }
             for _ in 0..<4 {
                 let response = try await authentication.request(path: "/sync")
+                serverRetryAt = response.retryAt
                 guard response.status == 200 else { throw GodError.unavailable }
                 let remote = try JSONDecoder().decode(GodSyncDocument.self, from: response.data); try remote.validate()
                 guard epoch == run else { return }
@@ -315,23 +325,27 @@ final class GodWorkspace: ObservableObject {
                 }
                 guard epoch == run else { return }
                 journal.baseline = try localRecords(); try persistJournal()
-                if journal.pending.isEmpty { lastSynced = Date(); syncMessage = nil; return }
+                if journal.pending.isEmpty { syncSucceeded(); return }
                 let patch = journal.patch(switches: syncSwitches)
                 let result = try await authentication.request(path: "/sync", method: "PATCH", body: JSONEncoder().encode(patch))
                 guard epoch == run else { return }
+                serverRetryAt = result.retryAt
                 if result.status == 409 { continue }
                 guard result.status == 200 else { throw GodError.unavailable }
                 let accepted = try JSONDecoder().decode(GodSyncDocument.self, from: result.data); try accepted.validate()
                 journal.acknowledge(patch, document: accepted)
                 try applyRemote(accepted.records.filter { journal.pending[$0.key] == nil }, run: run)
                 journal.baseline = try localRecords(); try persistJournal()
-                lastSynced = Date(); syncMessage = nil
+                syncSucceeded()
                 if journal.pending.isEmpty { return }
             }
+            syncSucceeded()
             syncMessage = "剩余内容将在下次同步继续。"
         } catch is CancellationError { }
         catch {
             guard epoch == run else { return }
+            syncFailures = min(syncFailures + 1, 6)
+            syncRetryAt = max(now().addingTimeInterval(min(300, 15 * pow(2, Double(syncFailures - 1)))), serverRetryAt ?? .distantPast)
             if error as? GodError == .signedOut { authentication.signOut() }
             else { syncMessage = (error as? GodError ?? .unavailable).localizedDescription }
         }
@@ -364,14 +378,21 @@ final class GodWorkspace: ObservableObject {
         }
     }
 
+    private func syncSucceeded() {
+        syncFailures = 0; syncRetryAt = nil; lastSynced = now(); syncMessage = nil
+    }
+
     private func persistJournal() throws {
-        guard let profile else { return }
+        guard let profile, journal != persistedJournal else { return }
         let bytes = try JSONEncoder().encode(journal)
         guard bytes.count <= 64 * 1024 * 1024 else { throw GodError.storage }
         try GodAuthentication.savePrivate(bytes, to: profile.appendingPathComponent("sync-journal.json"))
+        persistedJournal = journal
+        journalWriteCount += 1
     }
     private func returnToLocal() {
         epoch += 1; stopSyncSchedule(); editTask?.cancel(); editTask = nil
+        persistedJournal = nil; syncFailures = 0; syncRetryAt = nil
         profile = nil; journal = GodSyncJournal(); journalReadFailed = false; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
         isSyncing = false; preparing = false; applying = false; lastSynced = nil; syncMessage = nil; syncSwitches = true
         store.reloadProfile(StoreProfile(directory: base, defaults: localDefaults))

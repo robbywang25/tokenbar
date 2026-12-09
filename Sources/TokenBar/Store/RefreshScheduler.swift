@@ -14,6 +14,9 @@ final class RefreshScheduler {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var running = false
     private var pausedForSleep = false
+    private(set) var panelVisible = false
+    private(set) var windowVisible = false
+    private var lastPolled: [String: Date] = [:]
     var activeTimerCount: Int { [clock, poll].compactMap { $0 }.filter(\.isValid).count }
 
     func start() {
@@ -66,20 +69,18 @@ final class RefreshScheduler {
         clock = timer
     }
 
-    private func pauseForIdle() {
+    func pauseForIdle() {
         guard running, !pausedForSleep else { return }
         pausedForSleep = true
         poll?.invalidate(); poll = nil
         clock?.invalidate(); clock = nil
     }
 
-    private func resumeFromIdle() async {
-        guard running else { return }
-        if pausedForSleep {
-            pausedForSleep = false
-            startClock(generation: store.profileGeneration)
-            schedulePoll()
-        }
+    func resumeFromIdle() async {
+        guard running, pausedForSleep else { return }
+        pausedForSleep = false
+        startClock(generation: store.profileGeneration)
+        schedulePoll()
         await refresh(bypassBackoff: false)
     }
 
@@ -88,6 +89,7 @@ final class RefreshScheduler {
         pausedForSleep = false
         pendingRefresh = false; pendingBypass = false; pendingHistoryOnly = true
         backoff = RefreshBackoff()
+        lastPolled = [:]
         poll?.invalidate(); poll = nil; clock?.invalidate(); clock = nil
         for observer in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
@@ -97,8 +99,14 @@ final class RefreshScheduler {
 
     init(store: AppStore) { self.store = store }
 
-    func refresh(historyOnly: Bool = false, bypassBackoff: Bool = true) async {
+    func refresh(historyOnly: Bool = false, bypassBackoff: Bool = true, scheduled: Bool = false) async {
         let store = self.store
+        if let restore = store.initialRestoreTask {
+            let generation = store.profileGeneration
+            await restore.value
+            guard store.profileGeneration == generation else { return }
+            store.initialRestoreTask = nil
+        }
         guard !store.isStopped else { return }
         store.now = Date()
         guard !store.isDemo else { return }
@@ -109,12 +117,13 @@ final class RefreshScheduler {
             return
         }
         let generation = store.profileGeneration
+        defer { if store.profileGeneration == generation { schedulePoll() } }
         var nextHistory = historyOnly, nextBypass = bypassBackoff
         repeat {
             pendingRefresh = false
             pendingBypass = false
             pendingHistoryOnly = true
-            await performRefresh(historyOnly: nextHistory, bypassBackoff: nextBypass)
+            await performRefresh(historyOnly: nextHistory, bypassBackoff: nextBypass, scheduled: scheduled && !nextBypass)
             guard store.profileGeneration == generation else { return }
             nextHistory = pendingHistoryOnly; nextBypass = pendingBypass
         } while !store.isStopped && !store.isDemo && pendingRefresh
@@ -135,7 +144,7 @@ final class RefreshScheduler {
         return max(accountDelay, sourceDelay) > 0 ? max(accountDelay, sourceDelay) : nil
     }
 
-    func performRefresh(historyOnly: Bool, bypassBackoff: Bool) async {
+    func performRefresh(historyOnly: Bool, bypassBackoff: Bool, scheduled: Bool = false) async {
         let store = self.store
         guard !store.isStopped, !store.isDemo else { return }
         let requestedRange = store.trendRange
@@ -164,9 +173,13 @@ final class RefreshScheduler {
                 let known = store.accounts.filter { $0.snapshotSourceID == source.id }
                 let collectible = known.filter { $0.enabled && backoff.shouldRefresh(refreshSourceKey($0), at: startedAt, bypassBackoff: bypassBackoff) }
                 guard source.discoversAccounts || !collectible.isEmpty else { skippedSources.insert(source.id); continue }
+                if scheduled && !pollIsDue(source.connection, key: sourceKey, at: startedAt) {
+                    skippedSources.insert(source.id); continue
+                }
                 if !backoff.shouldRefresh(sourceKey, at: startedAt, bypassBackoff: bypassBackoff) {
                     skippedSources.insert(source.id); continue
                 }
+                lastPolled[sourceKey] = startedAt
                 if let error = await store.beforeSourceRefresh?(source.id) {
                     guard store.revision == currentRevision, store.profileGeneration == generation else { group.cancelAll(); break }
                     sourceErrors[source.id] = error
@@ -214,10 +227,12 @@ final class RefreshScheduler {
         let configs = store.accounts.filter { account in
             guard account.enabled, !historyOnly || account.provider == .snapshot else { return false }
             if let source = account.snapshotSourceID, skippedSources.contains(source) { return false }
+            if scheduled, account.snapshotSourceID == nil, !pollIsDue(account, key: refreshSourceKey(account), at: startedAt) { return false }
             return backoff.shouldRefresh(refreshSourceKey(account), at: startedAt, bypassBackoff: bypassBackoff)
         }
         await withTaskGroup(of: (UUID, AccountReading, ProviderError?).self) { group in
             for config in configs where config.snapshotSourceID == nil {
+                lastPolled[refreshSourceKey(config)] = startedAt
                 group.addTask {
                     do { return (config.id, try await provider.fetch(config, range: requestedRange), nil) }
                     catch {
@@ -307,17 +322,63 @@ final class RefreshScheduler {
         backoff.record(refreshSourceKey(account), status: reading.status, error: error ?? retry, at: date)
     }
 
+    func pollingInterval(for account: AccountConfig) -> TimeInterval {
+        if !panelVisible && !windowVisible && (account.provider != .snapshot || account.method == .snapshotSSH) { return 60 }
+        return min(60, store.refreshSeconds)
+    }
+
+    var pollInterval: TimeInterval {
+        let connections = store.accounts.filter(\.enabled) + store.snapshotSources.filter(\.discoversAccounts).map(\.connection)
+        return connections.map { pollingInterval(for: $0) }.min() ?? min(60, store.refreshSeconds)
+    }
+
+    private func pollIsDue(_ account: AccountConfig, key: String, at date: Date) -> Bool {
+        lastPolled[key].map { date.timeIntervalSince($0) >= pollingInterval(for: account) } ?? true
+    }
+
+    func setVisibility(panel: Bool? = nil, window: Bool? = nil, refreshIfNeeded: Bool = true) {
+        let wasVisible = panelVisible || windowVisible
+        if let panel { panelVisible = panel }
+        if let window { windowVisible = window }
+        schedulePoll()
+        guard refreshIfNeeded, !wasVisible, panelVisible || windowVisible, !pausedForSleep, !store.isStopped else { return }
+        guard !store.isRefreshing else { return }
+        let now = Date()
+        guard store.accounts.contains(where: { account in
+            account.enabled && (store.readingCache[account.id]?.reading?.observationTime.map {
+                now.timeIntervalSince($0) >= min(60, store.refreshSeconds)
+            } ?? true)
+        }) else { return }
+        let generation = store.profileGeneration
+        Task { [weak self] in
+            guard let self, self.store.profileGeneration == generation else { return }
+            await self.refresh(bypassBackoff: false)
+        }
+    }
+
     func schedulePoll() {
         poll?.invalidate(); poll = nil
         guard running, !pausedForSleep, !store.isStopped else { return }
         let generation = store.profileGeneration
-        let timer = Timer.scheduledTimer(withTimeInterval: store.refreshSeconds, repeats: true) { [weak self] _ in
+        let now = Date()
+        let connections = store.accounts.filter { $0.enabled && $0.snapshotSourceID == nil }.map { ($0, refreshSourceKey($0)) } +
+            store.snapshotSources.filter { source in
+                source.discoversAccounts || store.accounts.contains { account in
+                    account.enabled && account.snapshotSourceID == source.id &&
+                        backoff.shouldRefresh(refreshSourceKey(account), at: now, bypassBackoff: false)
+                }
+            }.map { ($0.connection, refreshSourceKey($0)) }
+        let delay = connections.map { account, key -> TimeInterval in
+            guard backoff.shouldRefresh(key, at: now, bypassBackoff: false) else { return pollInterval }
+            return lastPolled[key].map { max(0.1, $0.addingTimeInterval(pollingInterval(for: account)).timeIntervalSince(now)) } ?? pollInterval
+        }.min() ?? pollInterval
+        let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
-                await self.refresh(bypassBackoff: false)
+                await self.refresh(bypassBackoff: false, scheduled: true)
             }
         }
-        timer.tolerance = min(2.0, store.refreshSeconds * 0.15)
+        timer.tolerance = min(2.0, pollInterval * 0.15)
         poll = timer
     }
 
