@@ -1,7 +1,47 @@
+import AppKit
 import XCTest
 @testable import TokenBar
 
 final class StandaloneWindowPolicyTests: XCTestCase {
+    @MainActor
+    func testOcclusionAndDeminiaturizeUseEffectiveVisibilityForPolling() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "StandalonePollingTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let workspace = GodWorkspace(directory: root, defaults: defaults, startTimers: false)
+        defer {
+            workspace.stop()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let window = PollingWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+            styleMask: [.titled, .miniaturizable], backing: .buffered, defer: false)
+        let delegate = TokenBarDelegate(cloud: workspace, standaloneWindow: window)
+        let scheduler = workspace.store.refreshScheduler
+        let direct = AccountConfig(provider: .claude, name: "Fixture", method: .localFile, location: "/fixture")
+        XCTAssertTrue(window.isVisible)
+        scheduler.setVisibility(window: true, refreshIfNeeded: false)
+        (delegate as NSWindowDelegate).windowDidChangeOcclusionState?(
+            Notification(name: NSWindow.didChangeOcclusionStateNotification, object: window))
+        XCTAssertFalse(scheduler.windowVisible)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 60)
+        window.exposed = true
+        (delegate as NSWindowDelegate).windowDidChangeOcclusionState?(
+            Notification(name: NSWindow.didChangeOcclusionStateNotification, object: window))
+        XCTAssertTrue(scheduler.windowVisible)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 10)
+        window.exposed = false
+        delegate.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+        XCTAssertFalse(scheduler.windowVisible, "Deminiaturizing alone does not establish visible occlusion state")
+        window.exposed = true; window.minimized = true
+        scheduler.setVisibility(window: true, refreshIfNeeded: false)
+        delegate.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: window))
+        XCTAssertFalse(scheduler.windowVisible)
+        scheduler.setVisibility(window: true, refreshIfNeeded: false)
+        delegate.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+        XCTAssertFalse(scheduler.windowVisible)
+    }
+
     func testOpeningVisibleWindowReusesContentToPreserveFrameAndPageState() {
         XCTAssertTrue(StandaloneWindowPolicy.reusesContent(isVisible: true, isMiniaturized: false))
     }
@@ -39,4 +79,13 @@ final class StandaloneWindowPolicyTests: XCTestCase {
                 isMiniaturized: state.minimized, occlusionVisible: state.occlusionVisible), state.paused)
         }
     }
+}
+
+@MainActor
+private final class PollingWindow: NSWindow {
+    var exposed = false
+    var minimized = false
+    override var isVisible: Bool { true }
+    override var isMiniaturized: Bool { minimized }
+    override var occlusionState: NSWindow.OcclusionState { exposed ? [.visible] : [] }
 }

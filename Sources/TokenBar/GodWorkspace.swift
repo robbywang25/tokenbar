@@ -303,7 +303,8 @@ final class GodWorkspace: ObservableObject {
         defer { if epoch == run { isSyncing = false } }
         do {
             if journal.initialized { journal.capture(try localRecords(), switches: syncSwitches) }
-            for _ in 0..<4 {
+            for attempt in 0..<4 {
+                serverRetryAt = nil
                 let response = try await authentication.request(path: "/sync")
                 serverRetryAt = response.retryAt
                 guard response.status == 200 else { throw GodError.unavailable }
@@ -327,10 +328,14 @@ final class GodWorkspace: ObservableObject {
                 journal.baseline = try localRecords(); try persistJournal()
                 if journal.pending.isEmpty { syncSucceeded(); return }
                 let patch = journal.patch(switches: syncSwitches)
+                serverRetryAt = nil
                 let result = try await authentication.request(path: "/sync", method: "PATCH", body: JSONEncoder().encode(patch))
                 guard epoch == run else { return }
                 serverRetryAt = result.retryAt
-                if result.status == 409 { continue }
+                if result.status == 409 {
+                    if attempt == 3 { throw GodError.unavailable }
+                    continue
+                }
                 guard result.status == 200 else { throw GodError.unavailable }
                 let accepted = try JSONDecoder().decode(GodSyncDocument.self, from: result.data); try accepted.validate()
                 journal.acknowledge(patch, document: accepted)
@@ -339,7 +344,6 @@ final class GodWorkspace: ObservableObject {
                 syncSucceeded()
                 if journal.pending.isEmpty { return }
             }
-            syncSucceeded()
             syncMessage = "剩余内容将在下次同步继续。"
         } catch is CancellationError { }
         catch {

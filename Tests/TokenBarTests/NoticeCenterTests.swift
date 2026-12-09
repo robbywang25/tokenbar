@@ -148,6 +148,34 @@ final class NoticeCenterTests: XCTestCase {
         }
     }
 
+    func testLegacyLowBalanceReceiptSuppressesTwentyPercentAfterEventEvictionButAllowsTenPercent() throws {
+        for knownCycle in [true, false] {
+            try fixture { root, defaults in
+                let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+                var r = reading(account, percent: 15)
+                if !knownCycle { r.windows[0].resetsAt = nil }
+                let cycle = r.windows[0].resetsAt ?? Date(timeIntervalSince1970: 0)
+                let receipt = NoticeCenter.Receipt(key: NoticeCenter.key(account.id, window: "weekly", cycle: cycle, kind: .lowBalance),
+                    retainUntil: now.addingTimeInterval(86_400))
+                try PersistenceStore(directory: root).save([receipt], to: NoticeCenter.receiptFile)
+                let center = center(root, defaults)
+                var prefs = center.preferences; prefs.lowBalance = true; prefs.useBeforeReset = false
+                center.updatePreferences(prefs)
+                var state = QuotaInsightState()
+                state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: now)
+                XCTAssertEqual(state.events.first?.threshold, 20)
+                XCTAssertNil(take(center, account: account, reading: r, state: state))
+                r.windows[0].remainingPercent = 5
+                state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: now)
+                let notice = take(center, account: account, reading: r, state: state)
+                XCTAssertEqual(notice?.kind, .lowBalance)
+                XCTAssertTrue(notice?.message.contains("低于 10%") == true)
+                XCTAssertNil(take(center, account: account, reading: r, state: state))
+                XCTAssertNil(take(self.center(root, defaults), account: account, reading: r, state: state))
+            }
+        }
+    }
+
     func testNotifiedLegacyInsightMigratesToCycleKeyEvenWhenEventIDChanges() throws {
         try fixture { root, defaults in
             let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")

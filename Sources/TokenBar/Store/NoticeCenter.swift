@@ -125,12 +125,20 @@ final class NoticeCenter {
                   insightPreferences: QuotaInsightPreferences, now: Date, timeZone: TimeZone,
                   only kind: NoticeKind? = nil, identity: (AccountConfig) -> String) -> MenuBarNotice? {
         guard allowsDelivery(at: now, timeZone: timeZone) else { return nil }
+        // Keep live cycles even if an account is temporarily disabled or absent.
+        let retained = receipts.filter { $0.retainUntil > now }
+        let seen = Set(retained.map(\.key))
         let active = accounts.filter(\.enabled)
         var candidates: [Candidate] = []
         for event in insightState.events where preferences.allows(NoticeKind(event.kind)) {
             guard now.timeIntervalSince(event.createdAt) >= -ObservationClock.futureTolerance, now.timeIntervalSince(event.createdAt) <= 60,
                   let account = active.first(where: { $0.id == event.accountID }), let reading = readings[account.id],
                   insightState.isActionable(event, account: account, reading: reading, preferences: insightPreferences, now: now) else { continue }
+            if event.kind == .low, event.threshold == 20 {
+                let legacyKey = Self.key(event.accountID, window: event.windowID,
+                    cycle: event.deadline ?? Date(timeIntervalSince1970: 0), kind: .lowBalance)
+                if seen.contains(legacyKey) { continue }
+            }
             let cycle = event.deadline ?? event.createdAt
             let eventKind = NoticeKind(event.kind)
             candidates.append(Candidate(key: Self.key(for: event), cycle: cycle,
@@ -155,9 +163,6 @@ final class NoticeCenter {
                 }
             }
         }
-        // Keep live cycles even if an account is temporarily disabled or absent.
-        let retained = receipts.filter { $0.retainUntil > now }
-        let seen = Set(retained.map(\.key))
         guard retained.count < 4096,
               let candidate = candidates.enumerated().filter({ !seen.contains($0.element.key) && (kind == nil || $0.element.notice.kind == kind) })
                 .min(by: { $0.element.cycle == $1.element.cycle ? $0.offset < $1.offset : $0.element.cycle < $1.element.cycle })?.element else { return nil }
