@@ -58,6 +58,26 @@ final class PerformanceBaselineTests: XCTestCase {
     func testJSONQuotaParsing() async throws {
         let fixture = try Fixture(); defer { fixture.remove() }
         print("PERF_FIXTURE accounts=30 providers=3 windowsPerAccount=1 pointsPerWindow=512 jsonBytes=\(fixture.document.count) transport=snapshotURL_fakeHTTP")
+        let object = try JSONSerialization.jsonObject(with: fixture.document) as! [String: Any]
+        let rows = object["accounts"] as! [[String: Any]]
+        let trend = (rows[0]["windows"] as! [[String: Any]])[0]["usageTrend"]
+        let dates = (trend as! [String: Any])["balancePoints"] as! [[String: Any]]
+        let stamps = dates.map { $0["at"] }
+        try await measure("quota_instants_30x512") {
+            var count = 0
+            for _ in 0..<30 { for stamp in stamps { if QuotaUsageTrend.instant(stamp) != nil { count += 1 } } }
+            XCTAssertEqual(count, 30 * 512)
+        }
+        try await measure("quota_json_object_30x512") {
+            let root = try ProviderClient.object(fixture.document)
+            XCTAssertEqual((root["accounts"] as? [Any])?.count, 30)
+        }
+        try await measure("quota_parse_object_30x512") {
+            XCTAssertEqual(try SnapshotCatalog.parse(object: object, source: "synthetic-perf", at: fixture.now).entries.count, 30)
+        }
+        try await measure("quota_trend_parse_30x512") {
+            for _ in 0..<30 { XCTAssertEqual(QuotaUsageTrend.parse(trend)?.balancePoints.count, 512) }
+        }
         try await measure("quota_parse_30x512") {
             let catalog = try SnapshotCatalog.parse(fixture.document, source: "synthetic-perf", at: fixture.now)
             XCTAssertEqual(catalog.entries.count, 30)
@@ -68,7 +88,7 @@ final class PerformanceBaselineTests: XCTestCase {
     @MainActor
     func testMenuReadingCacheEncodeDecode() async throws {
         let fixture = try Fixture(); defer { fixture.remove() }
-        // Three windows per account for a few-MB codec workload; this is not a persisted file.
+        // Menu copies intentionally omit trends; measure the same compact representation the app saves.
         var cache: [String: MenuReadingCache] = [:]
         for account in fixture.accounts {
             var reading = try XCTUnwrap(fixture.readings[account.id])
@@ -76,11 +96,13 @@ final class PerformanceBaselineTests: XCTestCase {
             reading.windows = (0..<3).map { index in
                 var copy = window; copy.id = "window-\(index)"; return copy
             }
-            cache[account.id.uuidString] = MenuReadingCache(account: account, reading: reading)
+            let menu = MenuReadingCache(account: account, reading: reading)
+            XCTAssertTrue(menu.reading.windows.allSatisfy { $0.usageTrend == nil })
+            cache[account.id.uuidString] = menu
         }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(cache)
-        print("PERF_FIXTURE menuCacheBytes=\(data.count) menuWindowsPerAccount=3 persisted=false")
+        print("PERF_FIXTURE menuCacheBytes=\(data.count) menuWindowsPerAccount=3 pointsPerWindow=0 persisted=false")
         try await measure("menu_cache_encode_30x3x512") {
             XCTAssertEqual(try encoder.encode(cache).count, data.count)
         }

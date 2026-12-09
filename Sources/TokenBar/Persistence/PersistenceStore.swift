@@ -42,6 +42,9 @@ final class PersistenceStore {
     private(set) var writeCounts: [String: Int] = [:]
     private var unreadable: Set<String> = []
     private var lastBytes: [String: Data] = [:]
+    private var lastValues: [String: (value: any Equatable, schema: Int?)] = [:]
+    private var readingEncoders: [String: ReadingCacheEncoder] = [:]
+    var trendEncodeCount: Int { readingEncoders.values.reduce(0) { $0 + $1.trendEncodeCount } }
 
     init(directory: URL) { self.directory = directory }
 
@@ -52,6 +55,8 @@ final class PersistenceStore {
 
     func remove<Value>(_ file: PersistenceFile<Value>) throws {
         try validateName(file.name, maximumBytes: file.maximumBytes)
+        lastValues.removeValue(forKey: file.name)
+        readingEncoders.removeValue(forKey: file.name)
         guard !unreadable.contains(file.name) else { throw PersistenceError.unreadable }
         do {
             try withDirectory(create: false) { directoryFD in
@@ -79,9 +84,11 @@ final class PersistenceStore {
             }
             try file.validate(value)
             lastBytes[file.name] = data
+            lastValues.removeValue(forKey: file.name)
             return .loaded(value)
         } catch InternalError.missing {
             lastBytes.removeValue(forKey: file.name)
+            lastValues.removeValue(forKey: file.name)
             return .missing
         } catch {
             unreadable.insert(file.name)
@@ -101,13 +108,22 @@ final class PersistenceStore {
                                 schemaVersion: Int? = nil) throws -> Bool {
         try validateName(name, maximumBytes: maximumBytes)
         guard !unreadable.contains(name) else { throw PersistenceError.unreadable }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
         let data: Data
-        if let schemaVersion {
-            data = try encoder.encode(EncodedPersistenceEnvelope(schemaVersion: schemaVersion, value: value))
+        if let previous = lastValues[name], previous.schema == schemaVersion,
+           previous.value.persistenceEquals(value), let cached = lastBytes[name] {
+            data = cached
         } else {
-            data = try encoder.encode(value)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let readings = value as? [String: ReadingCache] {
+                let codec = readingEncoders[name] ?? ReadingCacheEncoder()
+                readingEncoders[name] = codec
+                data = try codec.encode(readings, schemaVersion: schemaVersion, encoder: encoder)
+            } else if let schemaVersion {
+                data = try encoder.encode(EncodedPersistenceEnvelope(schemaVersion: schemaVersion, value: value))
+            } else {
+                data = try encoder.encode(value)
+            }
         }
         guard data.count <= maximumBytes else { throw PersistenceError.tooLarge }
         return try withDirectory(create: true) { directoryFD in
@@ -117,7 +133,7 @@ final class PersistenceStore {
             catch InternalError.missing { existing = nil }
             catch { unreadable.insert(name); throw PersistenceError.unreadable }
             if existing == data {
-                lastBytes[name] = data
+                remember(value, data: data, name: name, schemaVersion: schemaVersion)
                 return false
             }
             let temporary = ".\(UUID().uuidString).tmp"
@@ -142,10 +158,16 @@ final class PersistenceStore {
             fileOpen = false
             guard closeResult == 0 else { throw PersistenceError.unavailable }
             guard renameat(directoryFD, temporary, directoryFD, name) == 0 else { throw PersistenceError.unavailable }
-            lastBytes[name] = data
+            remember(value, data: data, name: name, schemaVersion: schemaVersion)
             writeCounts[name, default: 0] += 1
             return true
         }
+    }
+
+    private func remember<Value>(_ value: Value, data: Data, name: String, schemaVersion: Int?) {
+        lastBytes[name] = data
+        if !(Value.self is AnyClass), let value = value as? any Equatable { lastValues[name] = (value, schemaVersion) }
+        else { lastValues.removeValue(forKey: name) }
     }
 
     private enum InternalError: Error { case missing }
@@ -192,4 +214,8 @@ final class PersistenceStore {
             guard data.count <= maximumBytes else { throw PersistenceError.tooLarge }
         }
     }
+}
+
+private extension Equatable {
+    func persistenceEquals(_ other: Any) -> Bool { (other as? Self) == self }
 }
