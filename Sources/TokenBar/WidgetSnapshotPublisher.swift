@@ -37,7 +37,11 @@ final class WidgetSnapshotPublisher {
     private var pausedForSleep = false
     private var sleepObservers: [NSObjectProtocol] = []
     nonisolated static let minimumReloadInterval: TimeInterval = 30
-    nonisolated static let leaseRenewalLeadTime: TimeInterval = 100
+    nonisolated static func leaseRenewalLeadTime(pollInterval: TimeInterval) -> TimeInterval {
+        pollInterval + minimumReloadInterval + 5
+    }
+    private let currentMaxPollInterval: (TokenBarWidgetSnapshot) -> TimeInterval
+    private let now: () -> Date
     private let writeSnapshot: (TokenBarWidgetSnapshot) throws -> Void
     private let reload: () -> Void
     private let notificationCenter: NotificationCenter
@@ -48,12 +52,16 @@ final class WidgetSnapshotPublisher {
 
     init(write: ((TokenBarWidgetSnapshot) throws -> Void)? = nil,
          reload: @escaping () -> Void = { WidgetCenter.shared.reloadTimelines(ofKind: TokenBarWidgetConstants.kind) },
-         notificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter) {
+         notificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         currentMaxPollInterval: @escaping (TokenBarWidgetSnapshot) -> TimeInterval = { _ in 60 },
+         now: @escaping () -> Date = Date.init) {
         self.writeSnapshot = write ?? { snapshot in
             try TokenBarWidgetSnapshotStore.write(snapshot, directory: TokenBarWidgetSnapshotStore.containerDirectory())
         }
         self.reload = reload
         self.notificationCenter = notificationCenter
+        self.currentMaxPollInterval = currentMaxPollInterval
+        self.now = now
         publishingEnabled = write != nil || Bundle.main.object(forInfoDictionaryKey: "TokenBarAppGroup") is String
         let center = notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
@@ -89,7 +97,7 @@ final class WidgetSnapshotPublisher {
                               previousDigests: [AccountDigest]?,
                               previousEarliestFreshUntil: Date?,
                               at now: Date = Date(),
-                              leadTime: TimeInterval = leaseRenewalLeadTime) -> (publish: Bool, visualChange: Bool, digests: [AccountDigest], earliestFreshUntil: Date?) {
+                              leadTime: TimeInterval = leaseRenewalLeadTime(pollInterval: 60)) -> (publish: Bool, visualChange: Bool, digests: [AccountDigest], earliestFreshUntil: Date?) {
         let digests = snapshot.accounts.map { account in
             AccountDigest(
                 id: account.id,
@@ -132,13 +140,13 @@ final class WidgetSnapshotPublisher {
     func submit(_ snapshot: TokenBarWidgetSnapshot) {
         latestSnapshot = snapshot
         guard !pausedForSleep, publishingEnabled else { return }
-        let now = Date()
+        let now = now()
         let decision = Self.shouldPublish(
             snapshot,
             previousDigests: lastPublishedDigests,
             previousEarliestFreshUntil: lastEarliestFreshUntil,
             at: now,
-            leadTime: Self.leaseRenewalLeadTime
+            leadTime: Self.leaseRenewalLeadTime(pollInterval: currentMaxPollInterval(snapshot))
         )
         guard decision.publish || pendingWrites > 0 || snapshot.accountCount != lastPublishedAccountCount else { return }
 
@@ -165,7 +173,7 @@ final class WidgetSnapshotPublisher {
                 self.previousAccountIDs = ids
                 guard !self.pausedForSleep else { return }
                 self.forceReload = false
-                self.requestReload(immediately: forceReload || structuralChange || (visualChange && Date().timeIntervalSince(self.lastReload) >= 15))
+                self.requestReload(immediately: forceReload || structuralChange || (visualChange && self.now().timeIntervalSince(self.lastReload) >= 15))
             }
         }
     }
@@ -177,11 +185,11 @@ final class WidgetSnapshotPublisher {
     }
 
     private func requestReload(immediately: Bool) {
-        let delay = Self.minimumReloadInterval - Date().timeIntervalSince(lastReload)
+        let delay = Self.minimumReloadInterval - now().timeIntervalSince(lastReload)
         if immediately || delay <= 0 {
             pendingReload?.cancel()
             pendingReload = nil
-            lastReload = Date()
+            lastReload = now()
             Diagnostics.shared.recordWidgetReload(delay: pendingReloadStarted.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0)
             pendingReloadStarted = nil
             reload()

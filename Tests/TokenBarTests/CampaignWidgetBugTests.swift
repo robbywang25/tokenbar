@@ -162,7 +162,8 @@ final class CampaignWidgetBugTests: XCTestCase {
         var next = first; next.generatedAt = now.addingTimeInterval(60)
         next.accounts[0].observedAt = next.generatedAt; next.accounts[0].freshUntil = next.generatedAt.addingTimeInterval(120)
         XCTAssertTrue(WidgetSnapshotPublisher.shouldPublish(next, previousDigests: baseline.digests,
-            previousEarliestFreshUntil: baseline.earliestFreshUntil, at: next.generatedAt).publish)
+            previousEarliestFreshUntil: baseline.earliestFreshUntil, at: next.generatedAt,
+            leadTime: WidgetSnapshotPublisher.leaseRenewalLeadTime(pollInterval: 60)).publish)
     }
     func testTimelineKeepsRankingAndCardExpiryBeyondNextReadButDropsSupersededRefreshEntries() {
         let nextRead = now.addingTimeInterval(900)
@@ -225,8 +226,10 @@ final class CampaignWidgetBugTests: XCTestCase {
     }
 
     func testRenewalLeadCoversPollingAndThrottledReloadWithSpareTime() {
-        XCTAssertGreaterThan(WidgetSnapshotPublisher.leaseRenewalLeadTime,
-            60 + WidgetSnapshotPublisher.minimumReloadInterval)
+        for interval in [10.0, 60, 120] {
+            XCTAssertEqual(WidgetSnapshotPublisher.leaseRenewalLeadTime(pollInterval: interval),
+                interval + WidgetSnapshotPublisher.minimumReloadInterval + 5)
+        }
     }
 
     @MainActor

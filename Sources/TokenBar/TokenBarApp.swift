@@ -42,7 +42,14 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     private var store: AppStore { cloud.store }
     private var observation: AnyCancellable?
     private let expiryNotice = ExpiryNoticeController()
-    private let widgetPublisher = WidgetSnapshotPublisher()
+    private lazy var widgetPublisher = WidgetSnapshotPublisher(currentMaxPollInterval: { [weak self] snapshot in
+        guard let store = self?.store else { return 60 }
+        let ids = Set(snapshot.accounts.map(\.id))
+        return store.accounts.filter { $0.enabled && ids.contains($0.id) }.map { account in
+            let connection = store.snapshotSources.first { $0.id == account.snapshotSourceID }?.connection ?? account
+            return store.refreshScheduler.pollingInterval(for: connection)
+        }.max() ?? store.refreshSeconds
+    })
     private let panel = DashboardPanelState()
     private var policyObservation: AnyCancellable?
     private var popoverPolicy = PopoverPolicy(signingInWithCode: false, fileExporterPresented: false)
