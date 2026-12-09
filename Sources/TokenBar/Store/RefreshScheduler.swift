@@ -11,7 +11,9 @@ final class RefreshScheduler {
     private var pendingBypass = false
     private var pendingHistoryOnly = true
     private var pendingScheduled = true
-    private var refreshStarting = false
+    private var visibilityToken: UInt64?
+    private var nextVisibilityToken: UInt64 = 0
+    private var refreshStarting: Bool { visibilityToken != nil }
     private var clock: Timer?
     private var poll: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -90,7 +92,7 @@ final class RefreshScheduler {
         running = false
         pausedForSleep = false
         pendingRefresh = false; pendingBypass = false; pendingHistoryOnly = true; pendingScheduled = true
-        refreshStarting = false
+        visibilityToken = nil
         backoff = RefreshBackoff()
         lastPolled = [:]
         poll?.invalidate(); poll = nil; clock?.invalidate(); clock = nil
@@ -386,11 +388,16 @@ final class RefreshScheduler {
             } ?? true)
         }) else { schedulePoll(); return }
         poll?.invalidate(); poll = nil
-        refreshStarting = true
+        nextVisibilityToken &+= 1
+        let token = nextVisibilityToken
+        visibilityToken = token
         let generation = store.profileGeneration
         Task { [weak self] in
-            guard let self, self.store.profileGeneration == generation else { return }
-            self.refreshStarting = false
+            guard let self, self.visibilityToken == token else { return }
+            self.visibilityToken = nil
+            guard self.store.profileGeneration == generation, !self.pausedForSleep, !self.store.isStopped else {
+                self.schedulePoll(); return
+            }
             await self.refresh(bypassBackoff: false)
         }
     }
@@ -411,7 +418,10 @@ final class RefreshScheduler {
             guard backoff.shouldRefresh(key, at: now, bypassBackoff: false) else { return pollInterval }
             let interval = pollingInterval(for: account)
             rebaseFuturePoll(key, at: now, interval: interval)
-            return lastPolled[key].map { max(allowCatchUp ? 0.1 : interval, $0.addingTimeInterval(interval).timeIntervalSince(now)) } ?? pollInterval
+            return lastPolled[key].map {
+                let remaining = $0.addingTimeInterval(interval).timeIntervalSince(now)
+                return remaining > 0.1 ? remaining : (allowCatchUp ? 0.1 : interval)
+            } ?? pollInterval
         }.min() ?? pollInterval
         let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in

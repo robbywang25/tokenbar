@@ -300,6 +300,46 @@ final class RefreshSchedulerTests: XCTestCase {
     }
 
     @MainActor
+    func testPopoverVisibilityKeepsRemainingDelayOfPollThatIsNotYetDue() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        var instant = Date()
+        scheduler.now = { instant }
+        scheduler.start()
+        await scheduler.refresh(bypassBackoff: false, scheduled: true)
+        instant = instant.addingTimeInterval(6)
+        scheduler.setVisibility(panel: true, refreshIfNeeded: false)
+        let next = try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn)
+        XCTAssertLessThan(next, 5)
+    }
+
+    @MainActor
+    func testVisibilityRefreshQueuedBeforeSleepDoesNotRunWhilePaused() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        scheduler.start()
+        store.readings = [:]
+        var rounds = 0
+        store.beforeRefresh = { rounds += 1 }
+        scheduler.setVisibility(window: true)
+        scheduler.pauseForIdle()
+        for _ in 0..<200 { await Task.yield() }
+        XCTAssertEqual(rounds, 0)
+        scheduler.setVisibility(window: false)
+        scheduler.setVisibility(window: true)
+        for _ in 0..<1000 where rounds == 0 { await Task.yield() }
+        XCTAssertEqual(rounds, 0, "paused scheduler must not refresh on visibility")
+    }
+
+    @MainActor
     func testBackwardClockChangeMakesPollDueAndRebasesNextTimer() async throws {
         for scheduleBeforeRefresh in [false, true] {
             let fixture = try Fixture()
