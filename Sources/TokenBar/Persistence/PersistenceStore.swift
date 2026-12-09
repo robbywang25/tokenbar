@@ -40,6 +40,7 @@ private struct EncodedPersistenceEnvelope<Value: Encodable>: Encodable {
 final class PersistenceStore {
     let directory: URL
     private(set) var writeCounts: [String: Int] = [:]
+    private(set) var writeBytes: [String: Int] = [:]
     private var unreadable: Set<String> = []
     private var lastBytes: [String: Data] = [:]
 
@@ -144,6 +145,7 @@ final class PersistenceStore {
             guard renameat(directoryFD, temporary, directoryFD, name) == 0 else { throw PersistenceError.unavailable }
             lastBytes[name] = data
             writeCounts[name, default: 0] += 1
+            writeBytes[name, default: 0] += data.count
             return true
         }
     }

@@ -30,6 +30,7 @@ final class WidgetSnapshotPublisher {
     private var pendingWrites = 0
     private var lastReload: Date = .distantPast
     private var pendingReload: DispatchWorkItem?
+    private var pendingReloadStarted: TimeInterval?
     private var previousAccountIDs: [UUID]?
     private var lastPublishedDigests: [AccountDigest]?
     private var lastEarliestFreshUntil: Date?
@@ -61,6 +62,7 @@ final class WidgetSnapshotPublisher {
                     self?.pausedForSleep = true
                     self?.pendingReload?.cancel()
                     self?.pendingReload = nil
+                    self?.pendingReloadStarted = nil
                 }
             })
         }
@@ -180,8 +182,13 @@ final class WidgetSnapshotPublisher {
             pendingReload?.cancel()
             pendingReload = nil
             lastReload = Date()
+            Diagnostics.shared.recordWidgetReload(delay: pendingReloadStarted.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0)
+            pendingReloadStarted = nil
             reload()
-        } else if pendingReload == nil {
+        } else {
+            Diagnostics.shared.recordWidgetDeferral()
+            guard pendingReload == nil else { return }
+            pendingReloadStarted = ProcessInfo.processInfo.systemUptime
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.pausedForSleep else { return }
                 self.pendingReload = nil

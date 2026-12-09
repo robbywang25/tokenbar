@@ -89,6 +89,7 @@ private struct ProfileDashboardView: View {
     @State private var sourcePendingDisconnect: SnapshotSource?
     @State private var thresholdDraftText = ""
     @State private var thresholdDraftError: String?
+    @State private var diagnosticsCopied = false
 
     init(store: AppStore, cloud: GodWorkspace? = nil, panel: DashboardPanelState? = nil,
          initialSection: DashboardSection = .accounts, fillsWindow: Bool = false,
@@ -1145,6 +1146,24 @@ private struct ProfileDashboardView: View {
                 Divider()
             }
             menuQuotaSettings
+            Divider()
+            HStack(spacing: 8) {
+                Button("复制脱敏诊断") {
+                    let report = Diagnostics.shared.report(persistence: store.persistence, polling: store.refreshScheduler.diagnosticsPollingState)
+                    NSPasteboard.general.clearContents()
+                    diagnosticsCopied = NSPasteboard.general.setString(report, forType: .string)
+                }
+                .buttonStyle(.link)
+                if diagnosticsCopied { Text("已复制").foregroundStyle(.secondary) }
+            }
+            .font(.caption)
+            .task(id: diagnosticsCopied) {
+                guard diagnosticsCopied else { return }
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                    diagnosticsCopied = false
+                } catch {}
+            }
         }
         .font(.subheadline).padding(14)
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
