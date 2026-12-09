@@ -1,4 +1,5 @@
 import Foundation
+import TokenBarWidgetShared
 
 struct ClaudeResetDeadline: Identifiable, Equatable {
     let id: String
@@ -6,7 +7,7 @@ struct ClaudeResetDeadline: Identifiable, Equatable {
     let date: Date?
 
     static func rows(account: AccountConfig, reading: AccountReading) -> [ClaudeResetDeadline] {
-        let basePrefix = AccountConfig.splitNumberedLabel(account.menuAgentPrefix).base
+        let basePrefix = ProviderCatalog.splitNumberedLabel(account.menuAgentPrefix).base
         guard ["Claude", "Anthropic"].contains(basePrefix) else { return [] }
         func reset(ids: [String], labels: [String]) -> Date? {
             let window = reading.visibleWindows.first {

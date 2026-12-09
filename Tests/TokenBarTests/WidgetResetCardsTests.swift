@@ -70,10 +70,10 @@ final class WidgetResetCardsTests: XCTestCase {
         store.readings[config.id] = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
             windows: (0..<4).map { QuotaWindow(id: "window-\($0)", label: "额度 \($0)", remainingPercent: Double(40 + $0)) },
             credits: 0, resetCardsAvailable: 2, email: "cards@example.com")
-        store.setMenuQuota(accountID: config.id, windowID: "window-0", enabled: true)
-        store.setMenuQuota(accountID: config.id, windowID: "window-1", enabled: true)
-        store.setMenuQuota(accountID: config.id, windowID: "window-2", enabled: true)
-        let selection = store.selectedMenuMetricIDs
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == config.id && $0.windowID == "window-0" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == config.id && $0.windowID == "window-1" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == config.id && $0.windowID == "window-2" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        let selection = store.menuBarPresenter.effectiveMenuSelection
         let projected = try XCTUnwrap(store.widgetSnapshot(at: now))
         try projected.validate()
         let row = try XCTUnwrap(projected.accounts.first)
@@ -81,7 +81,7 @@ final class WidgetResetCardsTests: XCTestCase {
         XCTAssertEqual(row.metrics.map(\.id), ["window-0", "window-1", "credits"])
         XCTAssertEqual(row.displayMetrics(limit: 2).map(\.value), ["40%", "0 点"])
         XCTAssertEqual(row.resetCardsLabel(at: now), "重置卡 2")
-        XCTAssertEqual(store.selectedMenuMetricIDs, selection)
+        XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection, selection)
         XCTAssertEqual(store.accounts, [config])
         store.readings[config.id]?.credits = nil
         let noPoints = try XCTUnwrap(store.widgetSnapshot(at: now)).accounts[0]

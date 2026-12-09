@@ -1,6 +1,5 @@
 import Foundation
 import TokenBarWidgetShared
-import CoreFoundation
 
 enum QuotaHistoryRange: String, Codable, CaseIterable, Identifiable {
     case hour = "1h", day = "24h", week = "7d"
@@ -38,9 +37,9 @@ struct QuotaUsageTrend: Codable, Equatable {
               value["unit"] as? String == "percentage-points",
               let status = value["status"] as? String, ["ready", "stale", "collecting", "unavailable"].contains(status),
               let from = instant(value["from"]), let to = instant(value["to"]),
-              let bucket = number(value["bucketSeconds"]),
+              let bucket = ProviderClient.number(value["bucketSeconds"]),
               [(3_600.0, 300.0), (86_400, 3_600), (604_800, 21_600)].contains(where: { to.timeIntervalSince(from) == $0.0 && bucket == $0.1 }),
-              let coverage = number(value["coverageSeconds"]), coverage >= 0, coverage <= to.timeIntervalSince(from),
+              let coverage = ProviderClient.number(value["coverageSeconds"]), coverage >= 0, coverage <= to.timeIntervalSince(from),
               let rows = value["balancePoints"] as? NSArray, rows.count <= 512 else { return nil }
         var points: [QuotaBalancePoint] = []
         points.reserveCapacity(rows.count)
@@ -49,15 +48,14 @@ struct QuotaUsageTrend: Codable, Equatable {
             guard let row = rawRow as? NSDictionary,
                   let at = instant(row[atKey]), at >= from, at <= to,
                   points.last.map({ at > $0.at }) ?? true,
-                  let remaining = number(row[remainingKey]), (0...100).contains(remaining),
-                  let connectNumber = row[connectKey] as? NSNumber,
-                  CFGetTypeID(connectNumber) == CFBooleanGetTypeID() else { return nil }
-            let connected = points.last.map { connectNumber.boolValue && remaining <= $0.remaining } ?? false
+                  let remaining = ProviderClient.number(row[remainingKey]), (0...100).contains(remaining),
+                  let connect = ProviderClient.boolean(row[connectKey]) else { return nil }
+            let connected = points.last.map { connect && remaining <= $0.remaining } ?? false
             points.append(QuotaBalancePoint(at: at, remaining: remaining, connect: connected))
         }
         var used: Double?
         if let rawUsed = value["totalUsed"], !(rawUsed is NSNull) {
-            guard let amount = number(rawUsed), amount >= 0, amount <= 9_007_199_254_740_991 else { return nil }
+            guard let amount = ProviderClient.number(rawUsed), amount >= 0, amount <= 9_007_199_254_740_991 else { return nil }
             used = coverage > 0 ? amount : nil
         }
         var observed: Date?
@@ -67,11 +65,6 @@ struct QuotaUsageTrend: Codable, Equatable {
         }
         return Self(status: status, from: from, to: to, bucketSeconds: bucket,
                     balancePoints: points, totalUsed: used, coverageSeconds: coverage, observedAt: observed)
-    }
-
-    static func number(_ raw: Any?) -> Double? {
-        guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
-        return n.doubleValue
     }
 
     static func instant(_ raw: Any?) -> Date? {

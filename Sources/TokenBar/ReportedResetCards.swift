@@ -44,7 +44,7 @@ struct ReportedResetCards: Codable, Equatable {
 
     static func parse(_ raw: Any?) -> Self? {
         guard let value = raw as? [String: Any],
-              let amount = QuotaUsageTrend.number(value["available"]), amount.rounded() == amount,
+              let amount = ProviderClient.number(value["available"]), amount.rounded() == amount,
               amount >= 0, amount <= Double(TokenBarWidgetConstants.maximumResetCards),
               let source = value["provenance"] as? String, let provenance = Provenance(rawValue: source) else { return nil }
         func optionalInstant(_ raw: Any?) -> (valid: Bool, date: Date?) {

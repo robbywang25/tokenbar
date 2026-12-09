@@ -60,11 +60,11 @@ final class CampaignWidgetBugTests: XCTestCase {
     func testInvalidNoticeStateIsRejectedBeforeReplacingSavedFile() throws {
         try fixture { root, defaults in
             let store = AppStore(directory: root, startTimers: false, defaults: defaults)
-            store.persistInsights()
+            store.storeInsights.persistInsights()
             let file = root.appendingPathComponent("quota-insights.json")
             let original = try Data(contentsOf: file)
             store.insightState.seen["invalid"] = now
-            store.persistInsights()
+            store.storeInsights.persistInsights()
             XCTAssertEqual(try Data(contentsOf: file), original)
             XCTAssertTrue(store.issues.contains { $0.key == .insightsWriteFailed })
         }

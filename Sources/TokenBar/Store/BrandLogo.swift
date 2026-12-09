@@ -9,7 +9,7 @@ struct MenuBarTitle {
         let value: String
         var freshness: FreshnessLevel = .fresh
         // The display prefix has already applied the catalog's preserveNumber rule.
-        var logoNumber: String { AccountConfig.splitNumberedLabel(prefix).suffix.trimmingCharacters(in: .whitespaces) }
+        var logoNumber: String { ProviderCatalog.splitNumberedLabel(prefix).suffix.trimmingCharacters(in: .whitespaces) }
     }
     enum Segment: Equatable {
         case text(String)

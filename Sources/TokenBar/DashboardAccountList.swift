@@ -1,21 +1,11 @@
 import Foundation
+import TokenBarWidgetShared
 
 struct DashboardAccountGroup: Identifiable {
     let id: String
     var accounts: [AccountConfig]
 
-    var title: String {
-        switch id {
-        case "openai": return "OpenAI"
-        case "anthropic": return "Anthropic"
-        case "xai": return "xAI"
-        case "cursor": return "Cursor"
-        case "today": return "TodayAI"
-        case "google": return "Google"
-        case "antigravity": return "Antigravity"
-        default: return "其他"
-        }
-    }
+    var title: String { ProviderDisplayMetadata.groupTitle(id) }
 }
 
 struct DashboardAccountList {

@@ -189,10 +189,10 @@ final class WidgetSnapshotTests: XCTestCase {
                 QuotaWindow(id: "reserve", label: "Reserve", remainingPercent: 100, group: "reserve")
             ], credits: 80)
         }
-        store.setMenuQuota(accountID: first.id, windowID: "one", enabled: false)
-        store.setMenuQuota(accountID: third.id, windowID: "three", enabled: true)
-        let credits = try XCTUnwrap(store.availableMenuMetrics.first(where: { $0.accountID == third.id && $0.kind == .credits }))
-        store.setMenuMetric(credits, enabled: true)
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == first.id && $0.windowID == "one" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: false) }
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == third.id && $0.windowID == "three" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        let credits = try XCTUnwrap(store.menuBarPresenter.availableMenuMetrics.first(where: { $0.accountID == third.id && $0.kind == .credits }))
+        store.menuBarPresenter.setMenuMetric(credits, enabled: true)
         let snapshot = try XCTUnwrap(store.widgetSnapshot(at: now))
         XCTAssertEqual(snapshot.accounts.map(\.id), [third.id, first.id, second.id])
         XCTAssertEqual(snapshot.accounts[0].metrics.map(\.label), ["第三额度", "剩余点数", "第一额度"])
@@ -240,8 +240,8 @@ final class WidgetSnapshotTests: XCTestCase {
         }
 
         // Select hidden and low accounts in menu to verify priority tier still wins over selection.
-        store.setMenuQuota(accountID: hidden.id, windowID: "weekly", enabled: true)
-        store.setMenuQuota(accountID: lowTodayCN.id, windowID: "weekly", enabled: true)
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == hidden.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == lowTodayCN.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
 
         let snapshot = try XCTUnwrap(store.widgetSnapshot(at: now))
         try snapshot.validate()

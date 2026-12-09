@@ -24,7 +24,7 @@ final class RefreshBoundaryTests: XCTestCase {
         XCTAssertTrue(store.readings[fixture.account.id]?.windows.isEmpty == true)
         XCTAssertEqual(store.accounts.map(\.id), [fixture.account.id, independent.id])
         XCTAssertEqual(store.readings[independent.id]?.windows.first?.remainingPercent, 42)
-        XCTAssertFalse(store.menuTitle.contains("73"))
+        XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle.contains("73"))
         let persisted = fixture.store(client: client)
         defer { persisted.stop() }
         XCTAssertEqual(persisted.readings[fixture.account.id]?.status, .needsAuth)
@@ -113,8 +113,8 @@ final class RefreshBoundaryTests: XCTestCase {
             connection.sourceAccountID = "known"
             let pending = Task { () -> Bool in
                 do {
-                    if subscribes { try await store.connectSnapshotSource(connection) }
-                    else { try await store.connect(connection) }
+                    if subscribes { try await store.accountRegistry.connectSnapshotSource(connection) }
+                    else { try await store.accountRegistry.connect(connection) }
                     return false
                 } catch is CancellationError { return true }
                 catch { XCTFail("Unexpected connection error: \(error)"); return false }

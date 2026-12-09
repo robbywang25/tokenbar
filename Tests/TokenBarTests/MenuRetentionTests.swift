@@ -17,15 +17,15 @@ final class MenuRetentionTests: XCTestCase {
             sourceCollectedAt: observed)
         store.readings[f.id] = cached
         store.rememberMenuReadings()
-        store.setMenuQuota(accountID: f.id, windowID: "weekly", enabled: true)
-        let credits = try XCTUnwrap(store.availableMenuMetrics.first { $0.kind == .credits })
-        store.setMenuMetric(credits, enabled: true)
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == f.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        let credits = try XCTUnwrap(store.menuBarPresenter.availableMenuMetrics.first { $0.kind == .credits })
+        store.menuBarPresenter.setMenuMetric(credits, enabled: true)
         store.readings[f.id] = AccountReading(status: .unavailable, checkedAt: now)
-        XCTAssertEqual(store.menuTitle, "~67% · ~125")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~67% · ~125")
         let time = try XCTUnwrap(FreshnessLevel.stale.observationText(observedAt: observed, at: now))
-        XCTAssertTrue(store.menuTooltip.contains(time))
-        XCTAssertTrue(store.menuTooltip.contains("~125 点"))
-        XCTAssertEqual(store.menuBarTitle.segments, [.staleValue("~67%"), .text(" · "), .staleValue("~125")])
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains(time))
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("~125 点"))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().title.segments, [.staleValue("~67%"), .text(" · "), .staleValue("~125")])
     }
 
     @MainActor
@@ -40,36 +40,36 @@ final class MenuRetentionTests: XCTestCase {
         for account in store.accounts {
             store.readings[account.id] = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
                 windows: [QuotaWindow(id: "week", label: "每周", remainingPercent: 63)])
-            store.setMenuQuota(accountID: account.id, windowID: "week", enabled: true)
+            if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == account.id && $0.windowID == "week" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
         }
         XCTAssertEqual(store.orderedAccounts.map(\.id), [original[0], original[5], original[1], original[4], original[3], original[2]])
-        XCTAssertEqual(store.availableMenuMetrics.map(\.accountID), store.orderedAccounts.map(\.id))
+        XCTAssertEqual(store.menuBarPresenter.availableMenuMetrics.map(\.accountID), store.orderedAccounts.map(\.id))
         XCTAssertEqual(store.accounts.map(\.id), original)
-        XCTAssertEqual(store.selectedMenuMetricIDs.count, 6)
+        XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection.count, 6)
     }
 
     @MainActor
     func testFailedRefreshRetainsNumbersAcrossRestartButNeverMakesAlertsOrReadingFresh() async throws {
         let f = try MenuFixture(); defer { f.remove() }
         try f.write(percent: 67)
-        let store = f.store(); try await store.connect(f.account)
+        let store = f.store(); try await store.accountRegistry.connect(f.account)
         let observed = try XCTUnwrap(store.readings[f.account.id]?.lastSuccessAt)
         try Data("unavailable fixture".utf8).write(to: f.file)
         await store.refresh()
-        XCTAssertEqual(store.menuTitle, "~67%")
-        XCTAssertTrue(store.menuTooltip.contains("上次 "))
-        XCTAssertTrue(store.menuTooltip.contains("暂时不可用"))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~67%")
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("上次 "))
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("暂时不可用"))
         XCTAssertNil(store.readings[f.account.id]?.lastSuccessAt)
         XCTAssertFalse(store.readings[f.account.id]!.isFresh(at: Date()))
-        XCTAssertNil(store.takeNextExpiryNotice())
+        XCTAssertNil(store.storeInsights.nextNotice(at: nil, only: .useBeforeReset)?.expiry)
         let restored = f.store()
-        XCTAssertEqual(restored.menuTitle, "~67%")
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~67%")
         let data = try f.persistedCache()
         XCTAssertEqual(data[f.account.id.uuidString]?.menu?.reading.lastSuccessAt, observed)
         try f.write(percent: 54)
         await restored.refresh()
-        XCTAssertEqual(restored.menuTitle, "54%")
-        XCTAssertFalse(restored.menuTooltip.contains("上次 "))
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "54%")
+        XCTAssertFalse(restored.menuBarPresenter.statusItemSnapshot().toolTip.contains("上次 "))
     }
 
     @MainActor
@@ -77,32 +77,32 @@ final class MenuRetentionTests: XCTestCase {
         for change in ["email", "identity", "epoch", "source"] {
             let f = try MenuFixture(); defer { f.remove() }
             try f.write(percent: 67)
-            let store = f.store(); try await store.connect(f.account)
+            let store = f.store(); try await store.accountRegistry.connect(f.account)
             if change == "source" {
                 var account = f.account; account.location += ".different"
                 try JSONEncoder().encode([account]).write(to: f.state.appendingPathComponent("accounts.json"))
-                XCTAssertEqual(f.store().menuTitle, "—")
-                XCTAssertEqual(f.store().menuTitle, "—", "Invalidation must survive a second restart.")
+                XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "—")
+                XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "—", "Invalidation must survive a second restart.")
                 continue
             }
             try f.write(percent: nil, status: "needs_auth", email: change == "email" ? "new@example.test" : "old@example.test",
                 identity: change == "identity" ? "different" : "one",
                 epoch: change == "epoch" ? "12345678-1234-1234-1234-123456789abc" : "12345678-1234-1234-1234-123456789aaa")
             await store.refresh()
-            XCTAssertEqual(store.menuTitle, "—", change)
-            XCTAssertEqual(f.store().menuTitle, "—", change)
+            XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—", change)
+            XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "—", change)
         }
     }
 
     @MainActor
     func testSameIdentityAuthenticationFailureKeepsLastValueAndRemovalDeletesIt() async throws {
         let f = try MenuFixture(); defer { f.remove() }
-        try f.write(percent: 67); let store = f.store(); try await store.connect(f.account)
+        try f.write(percent: 67); let store = f.store(); try await store.accountRegistry.connect(f.account)
         try f.write(percent: nil, status: "needs_auth"); await store.refresh()
-        XCTAssertEqual(store.menuTitle, "~67%")
-        XCTAssertTrue(store.menuTooltip.contains("需要登录"))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~67%")
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("需要登录"))
         store.remove(f.account)
-        XCTAssertEqual(f.store().menuTitle, "—")
+        XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "—")
         let cache = try f.persistedCache()
         XCTAssertTrue(cache.isEmpty)
     }
@@ -110,14 +110,14 @@ final class MenuRetentionTests: XCTestCase {
     @MainActor
     func testExplicitInvalidDataClearsFallbackAndDemoDoesNotReplaceLiveCache() async throws {
         let f = try MenuFixture(); defer { f.remove() }
-        try f.write(percent: 67); let store = f.store(); try await store.connect(f.account)
+        try f.write(percent: 67); let store = f.store(); try await store.accountRegistry.connect(f.account)
         let file = f.state.appendingPathComponent("reading-cache.json"), before = try Data(contentsOf: file)
         store.loadDemo(); await store.refresh()
         XCTAssertEqual(try Data(contentsOf: file), before)
         store.exitDemo()
         try f.write(percent: nil, status: "unavailable", reason: "invalid_data"); await store.refresh()
-        XCTAssertEqual(store.menuTitle, "—")
-        XCTAssertEqual(f.store().menuTitle, "—")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
+        XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "—")
     }
 
     @MainActor
@@ -130,7 +130,7 @@ final class MenuRetentionTests: XCTestCase {
             let cache = MenuReadingCache(account: f.account, reading: reading)
             try JSONEncoder().encode([f.account.id: cache]).write(to: f.state.appendingPathComponent("menu-readings.json"))
             let store = f.store()
-            XCTAssertEqual(store.menuTitle, "—")
+            XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
         }
     }
 
@@ -140,20 +140,20 @@ final class MenuRetentionTests: XCTestCase {
         let originals = try f.seedLegacyCaches()
         let store = f.store()
         XCTAssertEqual(store.readings[f.account.id]?.status, .needsAuth)
-        XCTAssertEqual(store.menuTitle, "~67%")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~67%")
         XCTAssertEqual(store.accountEmail(f.account), "legacy@example.test")
         let record = try XCTUnwrap(f.persistedCache()[f.account.id.uuidString])
         XCTAssertEqual(record.sourceSignature, AccountEmail.sourceSignature(f.account))
         XCTAssertEqual(record.reading?.status, .needsAuth)
         XCTAssertEqual(record.menu?.reading.visibleWindows.first?.remainingPercent, 67)
         XCTAssertEqual(record.email?.email, "legacy@example.test")
-        XCTAssertEqual(f.store().menuTitle, "~67%")
+        XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "~67%")
         try f.write(percent: 54, email: "legacy@example.test")
         await store.refresh()
-        XCTAssertEqual(store.menuTitle, "54%")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "54%")
         store.remove(f.account)
         XCTAssertTrue(try f.persistedCache().isEmpty)
-        XCTAssertEqual(f.store().menuTitle, "—")
+        XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "—")
         for (name, data) in originals {
             XCTAssertEqual(try Data(contentsOf: f.state.appendingPathComponent(name)), data, name)
         }
@@ -169,13 +169,13 @@ final class MenuRetentionTests: XCTestCase {
         let store = f.store()
         XCTAssertNil(store.readings[f.account.id])
         XCTAssertNil(store.accountEmail(f.account))
-        XCTAssertEqual(store.menuTitle, "—")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
         XCTAssertNotNil(store.errorMessage)
         await store.refresh()
         XCTAssertEqual(try Data(contentsOf: cache), broken)
         let restarted = f.store()
         XCTAssertNil(restarted.accountEmail(f.account))
-        XCTAssertEqual(restarted.menuTitle, "—")
+        XCTAssertEqual(restarted.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
         XCTAssertEqual(try Data(contentsOf: cache), broken)
         for (name, data) in originals {
             XCTAssertEqual(try Data(contentsOf: f.state.appendingPathComponent(name)), data, name)

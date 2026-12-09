@@ -18,9 +18,3 @@ struct PopoverPolicy: Equatable {
 
     var dismissesOnFocusLoss: Bool { !signingInWithCode && !fileExporterPresented && !pinned }
 }
-
-@MainActor
-func menuPanelDismissesOnFocusLoss(_ authentication: GodAuthentication, presentationActive: Bool = false, pinned: Bool = false) -> Bool {
-    PopoverPolicy(signingInWithCode: authentication.isSigningIn && !(authentication.userCode ?? "").isEmpty,
-                  fileExporterPresented: presentationActive, pinned: pinned).dismissesOnFocusLoss
-}

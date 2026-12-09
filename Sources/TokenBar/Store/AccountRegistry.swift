@@ -86,7 +86,7 @@ final class AccountRegistry {
     }
     func connectSnapshotSource(_ config: AccountConfig, secret: String? = nil) async throws {
         let store = self.store
-        try store.requireWritableAccounts()
+        try store.storePersistence.requireWritableAccounts()
         guard !store.isStopped else { throw CancellationError() }
         guard !store.connecting, !store.snapshotSourcesReadFailed, store.snapshotSources.count < 30,
               config.provider == .snapshot,
@@ -211,7 +211,7 @@ final class AccountRegistry {
     }
     func connect(_ config: AccountConfig, secret: String? = nil) async throws {
         let store = self.store
-        try store.requireWritableAccounts()
+        try store.storePersistence.requireWritableAccounts()
         guard !store.isStopped else { throw CancellationError() }
         guard !store.connecting, store.accounts.count < 1_000 else { throw ProviderError.invalidConfiguration }
         let generation = store.profileGeneration
@@ -256,7 +256,7 @@ final class AccountRegistry {
     }
     @discardableResult
     func remove(_ config: AccountConfig) -> Error? {
-        do { try store.requireWritableAccounts() } catch { return error }
+        do { try store.storePersistence.requireWritableAccounts() } catch { return error }
         var updated = store.accounts
         updated.removeAll { $0.id == config.id }
         do {

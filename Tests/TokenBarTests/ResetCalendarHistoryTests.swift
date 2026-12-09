@@ -188,13 +188,13 @@ final class ResetCalendarHistoryTests: XCTestCase {
         try FileManager.default.createDirectory(at: f.state, withIntermediateDirectories: true)
         let file = f.state.appendingPathComponent(ResetCalendarHistory.fileName)
         try Data("broken original".utf8).write(to: file)
-        let store = f.store();try await store.connect(f.account)
+        let store = f.store();try await store.accountRegistry.connect(f.account)
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "broken original")
         XCTAssertEqual(store.errorMessage, "重置历史未能读取，原文件已保留。")
         let another = try Fixture();defer { another.remove() };try another.publish(reset: Date().addingTimeInterval(-1))
         let fresh = another.store()
         try FileManager.default.createDirectory(at: another.state.appendingPathComponent(ResetCalendarHistory.fileName), withIntermediateDirectories: true)
-        try await fresh.connect(another.account)
+        try await fresh.accountRegistry.connect(another.account)
         XCTAssertEqual(fresh.errorMessage, ResetCalendarHistory.persistenceError)
     }
 

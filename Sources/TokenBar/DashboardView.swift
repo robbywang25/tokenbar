@@ -151,8 +151,8 @@ private struct ProfileDashboardView: View {
                 guard store.profileGeneration == generation, !store.isStopped else { return }
                 let trimmed = presetName.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard isValidPresetName(trimmed, editingID: editingPresetID) else { return }
-                if let id = editingPresetID { store.renameMenuPreset(id: id, name: trimmed) }
-                else { store.createMenuPreset(name: trimmed) }
+                if let id = editingPresetID { store.menuPresetsController.rename(id: id, name: trimmed) }
+                else { store.menuPresetsController.create(name: trimmed) }
             }
             .disabled(!isValidPresetName(presetName.trimmingCharacters(in: .whitespacesAndNewlines), editingID: editingPresetID))
         }
@@ -160,7 +160,7 @@ private struct ProfileDashboardView: View {
             Button("删除组合", role: .destructive) {
                 guard store.profileGeneration == generation, !store.isStopped,
                       let id = deletingPresetID else { return }
-                store.deleteMenuPreset(id: id)
+                store.menuPresetsController.delete(id: id)
             }
             Button("取消", role: .cancel) { }
         } message: {
@@ -180,13 +180,13 @@ private struct ProfileDashboardView: View {
                 Button("改为关闭此账号") {
                     accountPendingRemoval = nil
                     guard store.profileGeneration == generation, !store.isStopped else { return }
-                    store.setAccountEnabled(account, enabled: false)
+                    store.accountRegistry.setAccountEnabled(account, enabled: false)
                 }
             }
             Button("取消", role: .cancel) { accountPendingRemoval = nil }
         } message: {
             if let account = accountPendingRemoval {
-                Text("将从本机移除「\(store.accountIdentityLabel(account)) · \(account.displayService)」及对应重置历史。若只想暂停采集并隐藏，可选「改为关闭此账号」。")
+                Text("将从本机移除「\(store.accountRegistry.accountIdentityLabel(account)) · \(account.displayService)」及对应重置历史。若只想暂停采集并隐藏，可选「改为关闭此账号」。")
             }
         }
         .confirmationDialog(
@@ -198,7 +198,7 @@ private struct ProfileDashboardView: View {
                 Button("断开来源并移除子账号", role: .destructive) {
                     sourcePendingDisconnect = nil
                     guard store.profileGeneration == generation, !store.isStopped else { return }
-                    store.disconnectSnapshotSource(source.id)
+                    store.accountRegistry.disconnectSnapshotSource(source.id)
                 }
             }
             Button("取消", role: .cancel) { sourcePendingDisconnect = nil }
@@ -283,13 +283,13 @@ private struct ProfileDashboardView: View {
                         presetName = ""
                         showingPresetName = true
                     }
-                    if store.isMenuPresetModified, let active = store.activeMenuPreset {
+                    if store.menuPresetsController.isModified, let active = store.menuPresetsController.active {
                         Button("放弃未保存修改") {
                             guard store.profileGeneration == generation, !store.isStopped else { return }
                             store.selectMenuPreset(id: active.id)
                         }
                     }
-                    if let active = store.activeMenuPreset {
+                    if let active = store.menuPresetsController.active {
                         Divider()
                         Button("重命名「\(active.name)」") {
                             editingPresetID = active.id
@@ -320,18 +320,18 @@ private struct ProfileDashboardView: View {
                     }
                 }
             } label: {
-                Text((store.activeMenuPreset?.name ?? "组合") + (store.isMenuPresetModified ? " • 已修改" : ""))
+                Text((store.menuPresetsController.active?.name ?? "组合") + (store.menuPresetsController.isModified ? " • 已修改" : ""))
                     .lineLimit(1)
             }
             .menuStyle(.borderlessButton)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityLabel("菜单栏组合")
-            .accessibilityValue((store.activeMenuPreset?.name ?? "未选择") + (store.isMenuPresetModified ? "，已修改" : ""))
+            .accessibilityValue((store.menuPresetsController.active?.name ?? "未选择") + (store.menuPresetsController.isModified ? "，已修改" : ""))
             Spacer(minLength: 0)
-            if store.isMenuPresetModified, let active = store.activeMenuPreset {
+            if store.menuPresetsController.isModified, let active = store.menuPresetsController.active {
                 Button("保存到\(active.name)") {
                     guard store.profileGeneration == generation, !store.isStopped else { return }
-                    store.saveActiveMenuPreset()
+                    store.menuPresetsController.saveActive()
                 }
                 .lineLimit(1)
             }
@@ -364,11 +364,11 @@ private struct ProfileDashboardView: View {
 
     private var accountList: some View {
         let list = store.dashboardAccountList
-        let menuMetrics = expandedAccounts.isEmpty ? [:] : Dictionary(grouping: store.availableMenuMetrics, by: \.accountID)
-        let pinnedIDs = expandedAccounts.isEmpty ? [] : store.selectedMenuMetricIDs
+        let menuMetrics = expandedAccounts.isEmpty ? [:] : Dictionary(grouping: store.menuBarPresenter.availableMenuMetrics, by: \.accountID)
+        let pinnedIDs = expandedAccounts.isEmpty ? [] : store.menuBarPresenter.effectiveMenuSelection
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
-                if !store.enabledAccounts.isEmpty {
+                if !store.accountRegistry.enabledAccounts.isEmpty {
                     HStack(spacing: 8) {
                         Picker("账号筛选", selection: Binding(get: { store.insightPreferences.filter }, set: { filter in
                             // AppKit can deliver a segmented action inside an active
@@ -378,7 +378,7 @@ private struct ProfileDashboardView: View {
                                 var value = store.insightPreferences
                                 guard value.filter != filter else { return }
                                 value.filter = filter
-                                store.updateInsightPreferences(value)
+                                store.storeInsights.updateInsightPreferences(value)
                             }
                         })) {
                             ForEach(QuotaAccountFilter.allCases, id: \.self) { filter in
@@ -389,7 +389,7 @@ private struct ProfileDashboardView: View {
                         CodingOnlyPillToggle(isOn: Binding(get: { store.insightPreferences.codingOnly }, set: { codingOnly in
                             var value = store.insightPreferences
                             value.codingOnly = codingOnly
-                            store.updateInsightPreferences(value)
+                            store.storeInsights.updateInsightPreferences(value)
                         }))
                         Menu {
                             ForEach(list.groups) { group in
@@ -412,7 +412,7 @@ private struct ProfileDashboardView: View {
                     // when individual account cards wrap or expand.
                     VStack(alignment: .leading, spacing: 12) {
                         notices
-                        if store.enabledAccounts.isEmpty {
+                        if store.accountRegistry.enabledAccounts.isEmpty {
                             emptyState
                         } else if list.groups.isEmpty {
                             VStack(spacing: 10) {
@@ -421,7 +421,7 @@ private struct ProfileDashboardView: View {
                                     var value = store.insightPreferences
                                     value.filter = .all
                                     value.codingOnly = false
-                                    store.updateInsightPreferences(value)
+                                    store.storeInsights.updateInsightPreferences(value)
                                 }
                             }
                             .frame(maxWidth: .infinity, minHeight: 130)
@@ -595,8 +595,8 @@ private struct ProfileDashboardView: View {
         let fresh = reading?.freshnessLevel(at: store.now) == .fresh
         let expanded = expandedAccounts.contains(account.id)
         let presentation = accountPresentation(account)
-        let identity = store.accountIdentityLabel(account)
-        let identityHelp = store.accountIdentityHelp(account)
+        let identity = store.accountRegistry.accountIdentityLabel(account)
+        let identityHelp = store.accountRegistry.accountIdentityHelp(account)
         let service = serviceSummary(account, reading: reading)
         let status = reading?.displayStatus(at: store.now)
         let usageStage = fresh ? reading?.codexUsageStage : nil
@@ -652,7 +652,7 @@ private struct ProfileDashboardView: View {
                 .accessibilityLabel("\(identity)，\(service)，\(statusTitle)")
                 .accessibilityValue(expanded ? "已展开" : "已折叠")
                 .accessibilityHint(identityHelp == identity ? disclosureHint : identityHelp + "\n" + disclosureHint)
-                Button { store.toggleFavorite(account) } label: {
+                Button { store.storeInsights.toggleFavorite(account) } label: {
                     Image(systemName: isFavorite ? "star.fill" : "star")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(isFavorite ? Color.orange : .secondary)
@@ -863,7 +863,7 @@ private struct ProfileDashboardView: View {
 
     private func menuPinButton(_ metric: MenuQuotaMetric, pinned: Bool) -> some View {
         let action = pinned ? "从菜单栏移除" : "在菜单栏显示"
-        return Button { store.setMenuMetric(metric, enabled: !pinned) } label: {
+        return Button { store.menuBarPresenter.setMenuMetric(metric, enabled: !pinned) } label: {
             Image(systemName: pinned ? "pin.fill" : "pin")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(pinned ? Color.accentColor : .secondary)
@@ -963,7 +963,7 @@ private struct ProfileDashboardView: View {
                 Label(email, systemImage: "envelope")
                     .font(.caption).foregroundStyle(.secondary)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    .help(store.accountIdentityHelp(account))
+                    .help(store.accountRegistry.accountIdentityHelp(account))
                     .accessibilityLabel("邮箱，" + email)
             }
             sourceDetails(account)
@@ -1069,7 +1069,7 @@ private struct ProfileDashboardView: View {
 
     private func removeButton(_ account: AccountConfig) -> some View {
         HStack(spacing: 14) {
-            Button("关闭此账号") { store.setAccountEnabled(account, enabled: false) }
+            Button("关闭此账号") { store.accountRegistry.setAccountEnabled(account, enabled: false) }
                 .foregroundStyle(.secondary)
             Button("移除此账号", role: .destructive) { accountPendingRemoval = account }
                 .foregroundStyle(.red.opacity(0.85))
@@ -1096,21 +1096,21 @@ private struct ProfileDashboardView: View {
             }
             menuNoticeSettings
             Divider()
-            if !store.disabledAccounts.isEmpty {
+            if !store.accountRegistry.disabledAccounts.isEmpty {
                 VStack(alignment: .leading, spacing: 9) {
                     Text("已关闭账号").font(.system(size: 12, weight: .semibold))
-                    ForEach(store.disabledAccounts) { account in
+                    ForEach(store.accountRegistry.disabledAccounts) { account in
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(store.accountIdentityLabel(account))
+                                Text(store.accountRegistry.accountIdentityLabel(account))
                                     .lineLimit(2).truncationMode(.middle)
-                                    .help(store.accountIdentityHelp(account))
+                                    .help(store.accountRegistry.accountIdentityHelp(account))
                                 Text(account.displayService).font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 4)
-                            Button("重新启用") { store.setAccountEnabled(account, enabled: true) }
+                            Button("重新启用") { store.accountRegistry.setAccountEnabled(account, enabled: true) }
                                 .buttonStyle(.link).font(.caption)
-                                .accessibilityLabel("重新启用 " + store.accountIdentityLabel(account))
+                                .accessibilityLabel("重新启用 " + store.accountRegistry.accountIdentityLabel(account))
                         }
                     }
                 }
@@ -1121,12 +1121,12 @@ private struct ProfileDashboardView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         Toggle("自动加入新账号 · \(source.connection.name)", isOn: Binding(
                             get: { source.discoversAccounts },
-                            set: { store.setAccountDiscovery(source.id, enabled: $0) }
+                            set: { store.accountRegistry.setAccountDiscovery(source.id, enabled: $0) }
                         ))
                         .toggleStyle(.switch).controlSize(.small)
                         if !source.excludedAccountIDs.isEmpty {
                             Button("恢复已移除的 \(source.excludedAccountIDs.count) 个账号") {
-                                store.restoreExcludedAccounts(source.id)
+                                store.accountRegistry.restoreExcludedAccounts(source.id)
                             }.buttonStyle(.link).font(.caption)
                         }
                         Button("断开此来源", role: .destructive) { sourcePendingDisconnect = source }
@@ -1201,7 +1201,7 @@ private struct ProfileDashboardView: View {
                         set: { hours in
                             var prefs = store.insightPreferences
                             prefs.expiryHours = hours
-                            store.updateInsightPreferences(prefs)
+                            store.storeInsights.updateInsightPreferences(prefs)
                         }
                     )) {
                         ForEach([6, 12, 24, 48], id: \.self) { Text("\($0) 小时").tag($0) }
@@ -1254,7 +1254,7 @@ private struct ProfileDashboardView: View {
         }
         var value = store.insightPreferences
         value.thresholds = numbers
-        store.updateInsightPreferences(value)
+        store.storeInsights.updateInsightPreferences(value)
         thresholdDraftError = nil
     }
 
@@ -1262,7 +1262,7 @@ private struct ProfileDashboardView: View {
         Binding(get: { store.noticePreferences[keyPath: keyPath] }, set: { value in
             var preferences = store.noticePreferences
             preferences[keyPath: keyPath] = value
-            store.updateNoticePreferences(preferences)
+            store.storeInsights.updateNoticePreferences(preferences)
         })
     }
 
@@ -1271,11 +1271,11 @@ private struct ProfileDashboardView: View {
             HStack {
                 Text("菜单栏显示").font(.system(size: 12, weight: .semibold))
                 Spacer()
-                if let active = store.activeMenuPreset {
-                    Text(active.name + (store.isMenuPresetModified ? " · 已修改" : ""))
+                if let active = store.menuPresetsController.active {
+                    Text(active.name + (store.menuPresetsController.isModified ? " · 已修改" : ""))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
-                    if store.isMenuPresetModified {
-                        Button("保存") { store.saveActiveMenuPreset() }
+                    if store.menuPresetsController.isModified {
+                        Button("保存") { store.menuPresetsController.saveActive() }
                             .buttonStyle(.link).font(.system(size: 10))
                     }
                 }
@@ -1284,33 +1284,33 @@ private struct ProfileDashboardView: View {
             }
             Toggle("显示 Agent 图标", isOn: Binding(
                 get: { store.showsAgentPrefix },
-                set: { store.setShowsAgentPrefix($0) }
+                set: { store.menuBarPresenter.setShowsAgentPrefix($0) }
             ))
             .toggleStyle(.switch).controlSize(.small)
             .help("关闭后仅显示数值。")
-            if store.availableMenuMetrics.isEmpty {
+            if store.menuBarPresenter.availableMenuMetrics.isEmpty {
                 Text("暂无可显示的额度")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 ForEach(store.orderedAccounts.filter(\.enabled)) { account in
-                    let metrics = store.availableMenuMetrics.filter { $0.accountID == account.id }
+                    let metrics = store.menuBarPresenter.availableMenuMetrics.filter { $0.accountID == account.id }
                     if !metrics.isEmpty {
                         VStack(alignment: .leading, spacing: 7) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(store.accountIdentityLabel(account))
+                                Text(store.accountRegistry.accountIdentityLabel(account))
                                     .font(.system(size: 14, weight: .semibold))
                                     .lineLimit(2).truncationMode(.middle)
                                     .fixedSize(horizontal: false, vertical: true)
-                                    .help(store.accountIdentityHelp(account))
+                                    .help(store.accountRegistry.accountIdentityHelp(account))
                                 Text(account.displayService).font(.system(size: 10)).foregroundStyle(.secondary)
                             }
                             ForEach(metrics) { metric in
                                 Toggle(metric.windowLabel, isOn: Binding(
-                                    get: { store.menuMetricSelected(metric) },
-                                    set: { store.setMenuMetric(metric, enabled: $0) }
+                                    get: { store.menuBarPresenter.menuMetricSelected(metric) },
+                                    set: { store.menuBarPresenter.setMenuMetric(metric, enabled: $0) }
                                 ))
                                 .font(.system(size: 11)).toggleStyle(.switch).controlSize(.mini)
-                                .accessibilityLabel("\(store.accountIdentityLabel(account)) · \(account.displayService) · \(metric.windowLabel)，在菜单栏显示")
+                                .accessibilityLabel("\(store.accountRegistry.accountIdentityLabel(account)) · \(account.displayService) · \(metric.windowLabel)，在菜单栏显示")
                             }
                         }
                     }
@@ -1320,8 +1320,8 @@ private struct ProfileDashboardView: View {
     }
 
     private var selectedMenuQuotaCount: Int {
-        store.availableMenuMetrics.filter {
-            store.menuMetricSelected($0)
+        store.menuBarPresenter.availableMenuMetrics.filter {
+            store.menuBarPresenter.menuMetricSelected($0)
         }.count
     }
 
@@ -1335,9 +1335,9 @@ private struct ProfileDashboardView: View {
             Spacer()
             Button {
                 destination = .reminders
-                store.markInsightsRead()
+                store.storeInsights.markInsightsRead()
             } label: {
-                Label(store.unreadInsightCount > 0 ? "提醒 \(store.unreadInsightCount)" : "提醒", systemImage: store.unreadInsightCount > 0 ? "bell.badge" : "bell")
+                Label(store.storeInsights.unreadInsightCount > 0 ? "提醒 \(store.storeInsights.unreadInsightCount)" : "提醒", systemImage: store.storeInsights.unreadInsightCount > 0 ? "bell.badge" : "bell")
                     .font(.caption)
             }
             .buttonStyle(.borderless)
@@ -1419,51 +1419,10 @@ private struct ProfileDashboardView: View {
     }
 
     static func accountPresentation(for account: AccountConfig, product: String? = nil) -> (symbol: String, color: Color) {
-        let baseService = AccountConfig.splitNumberedLabel(account.displayService).base
-        switch baseService {
-        case "Codex", "ChatGPT", "OpenAI":
-            return ("terminal", .primary)
-        case "Claude Code", "Claude", "Anthropic":
-            return ("sparkle", Color(red: 0.73, green: 0.43, blue: 0.30))
-        case "Grok Build":
-            return ("bolt", .purple)
-        case "Grok Bot", "GrokBot":
-            return ("bubble.left.and.bubble.right", .indigo)
-        case "Cursor":
-            return ("cursorarrow", .primary)
-        case "Gemini CLI", "Antigravity CLI", "AG CLI":
-            return ("chevron.left.forwardslash.chevron.right", Color(red: 0.259, green: 0.522, blue: 0.957))
-        case "Gemini API":
-            return ("cpu", Color(red: 0.259, green: 0.522, blue: 0.957))
-        case "Google", "Gemini", "Gemini Web":
-            return ("sparkles", Color(red: 0.259, green: 0.522, blue: 0.957))
-        case "Antigravity":
-            return ("diamond", Color(red: 0.486, green: 0.227, blue: 0.929))
-        case "TodayAI", "TodayAI 中国版", "TodayAI 全球版":
-            return ("sun.max", Color(red: 0.055, green: 0.647, blue: 0.914))
-        default:
-            let key = AccountDisplayOrder.providerKey(
+        ProviderDisplayMetadata.presentation(kind: account.provider.rawValue, service: account.displayService,
+            providerKey: AccountDisplayOrder.providerKey(
                 product: product ?? (account.provider == .snapshot ? nil : account.provider.rawValue),
-                provider: account.displayService,
-                sourceID: account.orderingSourceID
-            )
-            switch key {
-            case "openai": return ("terminal", .primary)
-            case "anthropic": return ("sparkle", Color(red: 0.73, green: 0.43, blue: 0.30))
-            case "xai": return ("bolt", .purple)
-            case "cursor": return ("cursorarrow", .primary)
-            case "google": return ("sparkles", Color(red: 0.259, green: 0.522, blue: 0.957))
-            case "antigravity": return ("diamond", Color(red: 0.486, green: 0.227, blue: 0.929))
-            case "today": return ("sun.max", Color(red: 0.055, green: 0.647, blue: 0.914))
-            default:
-                switch account.provider {
-                case .codex: return (account.provider.symbol, .primary)
-                case .claude: return (account.provider.symbol, Color(red: 0.73, green: 0.43, blue: 0.30))
-                case .grok: return (account.provider.symbol, .purple)
-                case .snapshot: return (account.provider.symbol, .blue)
-                }
-            }
-        }
+                provider: account.displayService, sourceID: account.orderingSourceID))
     }
 
 }

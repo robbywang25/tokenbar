@@ -207,13 +207,6 @@ enum GodSyncProjection {
         // Trends are fetched from the authoritative source on each device.
         // Do not expand the deployed strict sync schema or repeatedly upload history.
         var portable = reading
-        portable.product = nil
-        portable.displayOrder = nil
-        portable.category = nil
-        portable.unsubscribed = nil
-        portable.widgetPriority = nil
-        portable.calendarEligible = nil
-        portable.renewal = nil
         portable.usageMetrics = nil
         portable.reportedResetCards = nil
         portable.resetCards = portable.resetCards.map { ResetCard(status: $0.status, expiresAt: $0.expiresAt) }

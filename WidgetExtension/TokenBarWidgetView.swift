@@ -314,16 +314,3 @@ struct TokenBarWidgetView: View {
         return identity(account) + "，" + service(account) + "，" + metrics + cards + urgency + "，" + observation(account)
     }
 }
-
-struct TokenBarWidgetPreviews: PreviewProvider {
-    static var previews: some View {
-        Group {
-            TokenBarWidgetView(entry: TokenBarWidgetPreview.entry())
-                .previewContext(WidgetPreviewContext(family: .systemSmall))
-            TokenBarWidgetView(entry: TokenBarWidgetPreview.entry())
-                .previewContext(WidgetPreviewContext(family: .systemMedium))
-            TokenBarWidgetView(entry: TokenBarWidgetPreview.entry())
-                .previewContext(WidgetPreviewContext(family: .systemLarge))
-        }
-    }
-}

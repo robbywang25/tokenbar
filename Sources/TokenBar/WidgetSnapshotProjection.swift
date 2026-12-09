@@ -9,8 +9,8 @@ extension AppStore {
         // Resolve the initial default once. Rebuilding the full metric catalog
         // for each window makes a 30-account projection unnecessarily quadratic.
         let currentReadings = readings
-        let selection = selectedMenuMetricIDs
-        let selected = Set(availableMenuMetrics.filter { selection.contains($0.id) }.map(\.accountID))
+        let selection = menuBarPresenter.effectiveMenuSelection
+        let selected = Set(menuBarPresenter.availableMenuMetrics.filter { selection.contains($0.id) }.map(\.accountID))
         let eligible = orderedAccounts.filter { account in
             guard account.enabled else { return false }
             let reading = currentReadings[account.id]

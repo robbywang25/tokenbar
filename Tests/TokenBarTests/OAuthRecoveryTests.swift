@@ -143,7 +143,7 @@ final class OAuthRecoveryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: disabled.url), disabledBytes)
         XCTAssertEqual(keychain.savedRecovery, [disabledKey: disabledRecord])
 
-        store.setAccountEnabled(disabledAccount, enabled: true)
+        store.accountRegistry.setAccountEnabled(disabledAccount, enabled: true)
         await fulfillment(of: [refreshed], timeout: 5)
         XCTAssertEqual(refresh(try oauthObject(Data(contentsOf: disabled.url))), "synthetic-new-refresh")
         XCTAssertTrue(keychain.savedRecovery.isEmpty)

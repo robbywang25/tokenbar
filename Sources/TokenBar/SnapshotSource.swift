@@ -72,10 +72,10 @@ struct ServerTokenCatalog: Equatable, Sendable {
                   let category = item["category"] as? String, ["coding", "chat", "api"].contains(category),
                   let rawPriority = item["widgetPriority"] as? String,
                   let priority = TokenWidgetPriority(rawValue: rawPriority),
-                  let unsubscribed = bool(item["unsubscribed"]),
-                  let defaultVisible = bool(item["defaultVisible"]),
-                  let widgetEligible = bool(item["widgetEligible"]),
-                  let calendarEligible = bool(item["calendarEligible"]) else { continue }
+                  let unsubscribed = ProviderClient.boolean(item["unsubscribed"]),
+                  let defaultVisible = ProviderClient.boolean(item["defaultVisible"]),
+                  let widgetEligible = ProviderClient.boolean(item["widgetEligible"]),
+                  let calendarEligible = ProviderClient.boolean(item["calendarEligible"]) else { continue }
             let normalizedKey = AccountDisplayOrder.providerWeights[providerKey] != nil ? providerKey : "other"
             let catalogOrder = AccountDisplayOrder.parseIfValid(item["displayOrder"], providerKey: normalizedKey)
                 ?? AccountDisplayOrder(providerKey: normalizedKey,
@@ -88,7 +88,7 @@ struct ServerTokenCatalog: Equatable, Sendable {
                 category: category, subscriptionState: item["subscriptionState"] as? String,
                 unsubscribed: unsubscribed, defaultVisible: defaultVisible,
                 widgetPriority: priority, widgetEligible: widgetEligible,
-                calendarEligible: calendarEligible, renewalEligible: bool(item["renewalEligible"])))
+                calendarEligible: calendarEligible, renewalEligible: ProviderClient.boolean(item["renewalEligible"])))
         }
         return ServerTokenCatalog(schemaVersion: schema, catalogVersion: catalogVersion,
                                   generatedAt: dict["generatedAt"] as? String, entries: entries)
@@ -111,10 +111,6 @@ struct ServerTokenCatalog: Equatable, Sendable {
         return n.intValue
     }
 
-    static func bool(_ value: Any?) -> Bool? {
-        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
-        return n.boolValue
-    }
 }
 
 struct SnapshotCatalog {
@@ -193,7 +189,7 @@ struct SnapshotCatalog {
                 if reading.widgetPriority == nil { reading.widgetPriority = meta.widgetPriority }
                 if reading.calendarEligible == nil { reading.calendarEligible = meta.calendarEligible }
             }
-            let defaultVisible = meta?.defaultVisible ?? ServerTokenCatalog.bool(row["defaultVisible"]) ?? true
+            let defaultVisible = meta?.defaultVisible ?? ProviderClient.boolean(row["defaultVisible"]) ?? true
             let label = serviceLabel(row, id: id, catalogEntry: meta)
             let rowProviderKey = AccountDisplayOrder.providerKey(product: row["product"] as? String, provider: row["provider"] as? String ?? label, sourceID: id)
             let key = rowProviderKey == "other" ? (meta?.providerKey ?? "other") : rowProviderKey
@@ -232,17 +228,7 @@ struct SnapshotCatalog {
                 return label
             }
         }
-        // Display fallback for older producers. This is not an account allowlist.
-        if id == "antigravity" || id.hasPrefix("antigravity-") { return "Antigravity" }
-        if id == "codex" || id.hasPrefix("codex-") { return "Codex" }
-        if id == "claude" || id.hasPrefix("claude-") { return "Claude Code" }
-        if id == "grok-bot" { return "Grok Bot" }
-        if id == "grok" || id.hasPrefix("grok-build") { return "Grok Build" }
-        if id == "cursor" || id.hasPrefix("cursor-") { return "Cursor" }
-        if id == "gemini-web" || id.hasPrefix("gemini-web-") { return "Gemini Web" }
-        if id == "gemini-cli" || id.hasPrefix("gemini-cli-") { return "Gemini CLI" }
-        if id == "gemini-api" || id.hasPrefix("gemini-api-") { return "Gemini API" }
-        return String(id.prefix(64))
+        return ProviderDisplayMetadata.fallbackServiceLabel(sourceID: id)
     }
 }
 

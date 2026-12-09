@@ -165,7 +165,7 @@ final class PerformanceBaselineTests: XCTestCase {
         let store = fixture.store(); defer { store.stop() }
         store.readings = fixture.readings
         store.rememberMenuReadings()
-        store.menuQuotaSelection = Set(store.availableMenuMetrics.map(\.id))
+        store.menuQuotaSelection = Set(store.menuBarPresenter.availableMenuMetrics.map(\.id))
         store.now = fixture.now
         try await measure("dashboard_model_30") {
             XCTAssertEqual(store.dashboardAccountList.count(for: .all), 30)
@@ -183,7 +183,7 @@ final class PerformanceBaselineTests: XCTestCase {
         preferences.quietEnd = preferences.quietStart
         preferences.lowBalance = true; preferences.newCycle = true
         preferences.resetCardExpiry = true; preferences.needsLogin = true
-        store.updateNoticePreferences(preferences)
+        store.storeInsights.updateNoticePreferences(preferences)
         var state = QuotaInsightState()
         try await measure("insight_evaluation_30") {
             state.update(accounts: fixture.accounts, readings: fixture.readings,

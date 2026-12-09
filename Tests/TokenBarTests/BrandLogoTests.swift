@@ -164,9 +164,9 @@ final class BrandLogoTests: XCTestCase {
         store.setReading(AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
                                         windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 73)]), for: account)
         store.menuQuotaSelection = [MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")]
-        XCTAssertEqual(store.menuTitle, "Codex 2 73%")
-        XCTAssertTrue(store.menuTooltip.contains("Codex 2"))
-        XCTAssertEqual(store.menuBarTitle.segments, [.logo("openai"), .text("2 "), .text("73%")])
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "Codex 2 73%")
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("Codex 2"))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().title.segments, [.logo("openai"), .text("2 "), .text("73%")])
     }
 
     func testCompositionDeduplicatesOnlyConsecutiveAccountRunsAndOffHasPlainValues() {

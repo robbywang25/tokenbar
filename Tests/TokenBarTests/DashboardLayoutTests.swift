@@ -45,11 +45,11 @@ final class DashboardLayoutTests: XCTestCase {
         defer { store.stop() }
         var localPreferences = store.insightPreferences
         localPreferences.thresholds = [33, 17]; localPreferences.expiryHours = 6
-        store.updateInsightPreferences(localPreferences)
+        store.storeInsights.updateInsightPreferences(localPreferences)
         let godStore = god.makeStore()
         var godPreferences = godStore.insightPreferences
         godPreferences.thresholds = [71, 29]; godPreferences.expiryHours = 48
-        godStore.updateInsightPreferences(godPreferences)
+        godStore.storeInsights.updateInsightPreferences(godPreferences)
         godStore.stop()
         let host = NSHostingView(rootView: DashboardView(store: store))
         let window = hiddenWindow(hosting: host)
@@ -243,18 +243,18 @@ final class DashboardLayoutTests: XCTestCase {
             let title = name($0)
             return title.contains("在菜单栏显示 ") && title.contains(" 每周")
         })
-        let previous = store.selectedMenuMetricIDs
+        let previous = store.menuBarPresenter.effectiveMenuSelection
         let selected = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "week")
         XCTAssertFalse(previous.contains(selected))
         XCTAssertEqual(pin.accessibilityPerformPress?(), true)
-        XCTAssertEqual(store.selectedMenuMetricIDs, previous.union([selected]))
+        XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection, previous.union([selected]))
         _ = try layout(host)
         let unpin = try XCTUnwrap(elements(window).first {
             let title = name($0)
             return title.contains("从菜单栏移除 ") && title.contains(" 每周")
         })
         XCTAssertEqual(unpin.accessibilityPerformPress?(), true)
-        XCTAssertEqual(store.selectedMenuMetricIDs, previous)
+        XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection, previous)
     }
 
     @MainActor
@@ -343,13 +343,13 @@ final class DashboardLayoutTests: XCTestCase {
         XCTAssertEqual(sourceScroll.documentVisibleRect.minY, offset, accuracy: 1)
 
         let disclosure = try XCTUnwrap(elements(window).first {
-            name($0).contains(store.accountIdentityLabel(account)) && name($0).contains("已折叠")
+            name($0).contains(store.accountRegistry.accountIdentityLabel(account)) && name($0).contains("已折叠")
         })
         XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
         settle()
         try press("分析 每周 · Beta")
         XCTAssertNotNil(find("每周 · Beta，1 小时剩余额度趋势"))
-        try pressRecap(store.accountIdentityLabel(account) + "，每周 · Alpha，查看用量分析")
+        try pressRecap(store.accountRegistry.accountIdentityLabel(account) + "，每周 · Alpha，查看用量分析")
         let manualSelection = QuotaAnalysisSelection(accountID: account.id.uuidString,
                                                     windowKey: try XCTUnwrap(QuotaWindowSemantics(first)).selectionKey)
         XCTAssertEqual(QuotaAnalysisSelection.load(from: store.preferences), manualSelection)
@@ -364,7 +364,7 @@ final class DashboardLayoutTests: XCTestCase {
         settle()
         try press("每周，剩余 32%")
         let demoAccount = try XCTUnwrap(store.accounts.first { $0.provider == .claude })
-        try pressRecap(store.accountIdentityLabel(demoAccount) + "，5 小时，查看用量分析")
+        try pressRecap(store.accountRegistry.accountIdentityLabel(demoAccount) + "，5 小时，查看用量分析")
         XCTAssertEqual(QuotaAnalysisSelection.load(from: store.preferences), manualSelection,
                        "Exploring a demo window must leave the real profile's manual choice intact.")
     }
@@ -408,7 +408,7 @@ final class DashboardLayoutTests: XCTestCase {
         fixture.populate(store, crowded: false, stale: false)
         let account = try XCTUnwrap(store.accounts.first)
         store.accounts = [account]
-        let identity = store.accountIdentityLabel(account)
+        let identity = store.accountRegistry.accountIdentityLabel(account)
         let host = NSHostingView(rootView: DashboardView(store: store))
         let window = hiddenWindow(hosting: host)
         defer { window.contentView = nil; window.close() }
@@ -424,8 +424,8 @@ final class DashboardLayoutTests: XCTestCase {
         try press("已折叠")
         XCTAssertNotNil(find("关闭此账号"))
         try press("关闭此账号")
-        XCTAssertTrue(store.enabledAccounts.isEmpty)
-        XCTAssertEqual(store.disabledAccounts.map(\.id), [account.id])
+        XCTAssertTrue(store.accountRegistry.enabledAccounts.isEmpty)
+        XCTAssertEqual(store.accountRegistry.disabledAccounts.map(\.id), [account.id])
         XCTAssertNotNil(store.readings[account.id], "Disabling must retain the cached reading.")
         XCTAssertFalse(store.visibleDashboardAccounts.contains { $0.id == account.id })
 
@@ -435,8 +435,8 @@ final class DashboardLayoutTests: XCTestCase {
         XCTAssertNotNil(find("临近重置且仍有余量"))
         XCTAssertNil(find("显示 Agent 前缀"))
         try press("重新启用 " + identity)
-        XCTAssertEqual(store.enabledAccounts.map(\.id), [account.id])
-        XCTAssertTrue(store.disabledAccounts.isEmpty)
+        XCTAssertEqual(store.accountRegistry.enabledAccounts.map(\.id), [account.id])
+        XCTAssertTrue(store.accountRegistry.disabledAccounts.isEmpty)
     }
 
     @MainActor
@@ -454,7 +454,7 @@ final class DashboardLayoutTests: XCTestCase {
 
         let first = try layout(host)
         XCTAssertEqual(store.accounts.count, 30)
-        XCTAssertEqual(store.accountIdentityLabel(store.accounts[0]), fixture.longEmail(index: 0))
+        XCTAssertEqual(store.accountRegistry.accountIdentityLabel(store.accounts[0]), fixture.longEmail(index: 0))
         XCTAssertGreaterThan(first.documentSize.height, Self.panelSize.height,
                              "The test must lay out the actual overflowing account list, not just its fixed outer frame.")
         let started = ProcessInfo.processInfo.systemUptime
@@ -527,8 +527,8 @@ final class DashboardLayoutTests: XCTestCase {
         let store = fixture.makeStore()
         defer { store.stop() }
         fixture.populate(store, crowded: false, stale: false)
-        store.saveActiveMenuPreset()
-        XCTAssertFalse(store.isMenuPresetModified)
+        store.menuPresetsController.saveActive()
+        XCTAssertFalse(store.menuPresetsController.isModified)
         let host = NSHostingView(rootView: DashboardView(store: store))
         let window = hiddenWindow(hosting: host)
         defer { window.contentView = nil; window.close() }
@@ -540,21 +540,21 @@ final class DashboardLayoutTests: XCTestCase {
         XCTAssertEqual(try presetValue(), "工作")
         XCTAssertNil(elements(window).first { name($0).contains("保存到工作") })
 
-        let metric = try XCTUnwrap(store.availableMenuMetrics.first { !store.menuMetricSelected($0) })
-        store.setMenuMetric(metric, enabled: true)
+        let metric = try XCTUnwrap(store.menuBarPresenter.availableMenuMetrics.first { !store.menuBarPresenter.menuMetricSelected($0) })
+        store.menuBarPresenter.setMenuMetric(metric, enabled: true)
         _ = try layout(host)
-        XCTAssertTrue(store.isMenuPresetModified)
+        XCTAssertTrue(store.menuPresetsController.isModified)
         XCTAssertEqual(try presetValue(), "工作，已修改")
         let save = try XCTUnwrap(elements(window).first { name($0).contains("保存到工作") })
         XCTAssertEqual(save.accessibilityPerformPress?(), true)
         _ = try layout(host)
-        XCTAssertFalse(store.isMenuPresetModified)
+        XCTAssertFalse(store.menuPresetsController.isModified)
         XCTAssertEqual(try presetValue(), "工作")
-        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(store.activeMenuPreset).selection, store: store),
-                       store.effectiveMenuSelection)
+        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(store.menuPresetsController.active).selection, store: store),
+                       store.menuBarPresenter.effectiveMenuSelection)
         XCTAssertNil(elements(window).first { name($0).contains("保存到工作") })
         XCTAssertEqual(host.fittingSize, Self.panelSize)
-        store.deleteMenuPreset(id: try XCTUnwrap(store.activeMenuPresetID))
+        store.menuPresetsController.delete(id: try XCTUnwrap(store.activeMenuPresetID))
         _ = try layout(host)
         XCTAssertEqual(try presetValue(), "未选择")
     }

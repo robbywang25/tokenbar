@@ -193,7 +193,7 @@ final class DiagnosticsTests: XCTestCase {
             scheduler.setVisibility(panel: true, refreshIfNeeded: false)
             XCTAssertEqual(scheduler.diagnosticsPollingState.interval, 10)
             XCTAssertTrue(scheduler.diagnosticsPollingState.panelVisible)
-            XCTAssertEqual(store.activeTimerCount, 2)
+            XCTAssertEqual(store.refreshScheduler.activeTimerCount, 2)
             scheduler.pauseForIdle()
             let paused = scheduler.diagnosticsPollingState
             XCTAssertTrue(paused.sleeping)
@@ -203,7 +203,7 @@ final class DiagnosticsTests: XCTestCase {
             let report = Diagnostics().report(persistence: store.persistence, polling: scheduler.diagnosticsPollingState)
             XCTAssertTrue(report.contains("active=false sleeping=false"))
             XCTAssertTrue(report.contains("visibility panel=true window=false"))
-            XCTAssertEqual(store.activeTimerCount, 0)
+            XCTAssertEqual(store.refreshScheduler.activeTimerCount, 0)
         }
     }
 

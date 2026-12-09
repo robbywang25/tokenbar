@@ -136,7 +136,7 @@ final class GodSyncTests: XCTestCase {
         defer { first.stop(); second.stop() }
         await first.authentication.restore(); await second.authentication.restore()
         let account = try XCTUnwrap(first.store.accounts.first)
-        first.store.setAccountEnabled(account, enabled: false)
+        first.store.accountRegistry.setAccountEnabled(account, enabled: false)
         await first.synchronize()
         XCTAssertEqual(backend.documents[SyncFixture.ownerID]?.records["a:god:claude-1"]?["enabled"], .bool(false))
         XCTAssertTrue(try XCTUnwrap(second.store.accounts.first).enabled)
@@ -155,9 +155,9 @@ final class GodSyncTests: XCTestCase {
         let workspace = fixture.workspace(); defer { workspace.stop() }
         await workspace.authentication.restore()
         backend.advanceObservation(); await workspace.store.refresh()
-        workspace.store.setAccountEnabled(try XCTUnwrap(workspace.store.accounts.first), enabled: false)
-        workspace.store.setShowsAgentPrefix(false)
-        let file = workspace.store.storageDirectory.appendingPathComponent("sync-journal.json")
+        workspace.store.accountRegistry.setAccountEnabled(try XCTUnwrap(workspace.store.accounts.first), enabled: false)
+        workspace.store.menuBarPresenter.setShowsAgentPrefix(false)
+        let file = workspace.store.directory.appendingPathComponent("sync-journal.json")
         let queued = try JSONDecoder().decode(GodSyncJournal.self, from: Data(contentsOf: file))
         XCTAssertEqual(queued.pending["a:god:claude-1"]?["enabled"], .bool(false))
         workspace.setSyncSwitches(false)
@@ -218,10 +218,10 @@ final class GodSyncTests: XCTestCase {
         XCTAssertEqual(first.store.accounts.map(\.sourceAccountID), ["claude-1"])
         XCTAssertEqual(second.store.accounts.map(\.sourceAccountID), ["claude-1"])
         XCTAssertTrue(first.syncSwitches); XCTAssertTrue(second.syncSwitches)
-        first.store.setShowsAgentPrefix(false); await first.synchronize(); await second.synchronize()
+        first.store.menuBarPresenter.setShowsAgentPrefix(false); await first.synchronize(); await second.synchronize()
         XCTAssertFalse(second.store.showsAgentPrefix)
-        second.setSyncSwitches(false); second.store.setShowsAgentPrefix(true); await second.synchronize()
-        first.store.setExpiryAlertsEnabled(false); first.store.updateRefreshInterval(15)
+        second.setSyncSwitches(false); second.store.menuBarPresenter.setShowsAgentPrefix(true); await second.synchronize()
+        first.store.storeInsights.setExpiryAlertsEnabled(false); first.store.updateRefreshInterval(15)
         await first.synchronize(); await second.synchronize()
         XCTAssertTrue(second.store.showsAgentPrefix)
         XCTAssertTrue(second.store.expiryAlertsEnabled)
@@ -234,9 +234,9 @@ final class GodSyncTests: XCTestCase {
         XCTAssertTrue(isolated.store.showsAgentPrefix)
         XCTAssertEqual(isolated.store.refreshSeconds, 10)
         XCTAssertNil(first.syncMessage); XCTAssertNil(second.syncMessage)
-        let oldDirectory = first.store.storageDirectory
+        let oldDirectory = first.store.directory
         first.authentication.signOut()
-        XCTAssertEqual(first.store.storageDirectory, a.root)
+        XCTAssertEqual(first.store.directory, a.root)
         XCTAssertTrue(FileManager.default.fileExists(atPath: oldDirectory.appendingPathComponent("sync-journal.json").path))
     }
 
@@ -250,15 +250,15 @@ final class GodSyncTests: XCTestCase {
         await workspace.authentication.restore()
         XCTAssertTrue(workspace.store === store)
         XCTAssertFalse(store.accounts.isEmpty)
-        let profile = store.storageDirectory
+        let profile = store.directory
         XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("god-quotas.json").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("synced-quotas.json").path))
         workspace.authentication.signOut()
         XCTAssertTrue(workspace.store === store)
-        XCTAssertEqual(store.storageDirectory, fixture.root)
+        XCTAssertEqual(store.directory, fixture.root)
         XCTAssertTrue(store.accounts.isEmpty)
         XCTAssertEqual(store.calendarTimeZoneID, "UTC")
-        XCTAssertEqual(store.activeTimerCount, 0)
+        XCTAssertEqual(store.refreshScheduler.activeTimerCount, 0)
     }
 
     @MainActor
@@ -267,7 +267,7 @@ final class GodSyncTests: XCTestCase {
         let a = try SyncFixture(), b = try SyncFixture(); defer { a.remove(); b.remove(); SyncURLProtocol.handler = nil }
         let first = a.workspace(), second = b.workspace(); defer { first.stop(); second.stop() }
         await first.authentication.restore(); await second.authentication.restore()
-        first.store.setCalendarTimeZone("UTC"); second.store.setExpiryAlertsEnabled(false)
+        first.store.setCalendarTimeZone("UTC"); second.store.storeInsights.setExpiryAlertsEnabled(false)
         await first.synchronize(); backend.injectConflict = true; await second.synchronize(); await first.synchronize()
         XCTAssertEqual(second.store.calendarTimeZoneID, "UTC")
         XCTAssertFalse(first.store.expiryAlertsEnabled)
@@ -293,12 +293,12 @@ final class GodSyncTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: backend.quotas()).write(to: source)
         let cloud = f.workspace(); defer { cloud.stop() }
         var local = AccountConfig(provider: .snapshot, name: "Private local name", method: .snapshotFile, location: source.path, sourceAccountID: "claude-1", serviceLabel: "Claude Code")
-        try await cloud.store.connect(local)
-        cloud.store.setMenuQuota(accountID: local.id, windowID: "weekly", enabled: true)
+        try await cloud.store.accountRegistry.connect(local)
+        if let metric = cloud.store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == local.id && $0.windowID == "weekly" }) { cloud.store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
         await cloud.authentication.restore()
         XCTAssertEqual(cloud.store.accounts.count, 1)
         local = try XCTUnwrap(cloud.store.accounts.first)
-        XCTAssertTrue(cloud.store.menuQuotaSelected(accountID: local.id, windowID: "weekly"))
+        XCTAssertTrue(cloud.store.menuBarPresenter.effectiveMenuSelection.contains(MenuQuotaMetric.selectionID(accountID: local.id, windowID: "weekly")))
         let records = try cloud.store.exportCloudRecords(), bytes = try JSONEncoder().encode(records)
         XCTAssertNil(records["h:god:claude-1"], "future schedules must not be unioned into historical events")
         let text = String(decoding: bytes, as: UTF8.self)
@@ -335,7 +335,7 @@ final class GodSyncTests: XCTestCase {
         auth.openVerificationPage = { url, _ in opened.urls.append(url) }
         let page = URL(string: GodIssuerPolicy.canonical + "/consent/openid/device-authorization?user_code=TEST-CODE")!
 
-        XCTAssertTrue(menuPanelDismissesOnFocusLoss(auth))
+        XCTAssertTrue(PopoverPolicy(signingInWithCode: auth.isSigningIn && !(auth.userCode ?? "").isEmpty, fileExporterPresented: false).dismissesOnFocusLoss)
         XCTAssertFalse(auth.isSigningIn)
         XCTAssertNil(auth.userCode)
         XCTAssertNil(auth.verificationURL)
@@ -344,7 +344,7 @@ final class GodSyncTests: XCTestCase {
         flow.setPhase(.pending)
         auth.signIn()
         await waitUntil("synthetic grant exposes the confirmation code") { auth.userCode == "TEST-CODE" }
-        XCTAssertFalse(menuPanelDismissesOnFocusLoss(auth))
+        XCTAssertFalse(PopoverPolicy(signingInWithCode: auth.isSigningIn && !(auth.userCode ?? "").isEmpty, fileExporterPresented: false).dismissesOnFocusLoss)
         XCTAssertTrue(auth.isSigningIn)
         XCTAssertEqual(auth.userCode, "TEST-CODE")
         XCTAssertEqual(auth.verificationURL, page)
@@ -355,7 +355,7 @@ final class GodSyncTests: XCTestCase {
         XCTAssertFalse(auth.isSigningIn)
         XCTAssertNil(auth.userCode)
         XCTAssertNil(auth.verificationURL)
-        XCTAssertTrue(menuPanelDismissesOnFocusLoss(auth))
+        XCTAssertTrue(PopoverPolicy(signingInWithCode: auth.isSigningIn && !(auth.userCode ?? "").isEmpty, fileExporterPresented: false).dismissesOnFocusLoss)
         await Task.yield()
         XCTAssertNil(auth.userCode, "a cancelled attempt must not publish the code again")
         XCTAssertFalse(auth.isSigningIn)
@@ -363,25 +363,25 @@ final class GodSyncTests: XCTestCase {
         flow.setPhase(.expired)
         auth.signIn()
         await waitUntil("code is visible before expiry") { auth.userCode == "TEST-CODE" }
-        XCTAssertFalse(menuPanelDismissesOnFocusLoss(auth))
+        XCTAssertFalse(PopoverPolicy(signingInWithCode: auth.isSigningIn && !(auth.userCode ?? "").isEmpty, fileExporterPresented: false).dismissesOnFocusLoss)
         XCTAssertEqual(auth.verificationURL, page)
         await waitUntil("expiry clears the pending sign-in", timeout: 12) { auth.isSigningIn == false && auth.userCode == nil }
         XCTAssertNil(auth.verificationURL)
         XCTAssertNil(auth.user)
         XCTAssertEqual(auth.message, GodError.expired.localizedDescription)
-        XCTAssertTrue(menuPanelDismissesOnFocusLoss(auth))
+        XCTAssertTrue(PopoverPolicy(signingInWithCode: auth.isSigningIn && !(auth.userCode ?? "").isEmpty, fileExporterPresented: false).dismissesOnFocusLoss)
 
         auth.message = nil
         flow.setPhase(.finished)
         auth.signIn()
         await waitUntil("code is visible before the grant finishes") { auth.userCode == "TEST-CODE" }
-        XCTAssertFalse(menuPanelDismissesOnFocusLoss(auth))
+        XCTAssertFalse(PopoverPolicy(signingInWithCode: auth.isSigningIn && !(auth.userCode ?? "").isEmpty, fileExporterPresented: false).dismissesOnFocusLoss)
         XCTAssertEqual(auth.verificationURL, page)
         await waitUntil("a finished grant clears the confirmation code", timeout: 12) { auth.isSigningIn == false && auth.userCode == nil && auth.user != nil }
         XCTAssertNil(auth.verificationURL)
         XCTAssertEqual(auth.user?.id, SyncFixture.ownerID)
         XCTAssertNil(auth.message)
-        XCTAssertTrue(menuPanelDismissesOnFocusLoss(auth))
+        XCTAssertTrue(PopoverPolicy(signingInWithCode: auth.isSigningIn && !(auth.userCode ?? "").isEmpty, fileExporterPresented: false).dismissesOnFocusLoss)
         XCTAssertEqual(flow.deviceGrants, 3)
         XCTAssertFalse(opened.urls.isEmpty)
         XCTAssertTrue(opened.urls.allSatisfy { $0.host == "auth.robby.wang" })
@@ -412,8 +412,8 @@ final class GodSyncTests: XCTestCase {
             let god = try XCTUnwrap(workspace.store.accounts.first(where: { $0.sourceAccountID == "claude-1" }))
             XCTAssertEqual(workspace.store.readings[god.id]?.windows.first?.remainingPercent, 70)
             XCTAssertNotNil(workspace.store.readings[god.id]?.windows.first?.usageTrend)
-            workspace.store.setMenuQuota(accountID: god.id, windowID: "weekly", enabled: true)
-            XCTAssertTrue(workspace.store.menuTitle.contains("70"))
+            if let metric = workspace.store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == god.id && $0.windowID == "weekly" }) { workspace.store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+            XCTAssertTrue(workspace.store.menuBarPresenter.statusItemSnapshot().accessibilityTitle.contains("70"))
             let localFile = fixture.root.appendingPathComponent("independent.json")
             let localData: [String: Any] = ["id": "independent", "status": "connected", "lastSuccessAt": Date().timeIntervalSince1970,
                 "windows": [["id": "weekly", "label": "Independent", "remainingPercent": 55]]]
@@ -427,16 +427,16 @@ final class GodSyncTests: XCTestCase {
             XCTAssertTrue(workspace.authentication.hasSession); XCTAssertNotNil(workspace.authentication.user)
             XCTAssertEqual(workspace.store.readings[god.id]?.status, .needsAuth)
             XCTAssertTrue(workspace.store.readings[god.id]?.windows.isEmpty == true)
-            XCTAssertFalse(workspace.store.menuTitle.contains("70"))
+            XCTAssertFalse(workspace.store.menuBarPresenter.statusItemSnapshot().accessibilityTitle.contains("70"))
             XCTAssertEqual(workspace.store.readings[local.id], localReading)
             // Even a stale file left behind by a failed replacement cannot
             // bypass the persisted source barrier after AppStore restarts.
-            let godFile = workspace.store.storageDirectory.appendingPathComponent("god-quotas.json")
+            let godFile = workspace.store.directory.appendingPathComponent("god-quotas.json")
             try JSONSerialization.data(withJSONObject: backend.quotas()).write(to: godFile)
-            let reloaded = AppStore(directory: workspace.store.storageDirectory, startTimers: false, defaults: workspace.store.preferences)
+            let reloaded = AppStore(directory: workspace.store.directory, startTimers: false, defaults: workspace.store.preferences)
             await reloaded.refresh(historyOnly: true)
             XCTAssertEqual(reloaded.readings[god.id]?.status, .needsAuth)
-            XCTAssertFalse(reloaded.menuTitle.contains("70"))
+            XCTAssertFalse(reloaded.menuBarPresenter.statusItemSnapshot().accessibilityTitle.contains("70"))
             backend.quotaStatus = 200; backend.tokenStatus = 200
             await workspace.store.refresh(historyOnly: true)
             XCTAssertEqual(workspace.store.readings[god.id]?.windows.first?.remainingPercent, 70)
@@ -543,8 +543,8 @@ final class GodSyncTests: XCTestCase {
         XCTAssertTrue(cloud.authentication.hasSession)
         XCTAssertNil(cloud.syncMessage)
         XCTAssertEqual(cloud.store.menuPresets.map(\.name), ["工作", "生活"])
-        XCTAssertEqual(cloud.store.activeMenuPreset?.name, "工作")
-        XCTAssertFalse(cloud.store.isMenuPresetModified)
+        XCTAssertEqual(cloud.store.menuPresetsController.active?.name, "工作")
+        XCTAssertFalse(cloud.store.menuPresetsController.isModified)
         let uploaded = try XCTUnwrap(backend.documents[SyncFixture.ownerID]?.records["s:menuPresets"])
         XCTAssertEqual(uploaded, try cloud.store.exportCloudRecords()["s:menuPresets"])
         XCTAssertEqual(uploaded["value"]?["presets"]?.array?.count, 2)
@@ -555,7 +555,7 @@ final class GodSyncTests: XCTestCase {
         let replica = replicaFixture.workspace(); defer { replica.stop() }
         await replica.authentication.restore()
         XCTAssertEqual(replica.store.activeMenuPresetID, cloud.store.activeMenuPresetID)
-        XCTAssertFalse(replica.store.isMenuPresetModified)
+        XCTAssertFalse(replica.store.menuPresetsController.isModified)
     }
 
     private func preference(_ name: String, _ value: SyncJSON) -> SyncJSON { .object(["kind": .string("preference"), "name": .string(name), "value": value]) }
