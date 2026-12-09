@@ -1,4 +1,5 @@
 import Foundation
+import TokenBarWidgetShared
 import CryptoKit
 
 enum QuotaAccountFilter: String, Codable, CaseIterable {
@@ -20,31 +21,6 @@ struct QuotaInsightPreferences: Codable, Equatable {
         case favorites, filter, thresholds, expiryHours, quietStart, quietEnd, passiveNotices, codingOnly
     }
 
-    init(favorites: Set<UUID> = [], filter: QuotaAccountFilter = .all, thresholds: [Int] = [20, 10],
-         expiryHours: Int = 24, quietStart: Int = 22, quietEnd: Int = 8, passiveNotices: Bool = false,
-         codingOnly: Bool = false) {
-        self.favorites = favorites
-        self.filter = filter
-        self.thresholds = thresholds
-        self.expiryHours = expiryHours
-        self.quietStart = quietStart
-        self.quietEnd = quietEnd
-        self.passiveNotices = passiveNotices
-        self.codingOnly = codingOnly
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        favorites = try container.decodeIfPresent(Set<UUID>.self, forKey: .favorites) ?? []
-        filter = try container.decodeIfPresent(QuotaAccountFilter.self, forKey: .filter) ?? .all
-        thresholds = try container.decodeIfPresent([Int].self, forKey: .thresholds) ?? [20, 10]
-        expiryHours = try container.decodeIfPresent(Int.self, forKey: .expiryHours) ?? 24
-        quietStart = try container.decodeIfPresent(Int.self, forKey: .quietStart) ?? 22
-        quietEnd = try container.decodeIfPresent(Int.self, forKey: .quietEnd) ?? 8
-        passiveNotices = try container.decodeIfPresent(Bool.self, forKey: .passiveNotices) ?? false
-        codingOnly = try container.decodeIfPresent(Bool.self, forKey: .codingOnly) ?? false
-    }
-
     func normalized() -> Self {
         var result = self
         result.favorites = Set(favorites.sorted { $0.uuidString < $1.uuidString }.prefix(1000))
@@ -61,6 +37,20 @@ struct QuotaInsightPreferences: Codable, Equatable {
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
         let hour = calendar.component(.hour, from: now)
         return quietStart < quietEnd ? hour >= quietStart && hour < quietEnd : hour >= quietStart || hour < quietEnd
+    }
+}
+
+extension QuotaInsightPreferences {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        favorites = try container.decodeIfPresent(Set<UUID>.self, forKey: .favorites) ?? []
+        filter = try container.decodeIfPresent(QuotaAccountFilter.self, forKey: .filter) ?? .all
+        thresholds = try container.decodeIfPresent([Int].self, forKey: .thresholds) ?? [20, 10]
+        expiryHours = try container.decodeIfPresent(Int.self, forKey: .expiryHours) ?? 24
+        quietStart = try container.decodeIfPresent(Int.self, forKey: .quietStart) ?? 22
+        quietEnd = try container.decodeIfPresent(Int.self, forKey: .quietEnd) ?? 8
+        passiveNotices = try container.decodeIfPresent(Bool.self, forKey: .passiveNotices) ?? false
+        codingOnly = try container.decodeIfPresent(Bool.self, forKey: .codingOnly) ?? false
     }
 }
 
@@ -116,7 +106,7 @@ struct QuotaInsightState: Codable, Equatable {
 
     mutating func update(accounts: [AccountConfig], readings: [UUID: AccountReading], preferences: QuotaInsightPreferences, now: Date) {
         let cutoff = now.addingTimeInterval(-45 * 86_400)
-        seen = seen.filter { $0.value >= cutoff && $0.value <= now.addingTimeInterval(60) }
+        seen = seen.filter { $0.value >= cutoff && $0.value <= now.addingTimeInterval(ObservationClock.futureTolerance) }
         let configuredIDs = Set(accounts.map(\.id))
         let disabledPrefixes = accounts.filter { !$0.enabled }.map { $0.id.uuidString + "/" }
         identities = identities.filter { configuredIDs.contains($0.key) }
@@ -139,7 +129,7 @@ struct QuotaInsightState: Codable, Equatable {
             }
             let authStatus: ReadingStatus = reading.status == .needsAuth ? .needsAuth : reading.isFresh(at: now) ? .connected : oldAuth?.identity == who && oldAuth?.status == .needsAuth ? .needsAuth : reading.status
             next[authKey] = Observation(identity: who, status: authStatus)
-            guard reading.isFresh(at: now), let observed = reading.lastSuccessAt, observed <= now else {
+            guard reading.isFresh(at: now), let observed = reading.lastSuccessAt, observed <= now.addingTimeInterval(ObservationClock.futureTolerance) else {
                 for (key, value) in previous where key.hasPrefix(account.id.uuidString + "/") && key != authKey && value.identity == who && next.count < 2048 { next[key] = value }
                 continue
             }
@@ -163,8 +153,11 @@ struct QuotaInsightState: Codable, Equatable {
                     else if remaining <= Double(threshold) && seen[id] == nil { crossed.append((threshold, id)) }
                 }
                 if let severe = crossed.min(by: { $0.0 < $1.0 }) {
-                    events.append(QuotaInsightEvent(id: Self.digest(severe.1 + "|" + String(now.timeIntervalSince1970)), accountID: account.id, identity: who, windowID: window.id,
-                        kind: .low, createdAt: now, remaining: remaining, threshold: severe.0, deadline: reset))
+                    let eventID = Self.digest(severe.1 + "|" + String(now.timeIntervalSince1970))
+                    if !events.contains(where: { $0.id == eventID }) {
+                        events.append(QuotaInsightEvent(id: eventID, accountID: account.id, identity: who, windowID: window.id,
+                            kind: .low, createdAt: now, remaining: remaining, threshold: severe.0, deadline: reset))
+                    }
                     for (_, id) in crossed { seen[id] = now }
                 }
                 if next.count < 2048 { next[key] = Observation(identity: who, status: .connected, resetAt: reset, cycleAt: cycle) }

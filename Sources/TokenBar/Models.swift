@@ -4,12 +4,8 @@ import TokenBarWidgetShared
 enum ProviderKind: String, Codable, CaseIterable, Identifiable {
     case codex, claude, grok, snapshot
     var id: String { rawValue }
-    var title: String {
-        switch self { case .codex: return "Codex"; case .claude: return "Claude Code"; case .grok: return "Grok Build"; case .snapshot: return "通用 JSON 数据源" }
-    }
-    var symbol: String {
-        switch self { case .codex: return "terminal"; case .claude: return "sparkle"; case .grok: return "bolt"; case .snapshot: return "externaldrive" }
-    }
+    var title: String { ProviderDisplayMetadata.native(kind: rawValue).title }
+    var symbol: String { ProviderDisplayMetadata.native(kind: rawValue).symbol }
     var defaultPath: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         switch self { case .codex: return home + "/.codex/auth.json"; case .claude: return home + "/.claude/.credentials.json"; case .grok: return home + "/.grok/bin/grok"; case .snapshot: return "" }
@@ -41,14 +37,6 @@ struct AccountConfig: Codable, Identifiable, Equatable {
 
     var isCodexService: Bool {
         provider == .codex || menuAgentPrefix == "Codex" || menuAgentPrefix.hasPrefix("Codex ")
-    }
-
-    static func splitNumberedLabel(_ label: String) -> (base: String, suffix: String) {
-        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let range = trimmed.range(of: " [0-9]{1,3}\\z", options: .regularExpression) else {
-            return (trimmed, "")
-        }
-        return (String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines), String(trimmed[range]))
     }
 
     func isCoding(reading: AccountReading?) -> Bool {
@@ -167,20 +155,6 @@ struct QuotaResetRecord: Codable, Equatable {
         var resetsAt: Date
     }
 
-    init(id: String, label: String, group: String, model: String? = nil, resetsAt: Date) {
-        self.id = id
-        self.label = label
-        self.group = group
-        self.model = model
-        self.resetsAt = resetsAt
-    }
-
-    init?(window: QuotaWindow) {
-        guard let resetsAt = window.resetsAt else { return nil }
-        self.init(id: window.id, label: window.label, group: window.group, model: window.model, resetsAt: resetsAt)
-        guard Self.isStorable(self) else { return nil }
-    }
-
     static func isStorable(_ record: QuotaResetRecord) -> Bool {
         guard ResetCalendarInstant.isValid(record.resetsAt),
               (1...256).contains(record.id.count),
@@ -192,6 +166,14 @@ struct QuotaResetRecord: Codable, Equatable {
             guard (1...256).contains(model.count), model.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
         }
         return true
+    }
+}
+
+extension QuotaResetRecord {
+    init?(window: QuotaWindow) {
+        guard let resetsAt = window.resetsAt else { return nil }
+        self.init(id: window.id, label: window.label, group: window.group, model: window.model, resetsAt: resetsAt)
+        guard Self.isStorable(self) else { return nil }
     }
 }
 

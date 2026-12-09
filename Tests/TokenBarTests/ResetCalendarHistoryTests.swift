@@ -171,7 +171,7 @@ final class ResetCalendarHistoryTests: XCTestCase {
         try JSONEncoder().encode([f.account.id: cached]).write(to: f.state.appendingPathComponent("readings.json"))
         try f.publish(reset: Date().addingTimeInterval(3600))
         let store = f.store();XCTAssertEqual(store.calendarModel().events.filter { $0.status == .expired }.count, 1)
-        await store.refresh();XCTAssertEqual(store.calendarModel().events.count, 2)
+        await store.refreshScheduler.refresh();XCTAssertEqual(store.calendarModel().events.count, 2)
         let file = f.state.appendingPathComponent(ResetCalendarHistory.fileName)
         let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
         XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
@@ -180,7 +180,7 @@ final class ResetCalendarHistoryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), before)
         store.exitDemo();XCTAssertEqual(store.calendarModel().events.count, 2)
         let restored = f.store();XCTAssertEqual(restored.calendarModel().events.count, 2)
-        restored.remove(f.account);XCTAssertFalse(FileManager.default.fileExists(atPath: file.path));XCTAssertTrue(f.store().calendarModel().events.isEmpty)
+        restored.accountRegistry.remove(f.account);XCTAssertFalse(FileManager.default.fileExists(atPath: file.path));XCTAssertTrue(f.store().calendarModel().events.isEmpty)
     }
 
     @MainActor func testCorruptArchiveIsPreservedAndWriteFailuresRemainVisible() async throws {
@@ -188,13 +188,13 @@ final class ResetCalendarHistoryTests: XCTestCase {
         try FileManager.default.createDirectory(at: f.state, withIntermediateDirectories: true)
         let file = f.state.appendingPathComponent(ResetCalendarHistory.fileName)
         try Data("broken original".utf8).write(to: file)
-        let store = f.store();try await store.connect(f.account)
+        let store = f.store();try await store.accountRegistry.connect(f.account)
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "broken original")
         XCTAssertEqual(store.errorMessage, "重置历史未能读取，原文件已保留。")
         let another = try Fixture();defer { another.remove() };try another.publish(reset: Date().addingTimeInterval(-1))
         let fresh = another.store()
         try FileManager.default.createDirectory(at: another.state.appendingPathComponent(ResetCalendarHistory.fileName), withIntermediateDirectories: true)
-        try await fresh.connect(another.account)
+        try await fresh.accountRegistry.connect(another.account)
         XCTAssertEqual(fresh.errorMessage, ResetCalendarHistory.persistenceError)
     }
 

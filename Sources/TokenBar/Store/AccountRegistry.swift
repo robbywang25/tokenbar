@@ -14,7 +14,7 @@ final class AccountRegistry {
         var updated = store.accounts
         updated[index].enabled = enabled
         do {
-            if !store.isDemo { try store.save(updated, name: "accounts.json") }
+            if !store.isDemo { try store.storePersistence.save(updated, name: "accounts.json") }
             store.accounts = updated
             store.revision += 1
             store.now = Date()
@@ -25,7 +25,7 @@ final class AccountRegistry {
                     guard let store, store.profileGeneration == generation else { return }
                     await store.recoverOAuthCredentials(for: [account])
                     guard store.profileGeneration == generation, !store.isStopped else { return }
-                    await store.refresh()
+                    await store.refreshScheduler.refresh()
                 }
             }
         } catch { store.setIssue(.accountsWriteFailed, "账号改动未能保存到本机。") }
@@ -56,7 +56,7 @@ final class AccountRegistry {
                 detail: "额度授权暂不可用，等待重新验证。", reason: "needs_auth"), for: account)
             store.readingCache[account.id]?.menu = nil
         }
-        store.persistReadings()
+        store.storePersistence.persistReadings()
     }
     func accountIdentityLabel(_ account: AccountConfig) -> String {
         accountEmail(account) ?? "邮箱待确认"
@@ -86,7 +86,7 @@ final class AccountRegistry {
     }
     func connectSnapshotSource(_ config: AccountConfig, secret: String? = nil) async throws {
         let store = self.store
-        try store.requireWritableAccounts()
+        try store.storePersistence.requireWritableAccounts()
         guard !store.isStopped else { throw CancellationError() }
         guard !store.connecting, !store.snapshotSourcesReadFailed, store.snapshotSources.count < 30,
               config.provider == .snapshot,
@@ -113,11 +113,11 @@ final class AccountRegistry {
             guard !store.isStopped, store.profileGeneration == generation else { throw CancellationError() }
             if store.isDemo { store.exitDemo() }
             let updated = store.snapshotSources + [SnapshotSource(connection: config)]
-            try store.save(updated, name: "snapshot-sources.json")
+            try store.storePersistence.save(updated, name: "snapshot-sources.json")
             store.snapshotSources = updated
             store.revision += 1
             store.onSavedStateChange?()
-            await store.refresh()
+            await store.refreshScheduler.refresh()
         } catch {
             if savedSecret { CredentialStore.delete(account: config.id.uuidString) }
             throw error
@@ -130,7 +130,7 @@ final class AccountRegistry {
         var updated = store.snapshotSources
         updated[index].discoversAccounts = enabled
         do {
-            try store.save(updated, name: "snapshot-sources.json")
+            try store.storePersistence.save(updated, name: "snapshot-sources.json")
             store.snapshotSources = updated
             store.revision += 1
             store.onSavedStateChange?()
@@ -142,13 +142,13 @@ final class AccountRegistry {
         var updated = store.snapshotSources
         updated[index].excludedAccountIDs = []
         do {
-            try store.save(updated, name: "snapshot-sources.json")
+            try store.storePersistence.save(updated, name: "snapshot-sources.json")
             store.snapshotSources = updated
             store.revision += 1
             let generation = store.profileGeneration
             Task { [weak store] in
                 guard let store, store.profileGeneration == generation else { return }
-                await store.refresh()
+                await store.refreshScheduler.refresh()
             }
         } catch { store.setIssue(.snapshotSourcesWriteFailed, "账号同步设置未能保存。") }
     }
@@ -159,7 +159,7 @@ final class AccountRegistry {
         do {
             // Stop requests first. A failed account-cache cleanup must never
             // resume a connection the user explicitly disconnected.
-            try store.save(updated, name: "snapshot-sources.json")
+            try store.storePersistence.save(updated, name: "snapshot-sources.json")
             store.snapshotSources = updated
             store.revision += 1
             for account in store.accounts.filter({ $0.snapshotSourceID == id }) { remove(account) }
@@ -199,7 +199,7 @@ final class AccountRegistry {
         guard updated != store.accounts else { store.clearIssue(.accountLimit); return true }
         store.clearIssue(.accountLimit)
         do {
-            try store.save(updated, name: "accounts.json")
+            try store.storePersistence.save(updated, name: "accounts.json")
             let removed = Set(store.accounts.map(\.id)).subtracting(updated.map(\.id))
             for id in removed { store.readingCache.removeValue(forKey: id); store.resetCalendarHistory.removeAccount(id) }
             store.accounts = updated
@@ -211,7 +211,7 @@ final class AccountRegistry {
     }
     func connect(_ config: AccountConfig, secret: String? = nil) async throws {
         let store = self.store
-        try store.requireWritableAccounts()
+        try store.storePersistence.requireWritableAccounts()
         guard !store.isStopped else { throw CancellationError() }
         guard !store.connecting, store.accounts.count < 1_000 else { throw ProviderError.invalidConfiguration }
         let generation = store.profileGeneration
@@ -236,18 +236,18 @@ final class AccountRegistry {
             if let identity = reading.identityKey, store.readings.values.contains(where: { $0.identityKey == identity }) { throw ProviderError.duplicate }
             if store.isDemo { store.exitDemo() }
             var updated = store.accounts; updated.append(config)
-            try store.save(updated, name: "accounts.json")
+            try store.storePersistence.save(updated, name: "accounts.json")
             store.revision += 1
             store.accounts = updated
             store.now = Date()
-            store.recordResetHistory(account: config, previous: nil, next: reading)
+            store.storePersistence.recordResetHistory(account: config, previous: nil, next: reading)
             store.setReading(reading, for: config)
-            store.rememberMenuReadings()
+            store.menuBarPresenter.rememberMenuReadings()
             rememberAccountEmails()
-            store.rememberMenuChoices()
+            store.menuBarPresenter.rememberMenuChoices()
             store.clearIssue(.localConnectionFailed)
-            store.persistReadings()
-            store.persistResetCalendarHistoryIfNeeded()
+            store.storePersistence.persistReadings()
+            store.storePersistence.persistResetCalendarHistoryIfNeeded()
             store.publishWidgetSnapshot()
         } catch {
             if savedSecret { CredentialStore.delete(account: config.id.uuidString) }
@@ -256,7 +256,7 @@ final class AccountRegistry {
     }
     @discardableResult
     func remove(_ config: AccountConfig) -> Error? {
-        do { try store.requireWritableAccounts() } catch { return error }
+        do { try store.storePersistence.requireWritableAccounts() } catch { return error }
         var updated = store.accounts
         updated.removeAll { $0.id == config.id }
         do {
@@ -265,15 +265,15 @@ final class AccountRegistry {
                 guard !store.snapshotSourcesReadFailed else { throw ProviderError.invalidConfiguration }
                 var sources = store.snapshotSources
                 sources[index].excludedAccountIDs.insert(config.sourceAccountID)
-                try store.save(sources, name: "snapshot-sources.json")
+                try store.storePersistence.save(sources, name: "snapshot-sources.json")
                 store.snapshotSources = sources
             }
-            if !store.isDemo { try store.save(updated, name: "accounts.json") }
+            if !store.isDemo { try store.storePersistence.save(updated, name: "accounts.json") }
             store.revision += 1
             store.accounts = updated; store.readingCache.removeValue(forKey: config.id)
-            store.rememberMenuReadings()
+            store.menuBarPresenter.rememberMenuReadings()
             rememberAccountEmails()
-            store.rememberMenuChoices()
+            store.menuBarPresenter.rememberMenuChoices()
             if !store.isDemo {
                 if config.method == .snapshotURL && config.snapshotSourceID == nil { CredentialStore.delete(account: config.id.uuidString) }
                 if [.claude, .codex].contains(config.provider), let location = Self.credentialLocation(of: config) {
@@ -290,8 +290,8 @@ final class AccountRegistry {
                     }
                 }
                 store.resetCalendarHistory.removeAccount(config.id)
-                store.persistReadings()
-                store.persistResetCalendarHistoryIfNeeded()
+                store.storePersistence.persistReadings()
+                store.storePersistence.persistResetCalendarHistoryIfNeeded()
                 store.publishWidgetSnapshot()
             }
             return nil
@@ -334,7 +334,7 @@ final class AccountRegistry {
                 store.setIssue(.localConnectionFailed, "\(kind.title)：\((error as? ProviderError ?? .unavailable).message)") }
         }
         guard store.profileGeneration == generation, !store.isStopped else { return }
-        await store.refresh()
+        await store.refreshScheduler.refresh()
     }
 
 }

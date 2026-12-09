@@ -22,11 +22,9 @@ struct GodHTTPResponse: Sendable {
 }
 
 struct GodHTTP: @unchecked Sendable {
-    let configuration: URLSessionConfiguration
     private let pool: HTTPSessionPool
 
     init(configuration: URLSessionConfiguration = .ephemeral) {
-        self.configuration = configuration
         self.pool = HTTPSessionPool(configuration: configuration, requestTimeout: 20, resourceTimeout: 30)
     }
 

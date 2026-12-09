@@ -109,10 +109,12 @@ struct QuotaTrendView: View {
     }
 }
 
-private struct QuotaTrendGrid: Shape {
+struct QuotaTrendGrid: Shape {
+    var fractions: [Double] = [0, 0.5, 1]
+
     func path(in rect: CGRect) -> Path {
         var path = Path()
-        for fraction in [0.0, 0.5, 1.0] {
+        for fraction in fractions {
             let y = rect.minY + rect.height * fraction
             path.move(to: CGPoint(x: rect.minX, y: y))
             path.addLine(to: CGPoint(x: rect.maxX, y: y))
@@ -143,7 +145,7 @@ struct QuotaTrendLine: Shape {
     }
 }
 
-private struct QuotaTrendDots: Shape {
+struct QuotaTrendDots: Shape {
     let points: [QuotaBalancePoint]
     let from: Date
     let to: Date

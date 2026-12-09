@@ -16,15 +16,15 @@ final class QuotaAnalysisLayoutTests: XCTestCase {
             delete: { _ in XCTFail("Export policy must not delete credentials") })
         let authentication = GodAuthentication(directory: directory, storage: storage)
         let store = AppStore(directory: directory, startTimers: false, defaults: defaults)
-        XCTAssertTrue(menuPanelDismissesOnFocusLoss(authentication))
+        XCTAssertTrue(PopoverPolicy(signingInWithCode: authentication.isSigningIn && !(authentication.userCode ?? "").isEmpty, fileExporterPresented: false).dismissesOnFocusLoss)
         store.isPresentingFileExporter = true
-        XCTAssertFalse(menuPanelDismissesOnFocusLoss(authentication, presentationActive: store.isPresentingFileExporter))
-        await store.refresh()
+        XCTAssertFalse(PopoverPolicy(signingInWithCode: authentication.isSigningIn && !(authentication.userCode ?? "").isEmpty, fileExporterPresented: store.isPresentingFileExporter).dismissesOnFocusLoss)
+        await store.refreshScheduler.refresh()
         XCTAssertTrue(store.isPresentingFileExporter)
-        XCTAssertFalse(menuPanelDismissesOnFocusLoss(authentication, presentationActive: store.isPresentingFileExporter))
-        XCTAssertFalse(try store.exportCloudRecords().keys.contains { $0.lowercased().contains("export") })
+        XCTAssertFalse(PopoverPolicy(signingInWithCode: authentication.isSigningIn && !(authentication.userCode ?? "").isEmpty, fileExporterPresented: store.isPresentingFileExporter).dismissesOnFocusLoss)
+        XCTAssertFalse(try store.storeCloudSync.exportCloudRecords().keys.contains { $0.lowercased().contains("export") })
         store.isPresentingFileExporter = false
-        XCTAssertTrue(menuPanelDismissesOnFocusLoss(authentication, presentationActive: store.isPresentingFileExporter))
+        XCTAssertTrue(PopoverPolicy(signingInWithCode: authentication.isSigningIn && !(authentication.userCode ?? "").isEmpty, fileExporterPresented: store.isPresentingFileExporter).dismissesOnFocusLoss)
     }
 
     @MainActor

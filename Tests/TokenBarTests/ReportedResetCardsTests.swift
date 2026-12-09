@@ -146,6 +146,6 @@ final class ReportedResetCardsTests: XCTestCase {
         XCTAssertNil(snapshot.accounts[0].resetCards)
         XCTAssertNil(snapshot.accounts[0].resetCardExpirations)
         XCTAssertNil(snapshot.accounts[0].resetCardsLabel(at: now))
-        XCTAssertEqual(store.availableMenuMetrics.map(\.windowID), ["weekly"])
+        XCTAssertEqual(store.menuBarPresenter.availableMenuMetrics.map(\.windowID), ["weekly"])
     }
 }

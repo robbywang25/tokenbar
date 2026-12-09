@@ -47,17 +47,17 @@ final class StoreProfileSwitchTests: XCTestCase {
         let reading = AccountReading(status: .connected, checkedAt: Date(), lastSuccessAt: Date(),
             windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 42)])
         store.accounts = [account]
-        try store.save(store.accounts, name: "accounts.json")
+        try store.storePersistence.save(store.accounts, name: "accounts.json")
         store.setReading(reading, for: account)
-        store.rememberMenuReadings()
-        store.setShowsAgentPrefix(false)
+        store.menuBarPresenter.rememberMenuReadings()
+        store.menuBarPresenter.setShowsAgentPrefix(false)
         store.setCalendarTimeZone("UTC")
         store.setCalendarCodingOnly(true)
         store.updateRefreshInterval(30)
         var notices = store.noticePreferences; notices.lowBalance = true; notices.useBeforeReset = false
-        store.updateNoticePreferences(notices)
+        store.storeInsights.updateNoticePreferences(notices)
         let selection = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")
-        store.menuQuotaSelection = [selection]; store.rememberMenuChoices()
+        store.menuQuotaSelection = [selection]; store.menuBarPresenter.rememberMenuChoices()
         // The profile boundary also flushes readings which have not been persisted yet.
         var published = 0
         store.onWidgetSnapshotChange = { _ in published += 1 }
@@ -75,9 +75,9 @@ final class StoreProfileSwitchTests: XCTestCase {
             location: fixture.god.appendingPathComponent("independent.json").path)
         godAccount.enabled = false
         store.accounts = [godAccount]
-        try store.save(store.accounts, name: "accounts.json")
+        try store.storePersistence.save(store.accounts, name: "accounts.json")
         var godNotices = store.noticePreferences; godNotices.enabled = false
-        store.updateNoticePreferences(godNotices)
+        store.storeInsights.updateNoticePreferences(godNotices)
         await store.switchProfile(to: fixture.localProfile)
         XCTAssertEqual(store.accounts, [account])
         XCTAssertEqual(store.readings[account.id], reading)
@@ -87,7 +87,7 @@ final class StoreProfileSwitchTests: XCTestCase {
         XCTAssertEqual(store.refreshSeconds, 30)
         XCTAssertEqual(store.noticePreferences, notices)
         XCTAssertEqual(store.menuQuotaSelection, [selection])
-        XCTAssertEqual(store.activeTimerCount, 0)
+        XCTAssertEqual(store.refreshScheduler.activeTimerCount, 0)
         XCTAssertEqual(published, 2, "Only the fully loaded profile is published")
         await store.switchProfile(to: fixture.godProfile)
         XCTAssertEqual(store.refreshSeconds, 60)
@@ -101,13 +101,13 @@ final class StoreProfileSwitchTests: XCTestCase {
         let fixture = try ProfileFixture(); defer { fixture.remove() }
         let store = AppStore(directory: fixture.local, client: fixture.client, startTimers: true, defaults: fixture.localDefaults)
         defer { store.stop() }
-        XCTAssertEqual(store.activeTimerCount, 2)
+        XCTAssertEqual(store.refreshScheduler.activeTimerCount, 2)
         await store.switchProfile(to: fixture.godProfile)
-        XCTAssertEqual(store.activeTimerCount, 2)
+        XCTAssertEqual(store.refreshScheduler.activeTimerCount, 2)
         await store.switchProfile(to: fixture.localProfile)
-        XCTAssertEqual(store.activeTimerCount, 2)
+        XCTAssertEqual(store.refreshScheduler.activeTimerCount, 2)
         store.stop()
-        XCTAssertEqual(store.activeTimerCount, 0)
+        XCTAssertEqual(store.refreshScheduler.activeTimerCount, 0)
     }
 
     @MainActor
@@ -127,10 +127,10 @@ final class StoreProfileSwitchTests: XCTestCase {
             location: "https://quota.example.test/local")
         let godAccount = AccountConfig(provider: .snapshot, name: "Synthetic God", method: .snapshotURL,
             location: "https://quota.example.test/god")
-        let localConnection = Task { try await store.connect(localAccount) }
+        let localConnection = Task { try await store.accountRegistry.connect(localAccount) }
         await fulfillment(of: [localStarted], timeout: 3)
         await store.switchProfile(to: fixture.godProfile)
-        let godConnection = Task { try await store.connect(godAccount) }
+        let godConnection = Task { try await store.accountRegistry.connect(godAccount) }
         await fulfillment(of: [godStarted], timeout: 3)
         await localGate.complete()
         do { try await localConnection.value; XCTFail("The old profile's connection must be abandoned") }
@@ -158,13 +158,13 @@ final class StoreProfileSwitchTests: XCTestCase {
         store.beforeRefresh = {
             await withCheckedContinuation { continuation in firstResume = continuation; firstStarted.fulfill() }
         }
-        let first = Task { await store.refresh() }
+        let first = Task { await store.refreshScheduler.refresh() }
         await fulfillment(of: [firstStarted], timeout: 3)
         await store.switchProfile(to: fixture.godProfile)
         store.beforeRefresh = {
             await withCheckedContinuation { continuation in secondResume = continuation; secondStarted.fulfill() }
         }
-        let second = Task { await store.refresh() }
+        let second = Task { await store.refreshScheduler.refresh() }
         await fulfillment(of: [secondStarted], timeout: 3)
         firstResume?.resume()
         await first.value

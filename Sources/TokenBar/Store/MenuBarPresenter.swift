@@ -81,9 +81,6 @@ final class MenuBarPresenter {
         return StatusItemSnapshot(title: barTitle, accessibilityTitle: axTitle, toolTip: tooltip)
     }
 
-    var menuBarTitle: MenuBarTitle { statusItemSnapshot().title }
-    var menuTitle: String { statusItemSnapshot().accessibilityTitle }
-
     func setShowsAgentPrefix(_ enabled: Bool) {
         guard store.showsAgentPrefix != enabled else { return }
         store.showsAgentPrefix = enabled
@@ -91,17 +88,15 @@ final class MenuBarPresenter {
         if !store.isDemo { store.onSavedStateChange?() }
     }
 
-    var menuTooltip: String { statusItemSnapshot().toolTip }
-
     var availableMenuMetrics: [MenuQuotaMetric] {
         let activeIDs = Set(store.accounts.lazy.filter(\.enabled).map(\.id))
-        return store.menuMetricCatalog.filter { $0.isVisibleInUI && activeIDs.contains($0.accountID) }
+        return menuMetricCatalog.filter { $0.isVisibleInUI && activeIDs.contains($0.accountID) }
     }
 
     var menuMetricCatalog: [MenuQuotaMetric] {
         let rememberedByAccount = Dictionary(grouping: store.rememberedMenuMetrics, by: \.accountID)
         return store.orderedAccounts.flatMap { account -> [MenuQuotaMetric] in
-            let identityLabel = store.accountIdentityLabel(account)
+            let identityLabel = store.accountRegistry.accountIdentityLabel(account)
             let reading = store.readingCache[account.id]?.reading
             let windows = reading?.windows ?? []
             var current = windows.filter { $0.remainingPercent != nil }.map { window in
@@ -128,20 +123,13 @@ final class MenuBarPresenter {
         }
     }
 
-    func menuQuotaSelected(accountID: UUID, windowID: String) -> Bool {
-        store.effectiveMenuSelection.contains(MenuQuotaMetric.selectionID(accountID: accountID, windowID: windowID))
-    }
-    func setMenuQuota(accountID: UUID, windowID: String, enabled: Bool) {
-        guard let metric = store.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == accountID && $0.windowID == windowID }) else { return }
-        setMenuMetric(metric, enabled: enabled)
-    }
     func menuMetricSelected(_ metric: MenuQuotaMetric) -> Bool {
-        store.effectiveMenuSelection.contains(metric.id)
+        effectiveMenuSelection.contains(metric.id)
     }
     func setMenuMetric(_ metric: MenuQuotaMetric, enabled: Bool) {
         let id = metric.id
-        guard store.availableMenuMetrics.contains(where: { $0.id == id }) else { return }
-        var selection = store.effectiveMenuSelection
+        guard availableMenuMetrics.contains(where: { $0.id == id }) else { return }
+        var selection = effectiveMenuSelection
         if enabled { selection.insert(id) } else { selection.remove(id) }
         store.menuQuotaSelection = selection
         rememberMenuChoices()
@@ -153,19 +141,15 @@ final class MenuBarPresenter {
         let unblockedEnabledIDs = Set(store.accounts.filter {
             $0.enabled && $0.snapshotSourceID.map(blocked.contains) != true
         }.map(\.id))
-        guard let metric = store.availableMenuMetrics.first(where: { metric in
+        guard let metric = availableMenuMetrics.first(where: { metric in
             metric.kind != .credits && metric.group == "default" && unblockedEnabledIDs.contains(metric.accountID)
         }) else { return [] }
         return [metric.id]
     }
-    var selectedMenuMetricIDs: Set<String> { store.effectiveMenuSelection }
     var selectedMenuMetrics: [MenuQuotaMetric] {
-        let selected = store.effectiveMenuSelection
+        let selected = effectiveMenuSelection
         let enabledIDs = Set(store.accounts.lazy.filter(\.enabled).map(\.id))
-        return store.availableMenuMetrics.filter { selected.contains($0.id) && enabledIDs.contains($0.accountID) }
-    }
-    func menuReading(for id: UUID) -> (reading: AccountReading, historical: Bool)? {
-        menuReading(for: id, account: store.accounts.first { $0.id == id })
+        return availableMenuMetrics.filter { selected.contains($0.id) && enabledIDs.contains($0.accountID) }
     }
     private func menuReading(for id: UUID, account: AccountConfig?) -> (reading: AccountReading, historical: Bool)? {
         guard let account, account.enabled else { return nil }
@@ -193,9 +177,6 @@ final class MenuBarPresenter {
             if let old = store.readingCache[id]?.menu?.reading.lastSuccessAt, let observed = reading.lastSuccessAt, observed < old { continue }
             store.readingCache[id]?.menu = MenuReadingCache(account: account, reading: reading)
         }
-    }
-    func menuValue(_ metric: MenuQuotaMetric) -> String {
-        menuValue(metric, display: menuReading(for: metric.accountID))
     }
     private func menuValue(_ metric: MenuQuotaMetric, display: (reading: AccountReading, historical: Bool)?) -> String {
         guard let display else { return "—" }
@@ -227,7 +208,7 @@ final class MenuBarPresenter {
                 savedIDs.contains(id) || !removedAccounts.contains { id.hasPrefix($0.uuidString + "/") || id == $0.uuidString + "#credits" }
             }
         }
-        store.rememberedMenuMetrics = store.menuMetricCatalog
+        store.rememberedMenuMetrics = menuMetricCatalog
         if persist { store.menuPresetsController.seedIfNeeded() }
         guard persist, !store.isDemo else { return }
         if let selected = store.menuQuotaSelection { store.defaults.set(selected.sorted(), forKey: AppStore.menuSelectionKey) }

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import TokenBar
@@ -53,18 +54,195 @@ final class GodRetryAfterTests: XCTestCase {
                 formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
                 backend.retryAfter = formatter.string(from: Date().addingTimeInterval(900))
             }
-            await store.refresh(bypassBackoff: true)
+            await store.refreshScheduler.refresh(bypassBackoff: true)
             let key = store.refreshScheduler.refreshSourceKey(source)
-            let delay = try XCTUnwrap(store.refreshBackoff.remaining(key, at: store.now))
+            let delay = try XCTUnwrap(store.refreshScheduler.backoff.remaining(key, at: store.now))
             XCTAssertGreaterThanOrEqual(delay, 898)
             XCTAssertLessThanOrEqual(delay, 900)
-            XCTAssertEqual(store.refreshBackoff.entries[key]?.failures, 1)
-            XCTAssertNil(store.refreshBackoff.entries[store.refreshSourceKey(account)])
+            XCTAssertEqual(store.refreshScheduler.backoff.entries[key]?.failures, 1)
+            XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(account)])
             let requests = backend.quotaRequests
-            await store.refresh(bypassBackoff: false)
+            await store.refreshScheduler.refresh(bypassBackoff: false)
             XCTAssertEqual(backend.quotaRequests, requests)
         }
     }
+    @MainActor
+    func testUnchangedGodSyncJournalDoesNotWriteAgain() async throws {
+        let backend = GodRetryBackend()
+        GodRetryURLProtocol.handler = { backend.respond($0) }
+        let fixture = try GodRetryFixture()
+        defer { fixture.remove(); GodRetryURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        await workspace.synchronize()
+        let before = workspace.journalWriteCount
+        XCTAssertGreaterThan(before, 0)
+        await workspace.synchronize()
+        await workspace.synchronize()
+        XCTAssertEqual(workspace.journalWriteCount - before, 0)
+        workspace.store.menuBarPresenter.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
+        await workspace.synchronize()
+        XCTAssertGreaterThan(workspace.journalWriteCount, before)
+    }
+
+    @MainActor
+    func testGodSyncFailureBackoffCapsResetsAndHonorsRetryAfter() async throws {
+        let backend = GodRetryBackend()
+        GodRetryURLProtocol.handler = { backend.respond($0) }
+        let fixture = try GodRetryFixture()
+        defer { fixture.remove(); GodRetryURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        var instant = Date()
+        workspace.now = { instant }
+        backend.syncStatus = 503
+        for delay in [15.0, 30, 60, 120, 240, 300, 300] {
+            let before = backend.syncRequests
+            await workspace.synchronize()
+            XCTAssertEqual(workspace.syncRetryAt?.timeIntervalSince(instant), delay)
+            await workspace.synchronize()
+            XCTAssertEqual(backend.syncRequests - before, 1)
+            instant = instant.addingTimeInterval(delay)
+        }
+        backend.syncStatus = 200
+        await workspace.synchronize()
+        XCTAssertEqual(workspace.syncFailures, 0)
+        XCTAssertNil(workspace.syncRetryAt)
+        backend.syncStatus = 429
+        backend.retryAfter = "900"
+        instant = Date()
+        await workspace.synchronize()
+        let retry = try XCTUnwrap(workspace.syncRetryAt)
+        XCTAssertGreaterThanOrEqual(retry.timeIntervalSince(instant), 898)
+        XCTAssertEqual(workspace.syncFailures, 1)
+    }
+
+    @MainActor
+    func testFourSyncConflictsDoNotAdvanceLastSyncedAndKeepPendingEdits() async throws {
+        let backend = GodRetryBackend()
+        GodRetryURLProtocol.handler = { backend.respond($0) }
+        let fixture = try GodRetryFixture()
+        defer { fixture.remove(); GodRetryURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        let previous = try XCTUnwrap(workspace.lastSynced)
+        workspace.now = { previous.addingTimeInterval(60) }
+        workspace.store.menuBarPresenter.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
+        backend.patchConflicts = 4
+        let reads = backend.syncReads
+        await workspace.synchronize()
+        XCTAssertEqual(backend.syncReads - reads, 4)
+        XCTAssertEqual(workspace.lastSynced, previous)
+        XCTAssertEqual(workspace.syncFailures, 1)
+        let retry = try XCTUnwrap(workspace.syncRetryAt)
+        workspace.now = { retry }
+        let requests = backend.syncRequests
+        await workspace.synchronize()
+        XCTAssertEqual(backend.syncRequests - requests, 2, "The unacknowledged patch must still be sent")
+        XCTAssertEqual(workspace.lastSynced, retry)
+        XCTAssertEqual(workspace.syncFailures, 0)
+    }
+
+    @MainActor
+    func testRetryAfterFromConflictDoesNotLeakIntoNextSyncTransportFailure() async throws {
+        let backend = GodRetryBackend()
+        GodRetryURLProtocol.handler = { backend.respond($0) }
+        let fixture = try GodRetryFixture()
+        defer { fixture.remove(); GodRetryURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        let instant = Date()
+        workspace.now = { instant }
+        workspace.store.menuBarPresenter.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
+        var requests = 0
+        GodRetryURLProtocol.handler = { request in
+            guard request.url?.path == "/api/tokenbar/v1/sync" else { return backend.respond(request) }
+            requests += 1
+            if requests == 1 { return backend.respond(request) }
+            if requests == 2 { return (409, Data("{}".utf8), ["Retry-After": "900"]) }
+            throw URLError(.notConnectedToInternet)
+        }
+        await workspace.synchronize()
+        XCTAssertEqual(requests, 3)
+        XCTAssertEqual(try XCTUnwrap(workspace.syncRetryAt).timeIntervalSince(instant), 15, accuracy: 0.1)
+    }
+
+    @MainActor
+    func testGodWakeNotificationsSynchronizeOnlyOnceAfterSleep() async throws {
+        let backend = GodRetryBackend()
+        GodRetryURLProtocol.handler = { backend.respond($0) }
+        let fixture = try GodRetryFixture()
+        defer { fixture.remove(); GodRetryURLProtocol.handler = nil }
+        let workspace = fixture.workspace(startTimers: true)
+        defer { workspace.stop() }
+        await workspace.store.initialRestoreTask?.value
+        await workspace.store.refreshScheduler.refresh()
+        XCTAssertNotNil(workspace.lastSynced)
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            center.post(name: name, object: nil)
+        }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        let before = backend.syncReads
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.post(name: name, object: nil)
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(backend.syncReads - before, 1)
+    }
+
+    @MainActor
+    func testGodUnauthorizedRenewsTokenAndRetriesOnlyOnce() async throws {
+        let backend = GodRetryBackend()
+        GodRetryURLProtocol.handler = { backend.respond($0) }
+        let fixture = try GodRetryFixture()
+        defer { fixture.remove(); GodRetryURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        let before = backend.sessionRequests
+        backend.sessionRejections = 1
+        let response = try await workspace.authentication.request(path: "/session")
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(backend.sessionRequests - before, 2)
+        XCTAssertEqual(backend.renewalRequests, 1)
+        backend.sessionRejections = 2
+        do {
+            _ = try await workspace.authentication.request(path: "/session")
+            XCTFail("The second rejection must require login")
+        } catch { XCTAssertEqual(error as? GodError, .signedOut) }
+        XCTAssertEqual(backend.sessionRequests - before, 4)
+        XCTAssertEqual(backend.renewalRequests, 2)
+    }
+
+    @MainActor
+    func testRenewalReusesDiscoveryWithinTTLAndFetchesAfterExpiry() async throws {
+        let backend = GodRetryBackend()
+        GodRetryURLProtocol.handler = { backend.respond($0) }
+        let fixture = try GodRetryFixture()
+        defer { fixture.remove(); GodRetryURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        var instant = Date()
+        workspace.authentication.now = { instant }
+        for _ in 0..<2 {
+            backend.sessionRejections = 1
+            _ = try await workspace.authentication.request(path: "/session")
+        }
+        XCTAssertEqual(backend.discoveryRequests, 1)
+        XCTAssertEqual(backend.renewalRequests, 2)
+        instant = instant.addingTimeInterval(3_600)
+        backend.sessionRejections = 1
+        _ = try await workspace.authentication.request(path: "/session")
+        XCTAssertEqual(backend.discoveryRequests, 2)
+        XCTAssertEqual(backend.renewalRequests, 3)
+    }
+
 }
 
 private final class GodRetryFixture {
@@ -83,12 +261,12 @@ private final class GodRetryFixture {
             expiresAt: Date().addingTimeInterval(300), configuration: Self.configuration,
             user: GodUser(id: Self.owner, label: "Fixture user", quotaAccess: true)))
     }
-    @MainActor func workspace() -> GodWorkspace {
+    @MainActor func workspace(startTimers: Bool = false) -> GodWorkspace {
         let session = URLSessionConfiguration.ephemeral
         session.protocolClasses = [GodRetryURLProtocol.self]
         let storage = GodSessionStorage(read: { _ in guard let data = self.tokenBytes else { throw GodError.signedOut }; return data },
             write: { data, _ in self.tokenBytes = data }, delete: { _ in self.tokenBytes = nil })
-        return GodWorkspace(directory: root, defaults: UserDefaults(suiteName: suite)!, http: GodHTTP(configuration: session), storage: storage, startTimers: false)
+        return GodWorkspace(directory: root, defaults: UserDefaults(suiteName: suite)!, http: GodHTTP(configuration: session), storage: storage, startTimers: startTimers)
     }
     func remove() {
         UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
@@ -102,6 +280,14 @@ private final class GodRetryFixture {
 
 private final class GodRetryBackend: @unchecked Sendable {
     private let lock = NSLock()
+    var syncStatus = 200
+    var patchConflicts = 0
+    var syncRequests = 0
+    var syncReads = 0
+    var sessionRequests = 0
+    var sessionRejections = 0
+    var discoveryRequests = 0
+    var renewalRequests = 0
     var quotaStatus = 200
     var retryAfter: String?
     private(set) var quotaRequests = 0
@@ -110,7 +296,20 @@ private final class GodRetryBackend: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         func json(_ value: Any) -> Data { try! JSONSerialization.data(withJSONObject: value) }
         switch request.url?.path {
+        case "/.well-known/openid-configuration":
+            discoveryRequests += 1
+            let issuer = GodRetryFixture.configuration.issuer
+            return (200, json(["issuer": issuer,
+                "grant_types_supported": ["urn:ietf:params:oauth:grant-type:device_code"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "device_authorization_endpoint": issuer + "/api/oidc/device-authorization",
+                "token_endpoint": issuer + "/api/oidc/token", "revocation_endpoint": issuer + "/api/oidc/revocation"]), [:])
+        case "/api/oidc/token":
+            renewalRequests += 1
+            return (200, json(["access_token": "synthetic-access-next", "refresh_token": "synthetic-refresh-next", "expires_in": 300, "token_type": "Bearer"]), [:])
         case "/api/tokenbar/v1/session":
+            sessionRequests += 1
+            if sessionRejections > 0 { sessionRejections -= 1; return (401, Data("{}".utf8), [:]) }
             return (200, json(["schemaVersion": 1, "user": ["id": GodRetryFixture.owner, "label": "Fixture user", "quotaAccess": true]]), [:])
         case "/api/tokenbar/v1/quotas":
             quotaRequests += 1
@@ -119,7 +318,11 @@ private final class GodRetryBackend: @unchecked Sendable {
             return (200, json(["schemaVersion": 1, "collectedAt": now, "accounts": [["id": "synthetic-account", "status": "connected", "lastSuccessAt": now,
                 "windows": [["id": "week", "label": "每周", "remainingPercent": 70]]]]]), [:])
         case "/api/tokenbar/v1/sync":
+            syncRequests += 1
+            if request.httpMethod != "PATCH" { syncReads += 1 }
+            if syncStatus != 200 { return (syncStatus, Data("{}".utf8), retryAfter.map { ["Retry-After": $0] } ?? [:]) }
             if request.httpMethod == "PATCH" {
+                if patchConflicts > 0 { patchConflicts -= 1; return (409, Data("{}".utf8), [:]) }
                 var body = request.httpBody ?? Data()
                 if let stream = request.httpBodyStream {
                     stream.open(); defer { stream.close() }
@@ -141,16 +344,18 @@ private final class GodRetryBackend: @unchecked Sendable {
 }
 
 private final class GodRetryURLProtocol: URLProtocol {
-    static var handler: ((URLRequest) -> (Int, Data, [String: String]))?
+    static var handler: ((URLRequest) throws -> (Int, Data, [String: String]))?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         guard let handler = Self.handler else { client?.urlProtocol(self, didFailWithError: URLError(.cancelled)); return }
-        let (status, data, headers) = handler(request)
-        let fields = headers.merging(["Content-Type": "application/json"]) { old, _ in old }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: fields)!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
+        do {
+            let (status, data, headers) = try handler(request)
+            let fields = headers.merging(["Content-Type": "application/json"]) { old, _ in old }
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: fields)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
     override func stopLoading() {}
 }

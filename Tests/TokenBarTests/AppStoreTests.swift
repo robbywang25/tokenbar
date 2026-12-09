@@ -19,7 +19,7 @@ final class AppStoreTests: XCTestCase {
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertEqual(store.readings[config.id], reading)
         XCTAssertTrue(store.issues.contains { $0.key == .legacyMenuReadingsUnreadable })
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(try Data(contentsOf: legacy), original)
         XCTAssertEqual(try String(contentsOf: corrupt, encoding: .utf8), "corrupt synthetic cache")
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("reading-cache.json").path))
@@ -30,13 +30,13 @@ final class AppStoreTests: XCTestCase {
         let fixture = try StoreFixture(); defer { fixture.remove() }
         let config = try fixture.snapshot(name: "Fixture", accountID: "original")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(config)
+        try await store.accountRegistry.connect(config)
         XCTAssertNotNil(store.readings[config.id])
         store.accounts[0].location += ".replacement"
         let replacement = store.accounts[0]
         XCTAssertNil(store.readings[config.id])
-        XCTAssertNil(store.accountEmail(replacement))
-        XCTAssertEqual(store.menuTitle, "—")
+        XCTAssertNil(store.accountRegistry.accountEmail(replacement))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
     }
 
     @MainActor
@@ -49,21 +49,21 @@ final class AppStoreTests: XCTestCase {
         let config = try fixture.snapshot(name: "Fixture", accountID: "synthetic")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertEqual(store.issues.first(where: { $0.key == .accountsUnreadable })?.text, AppIssue.accountsUnreadableMessage)
-        XCTAssertNotNil(store.remove(config))
-        do { try await store.connect(config); XCTFail("Corrupt accounts must reject connection") }
+        XCTAssertNotNil(store.accountRegistry.remove(config))
+        do { try await store.accountRegistry.connect(config); XCTFail("Corrupt accounts must reject connection") }
         catch { XCTAssertTrue(error is AccountMutationError) }
-        XCTAssertThrowsError(try store.save([config], name: "accounts.json"))
-        XCTAssertThrowsError(try store.exportCloudRecords(), "Unreadable accounts must not be exported as cloud deletions")
-        await store.refresh()
+        XCTAssertThrowsError(try store.storePersistence.save([config], name: "accounts.json"))
+        XCTAssertThrowsError(try store.storeCloudSync.exportCloudRecords(), "Unreadable accounts must not be exported as cloud deletions")
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(try Data(contentsOf: file), original)
         XCTAssertTrue(store.accounts.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("reading-cache.json").path))
         try JSONEncoder().encode([AccountConfig]()).write(to: file)
         store.loadDemo(); store.exitDemo()
-        XCTAssertNotNil(store.remove(config), "Quarantine lasts for this process even after external repair")
+        XCTAssertNotNil(store.accountRegistry.remove(config), "Quarantine lasts for this process even after external repair")
         let relaunched = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertFalse(relaunched.issues.contains { $0.key == .accountsUnreadable })
-        try await relaunched.connect(config)
+        try await relaunched.accountRegistry.connect(config)
         XCTAssertEqual(relaunched.accounts, [config])
     }
 
@@ -79,7 +79,7 @@ final class AppStoreTests: XCTestCase {
         store.setIssue(.accountsWriteFailed, "第一次失败")
         store.setIssue(.accountsWriteFailed, "再次失败")
         XCTAssertEqual(store.issues.filter { $0.key == .accountsWriteFailed }.map(\.text), ["再次失败"])
-        try store.save([AccountConfig](), name: "accounts.json")
+        try store.storePersistence.save([AccountConfig](), name: "accounts.json")
         XCTAssertFalse(store.issues.contains { $0.key == .accountsWriteFailed })
         XCTAssertEqual(store.issues.count, 3)
         XCTAssertEqual(store.errorMessage, store.issues.first?.text)
@@ -90,13 +90,13 @@ final class AppStoreTests: XCTestCase {
         let fixture = try StoreFixture(); defer { fixture.remove() }
         let config = try fixture.snapshot(name: "Fixture", accountID: "stable")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(config)
+        try await store.accountRegistry.connect(config)
         // The first refresh imports the source display order into the account config.
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         let files = ["accounts.json", "reading-cache.json"]
         let before = try files.map { try FileManager.default.attributesOfItem(atPath: fixture.state.appendingPathComponent($0).path)[.systemFileNumber] as? NSNumber }
         // The fixed snapshot has the same timestamps and values on every fetch.
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         let after = try files.map { try FileManager.default.attributesOfItem(atPath: fixture.state.appendingPathComponent($0).path)[.systemFileNumber] as? NSNumber }
         XCTAssertEqual(before, after)
     }
@@ -113,34 +113,34 @@ final class AppStoreTests: XCTestCase {
         third.serviceLabel = "Grok Build"
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertTrue(store.showsAgentPrefix)
-        try await store.connect(first)
-        try await store.connect(second)
-        try await store.connect(third)
-        XCTAssertEqual(store.menuTitle, "Codex 63%")
-        let credits = try XCTUnwrap(store.availableMenuMetrics.first(where: { $0.kind == .credits }))
-        store.setMenuMetric(credits, enabled: true)
-        store.setMenuQuota(accountID: second.id, windowID: "weekly", enabled: true)
-        store.setMenuQuota(accountID: third.id, windowID: "weekly", enabled: true)
+        try await store.accountRegistry.connect(first)
+        try await store.accountRegistry.connect(second)
+        try await store.accountRegistry.connect(third)
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "Codex 63%")
+        let credits = try XCTUnwrap(store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind == .credits }))
+        store.menuBarPresenter.setMenuMetric(credits, enabled: true)
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == second.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == third.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
         store.readings[first.id]?.email = "fixture@example.com"
-        XCTAssertEqual(store.menuTitle, "Codex 63% · 25.8k · Codex 12% · Grok 98%")
-        XCTAssertFalse(store.menuTitle.contains("fixture@example.com"))
-        XCTAssertFalse(store.menuTitle.contains("Personal Name"))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "Codex 63% · 25.8k · Codex 12% · Grok 98%")
+        XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle.contains("fixture@example.com"))
+        XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle.contains("Personal Name"))
         let selection = store.menuQuotaSelection
-        let tooltip = store.menuTooltip
-        store.setShowsAgentPrefix(false)
-        XCTAssertEqual(store.menuTitle, "63% · 25.8k · 12% · 98%")
+        let tooltip = store.menuBarPresenter.statusItemSnapshot().toolTip
+        store.menuBarPresenter.setShowsAgentPrefix(false)
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "63% · 25.8k · 12% · 98%")
         XCTAssertEqual(store.menuQuotaSelection, selection)
-        XCTAssertEqual(store.menuTooltip, tooltip)
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().toolTip, tooltip)
         let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertFalse(restored.showsAgentPrefix)
-        XCTAssertEqual(restored.menuTitle, "63% · 25.8k · 12% · 98%")
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "63% · 25.8k · 12% · 98%")
         XCTAssertEqual(restored.menuQuotaSelection, selection)
-        restored.setShowsAgentPrefix(true)
+        restored.menuBarPresenter.setShowsAgentPrefix(true)
         XCTAssertTrue(AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults).showsAgentPrefix)
         restored.now = Date().addingTimeInterval(121)
-        XCTAssertEqual(restored.menuTitle, "Codex ~63% · ~25.8k · Codex ~12% · Grok ~98%")
-        for metric in restored.availableMenuMetrics { restored.setMenuMetric(metric, enabled: false) }
-        XCTAssertEqual(restored.menuTitle, "—")
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "Codex ~63% · ~25.8k · Codex ~12% · Grok ~98%")
+        for metric in restored.menuBarPresenter.availableMenuMetrics { restored.menuBarPresenter.setMenuMetric(metric, enabled: false) }
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
     }
 
     @MainActor
@@ -149,19 +149,19 @@ final class AppStoreTests: XCTestCase {
         defer { fixture.remove() }
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         store.loadDemo()
-        XCTAssertEqual(store.menuTitle, "Codex 32%")
-        store.setShowsAgentPrefix(false)
-        XCTAssertEqual(store.menuTitle, "32%")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "Codex 32%")
+        store.menuBarPresenter.setShowsAgentPrefix(false)
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "32%")
         XCTAssertNil(fixture.defaults.object(forKey: "showsAgentPrefix.v1"))
         store.exitDemo()
         XCTAssertTrue(store.showsAgentPrefix)
-        store.setShowsAgentPrefix(false)
+        store.menuBarPresenter.setShowsAgentPrefix(false)
         store.loadDemo()
-        store.setShowsAgentPrefix(true)
+        store.menuBarPresenter.setShowsAgentPrefix(true)
         XCTAssertFalse(fixture.defaults.bool(forKey: "showsAgentPrefix.v1"))
         store.exitDemo()
         XCTAssertFalse(store.showsAgentPrefix)
-        XCTAssertEqual(store.menuTitle, "—")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
     }
 
     @MainActor
@@ -189,17 +189,17 @@ final class AppStoreTests: XCTestCase {
         variants.append(normalPace)
         for variant in variants {
             store.readings[account.id] = variant
-            XCTAssertNil(store.takeNextExpiryNotice(at: now))
+            XCTAssertNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
         }
         store.readings[account.id] = reading
         store.accounts[0].enabled = false
-        XCTAssertNil(store.takeNextExpiryNotice(at: now))
+        XCTAssertNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
         store.accounts[0].enabled = true
         store.isRefreshing = true
-        XCTAssertNil(store.takeNextExpiryNotice(at: now))
+        XCTAssertNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
         store.isRefreshing = false
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("notice-receipts.json").path))
-        XCTAssertNotNil(store.takeNextExpiryNotice(at: now))
+        XCTAssertNotNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
     }
 
     @MainActor
@@ -216,17 +216,17 @@ final class AppStoreTests: XCTestCase {
         ]])
         account.serviceLabel = "Codex"
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(account)
+        try await store.accountRegistry.connect(account)
         XCTAssertTrue(store.expiryAlertsEnabled)
-        store.setMenuQuota(accountID: account.id, windowID: "weekly", enabled: false)
-        XCTAssertEqual(store.menuTitle, "—")
-        let first = try XCTUnwrap(store.takeNextExpiryNotice(at: now))
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == account.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: false) }
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
+        let first = try XCTUnwrap(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
         XCTAssertEqual(first.accountName, "邮箱待确认")
         XCTAssertEqual(first.serviceLabel, "Codex")
         XCTAssertEqual(first.windowLabel, "每周")
         XCTAssertEqual(first.remainingPercent, 94)
         XCTAssertEqual(first.resetsAt.timeIntervalSince1970, reset.timeIntervalSince1970, accuracy: 0.000001)
-        XCTAssertNil(store.takeNextExpiryNotice(at: now))
+        XCTAssertNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
         let data = try Data(contentsOf: fixture.state.appendingPathComponent("notice-receipts.json"))
         let receipts = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
         XCTAssertEqual(receipts.count, 1)
@@ -234,19 +234,19 @@ final class AppStoreTests: XCTestCase {
         XCTAssertFalse(String(data: data, encoding: .utf8)!.contains("Private Fixture Name"))
 
         let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        XCTAssertNil(restored.takeNextExpiryNotice(at: now))
-        restored.setExpiryAlertsEnabled(false)
+        XCTAssertNil(restored.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
+        restored.storeInsights.setExpiryAlertsEnabled(false)
         let disabled = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertFalse(disabled.expiryAlertsEnabled)
         let nextCycle = now.addingTimeInterval(604_800)
         restored.readings[account.id]?.lastSuccessAt = nextCycle
         restored.readings[account.id]?.windows[0].startsAt = nextCycle.addingTimeInterval(-601_200)
         restored.readings[account.id]?.windows[0].resetsAt = nextCycle.addingTimeInterval(3600)
-        XCTAssertNil(restored.takeNextExpiryNotice(at: nextCycle))
-        restored.setExpiryAlertsEnabled(true)
-        let second = try XCTUnwrap(restored.takeNextExpiryNotice(at: nextCycle))
+        XCTAssertNil(restored.storeInsights.nextNotice(at: nextCycle, only: .useBeforeReset)?.expiry)
+        restored.storeInsights.setExpiryAlertsEnabled(true)
+        let second = try XCTUnwrap(restored.storeInsights.nextNotice(at: nextCycle, only: .useBeforeReset)?.expiry)
         XCTAssertNotEqual(second.id, first.id)
-        XCTAssertNil(restored.takeNextExpiryNotice(at: nextCycle))
+        XCTAssertNil(restored.storeInsights.nextNotice(at: nextCycle, only: .useBeforeReset)?.expiry)
         let newData = try Data(contentsOf: fixture.state.appendingPathComponent("notice-receipts.json"))
         XCTAssertEqual((try JSONSerialization.jsonObject(with: newData) as? [[String: Any]])?.count, 2)
     }
@@ -261,16 +261,16 @@ final class AppStoreTests: XCTestCase {
         let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture/unused.json")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         store.loadDemo()
-        XCTAssertNil(store.takeNextExpiryNotice(at: now))
+        XCTAssertNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("notice-receipts.json").path))
         store.exitDemo()
         store.accounts = [account]
         let later = QuotaWindow(id: "later", label: "较晚", remainingPercent: 94, resetsAt: now.addingTimeInterval(7200), startsAt: now.addingTimeInterval(-597_600))
         let earlier = QuotaWindow(id: "earlier", label: "较早", remainingPercent: 94, resetsAt: now.addingTimeInterval(1800), startsAt: now.addingTimeInterval(-603_000))
         store.readings[account.id] = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: [later, earlier])
-        XCTAssertEqual(store.takeNextExpiryNotice(at: now)?.windowLabel, "较早")
-        XCTAssertEqual(store.takeNextExpiryNotice(at: now)?.windowLabel, "较晚")
-        XCTAssertNil(store.takeNextExpiryNotice(at: now))
+        XCTAssertEqual(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry?.windowLabel, "较早")
+        XCTAssertEqual(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry?.windowLabel, "较晚")
+        XCTAssertNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
     }
 
     @MainActor
@@ -279,34 +279,34 @@ final class AppStoreTests: XCTestCase {
         defer { fixture.remove() }
         let account = try fixture.snapshot(name: "Personal", accountID: "account-one", credits: ["remaining": 44_681.125])
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(account)
-        let creditMetric = try XCTUnwrap(store.availableMenuMetrics.first(where: { $0.kind == .credits }))
+        try await store.accountRegistry.connect(account)
+        let creditMetric = try XCTUnwrap(store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind == .credits }))
         XCTAssertEqual(creditMetric.windowLabel, "剩余点数")
-        XCTAssertFalse(store.menuMetricSelected(creditMetric))
-        XCTAssertEqual(store.menuTitle, "37%")
-        store.setMenuMetric(creditMetric, enabled: true)
-        XCTAssertTrue(store.menuQuotaSelected(accountID: account.id, windowID: "weekly"))
-        XCTAssertEqual(store.menuTitle, "37% · 44.7k")
-        XCTAssertTrue(store.menuTooltip.contains("剩余点数：44681.125 点"))
+        XCTAssertFalse(store.menuBarPresenter.menuMetricSelected(creditMetric))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "37%")
+        store.menuBarPresenter.setMenuMetric(creditMetric, enabled: true)
+        XCTAssertTrue(store.menuBarPresenter.effectiveMenuSelection.contains(MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "37% · 44.7k")
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("剩余点数：44681.125 点"))
         let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        XCTAssertTrue(restored.menuMetricSelected(creditMetric))
-        XCTAssertEqual(restored.menuTitle, "37% · 44.7k")
+        XCTAssertTrue(restored.menuBarPresenter.menuMetricSelected(creditMetric))
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "37% · 44.7k")
         restored.readings[account.id]?.credits = 0
-        XCTAssertEqual(restored.menuTitle, "37% · 0")
-        XCTAssertTrue(restored.menuTooltip.contains("剩余点数：0 点"))
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "37% · 0")
+        XCTAssertTrue(restored.menuBarPresenter.statusItemSnapshot().toolTip.contains("剩余点数：0 点"))
         restored.readings[account.id]?.unlimitedCredits = true
-        XCTAssertEqual(restored.menuTitle, "37% · ∞")
-        XCTAssertTrue(restored.menuTooltip.contains("剩余点数：不限量"))
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "37% · ∞")
+        XCTAssertTrue(restored.menuBarPresenter.statusItemSnapshot().toolTip.contains("剩余点数：不限量"))
         restored.now = Date().addingTimeInterval(121)
-        XCTAssertEqual(restored.menuTitle, "~37% · ~∞")
-        XCTAssertTrue(restored.menuTooltip.contains("上次 "))
-        restored.remove(account)
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~37% · ~∞")
+        XCTAssertTrue(restored.menuBarPresenter.statusItemSnapshot().toolTip.contains("上次 "))
+        restored.accountRegistry.remove(account)
         let savedWindow = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")
         XCTAssertEqual(restored.menuQuotaSelection, [savedWindow], "The seeded preset retains its window; unsaved credits are removed")
-        XCTAssertTrue(restored.availableMenuMetrics.isEmpty)
+        XCTAssertTrue(restored.menuBarPresenter.availableMenuMetrics.isEmpty)
         let removed = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertEqual(removed.menuQuotaSelection, [savedWindow])
-        XCTAssertEqual(removed.menuTitle, "—")
+        XCTAssertEqual(removed.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
     }
 
     @MainActor
@@ -315,22 +315,22 @@ final class AppStoreTests: XCTestCase {
         defer { fixture.remove() }
         let account = try fixture.snapshot(name: "Credits", accountID: "account-one", windows: [], credits: ["remaining": 0])
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(account)
-        let metric = try XCTUnwrap(store.availableMenuMetrics.first)
+        try await store.accountRegistry.connect(account)
+        let metric = try XCTUnwrap(store.menuBarPresenter.availableMenuMetrics.first)
         XCTAssertEqual(metric.kind, .credits)
-        XCTAssertFalse(store.menuMetricSelected(metric))
-        XCTAssertEqual(store.menuTitle, "—")
-        store.setMenuMetric(metric, enabled: true)
-        XCTAssertEqual(store.menuTitle, "0")
+        XCTAssertFalse(store.menuBarPresenter.menuMetricSelected(metric))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
+        store.menuBarPresenter.setMenuMetric(metric, enabled: true)
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "0")
         try Data("invalid JSON fixture".utf8).write(to: URL(fileURLWithPath: account.location))
-        await store.refresh()
-        XCTAssertEqual(store.menuTitle, "~0")
-        XCTAssertTrue(store.menuMetricSelected(metric))
-        XCTAssertEqual(store.availableMenuMetrics, [metric])
+        await store.refreshScheduler.refresh()
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~0")
+        XCTAssertTrue(store.menuBarPresenter.menuMetricSelected(metric))
+        XCTAssertEqual(store.menuBarPresenter.availableMenuMetrics, [metric])
         let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        XCTAssertTrue(restored.menuMetricSelected(metric))
-        XCTAssertEqual(restored.availableMenuMetrics, [metric])
-        XCTAssertEqual(restored.menuTitle, "~0")
+        XCTAssertTrue(restored.menuBarPresenter.menuMetricSelected(metric))
+        XCTAssertEqual(restored.menuBarPresenter.availableMenuMetrics, [metric])
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~0")
     }
 
     @MainActor
@@ -343,33 +343,33 @@ final class AppStoreTests: XCTestCase {
         ])
         let second = try fixture.snapshot(name: "Work", accountID: "account-two", windows: [["id": "weekly", "remainingPercent": 94]])
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(first)
-        try await store.connect(second)
+        try await store.accountRegistry.connect(first)
+        try await store.accountRegistry.connect(second)
         XCTAssertNil(store.menuQuotaSelection)
-        XCTAssertEqual(store.menuTitle, "0%")
-        XCTAssertEqual(store.availableMenuMetrics.count, 2)
-        XCTAssertTrue(store.menuQuotaSelected(accountID: first.id, windowID: "weekly"))
-        store.setMenuQuota(accountID: second.id, windowID: "weekly", enabled: true)
-        store.setMenuQuota(accountID: first.id, windowID: "reserve", enabled: true)
-        XCTAssertEqual(store.menuTitle, "0% · 94%")
-        XCTAssertFalse(store.menuTooltip.contains("Reserve"))
-        XCTAssertFalse(store.menuQuotaSelected(accountID: first.id, windowID: "reserve"))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "0%")
+        XCTAssertEqual(store.menuBarPresenter.availableMenuMetrics.count, 2)
+        XCTAssertTrue(store.menuBarPresenter.effectiveMenuSelection.contains(MenuQuotaMetric.selectionID(accountID: first.id, windowID: "weekly")))
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == second.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == first.id && $0.windowID == "reserve" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "0% · 94%")
+        XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("Reserve"))
+        XCTAssertFalse(store.menuBarPresenter.effectiveMenuSelection.contains(MenuQuotaMetric.selectionID(accountID: first.id, windowID: "reserve")))
         XCTAssertEqual(store.readings[first.id]?.windows.map(\.group), ["default", "reserve"])
-        XCTAssertFalse(store.menuTooltip.contains("Work"))
-        XCTAssertTrue(store.menuTooltip.contains("邮箱待确认"))
-        XCTAssertFalse(store.menuTitle.contains("TokenBar"))
+        XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("Work"))
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("邮箱待确认"))
+        XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle.contains("TokenBar"))
         let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        XCTAssertEqual(restored.menuTitle, store.menuTitle)
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, store.menuBarPresenter.statusItemSnapshot().accessibilityTitle)
         XCTAssertEqual(restored.menuQuotaSelection, store.menuQuotaSelection)
 
-        for metric in restored.availableMenuMetrics {
-            restored.setMenuQuota(accountID: metric.accountID, windowID: metric.windowID, enabled: false)
+        for metric in restored.menuBarPresenter.availableMenuMetrics {
+            if let metric = restored.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == metric.accountID && $0.windowID == metric.windowID }) { restored.menuBarPresenter.setMenuMetric(metric, enabled: false) }
         }
-        XCTAssertEqual(restored.menuTitle, "—")
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
         XCTAssertEqual(restored.menuQuotaSelection, [])
         let emptyRestored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertEqual(emptyRestored.menuQuotaSelection, [])
-        XCTAssertEqual(emptyRestored.menuTitle, "—")
+        XCTAssertEqual(emptyRestored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
     }
 
     @MainActor
@@ -381,34 +381,34 @@ final class AppStoreTests: XCTestCase {
             ["id": "reserve", "remainingPercent": 100, "quotaGroup": "reserve"]
         ], credits: ["remaining": 123.5])
         let original = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await original.connect(account)
+        try await original.accountRegistry.connect(account)
         let reserveID = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "reserve")
         fixture.defaults.set([reserveID], forKey: "menuQuotaSelection.v1")
         // Simulates a selection saved by a version which exposed Reserve.
         let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertEqual(restored.accounts, [account])
         XCTAssertEqual(restored.menuQuotaSelection, [reserveID])
-        XCTAssertEqual(restored.menuTitle, "—")
-        XCTAssertEqual(restored.menuTooltip, "未选择菜单栏额度")
-        XCTAssertFalse(restored.availableMenuMetrics.contains { $0.group == "reserve" })
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().toolTip, "未选择菜单栏额度")
+        XCTAssertFalse(restored.menuBarPresenter.availableMenuMetrics.contains { $0.group == "reserve" })
         XCTAssertTrue(restored.rememberedMenuMetrics.contains { $0.id == reserveID && $0.group == "reserve" })
-        restored.setMenuQuota(accountID: account.id, windowID: "weekly", enabled: true)
-        XCTAssertEqual(restored.menuTitle, "42%")
+        if let metric = restored.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == account.id && $0.windowID == "weekly" }) { restored.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "42%")
         XCTAssertTrue(restored.menuQuotaSelection?.contains(reserveID) == true)
-        let credit = try XCTUnwrap(restored.availableMenuMetrics.first { $0.kind == .credits })
-        restored.setMenuMetric(credit, enabled: true)
-        XCTAssertEqual(restored.menuTitle, "42% · 123.5")
+        let credit = try XCTUnwrap(restored.menuBarPresenter.availableMenuMetrics.first { $0.kind == .credits })
+        restored.menuBarPresenter.setMenuMetric(credit, enabled: true)
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "42% · 123.5")
         let selected = try XCTUnwrap(restored.menuQuotaSelection)
         try Data("invalid fixture".utf8).write(to: URL(fileURLWithPath: account.location))
-        await restored.refresh()
-        XCTAssertEqual(restored.menuTitle, "~42% · ~123.5")
-        XCTAssertFalse(restored.menuTooltip.contains("Reserve"))
+        await restored.refreshScheduler.refresh()
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~42% · ~123.5")
+        XCTAssertFalse(restored.menuBarPresenter.statusItemSnapshot().toolTip.contains("Reserve"))
         XCTAssertEqual(restored.menuQuotaSelection, selected)
         let afterFailure = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertEqual(afterFailure.accounts.map(\.id), [account.id])
         XCTAssertEqual(afterFailure.menuQuotaSelection, selected)
-        XCTAssertEqual(afterFailure.menuTitle, "~42% · ~123.5")
-        XCTAssertFalse(afterFailure.availableMenuMetrics.contains { $0.group == "reserve" })
+        XCTAssertEqual(afterFailure.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~42% · ~123.5")
+        XCTAssertFalse(afterFailure.menuBarPresenter.availableMenuMetrics.contains { $0.group == "reserve" })
         XCTAssertTrue(afterFailure.rememberedMenuMetrics.contains { $0.id == reserveID && $0.group == "reserve" })
         XCTAssertEqual(Set(fixture.defaults.stringArray(forKey: "menuQuotaSelection.v1") ?? []), selected)
     }
@@ -420,8 +420,8 @@ final class AppStoreTests: XCTestCase {
             defer { fixture.remove() }
             let account = try fixture.snapshot(name: "Personal", accountID: "one", windows: [["id": "stable-window", "remainingPercent": 37]])
             let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-            try await store.connect(account)
-            store.setMenuQuota(accountID: account.id, windowID: "stable-window", enabled: true)
+            try await store.accountRegistry.connect(account)
+            if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == account.id && $0.windowID == "stable-window" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
             let selection = store.menuQuotaSelection
             var window: [String: Any] = ["id": "stable-window", "label": "每周", "quotaGroup": "reserve"]
             if hasPercentage { window["remainingPercent"] = 100 }
@@ -430,21 +430,21 @@ final class AppStoreTests: XCTestCase {
             var source = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
             source["windows"] = [window]
             try JSONSerialization.data(withJSONObject: source).write(to: file)
-            await store.refresh()
+            await store.refreshScheduler.refresh()
             XCTAssertEqual(store.readings[account.id]?.windows.first?.group, "reserve")
-            XCTAssertTrue(store.availableMenuMetrics.isEmpty)
-            XCTAssertEqual(store.menuTitle, "—")
+            XCTAssertTrue(store.menuBarPresenter.availableMenuMetrics.isEmpty)
+            XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
             XCTAssertEqual(store.menuQuotaSelection, selection)
             XCTAssertEqual(store.rememberedMenuMetrics.first?.group, "reserve")
             let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
             XCTAssertEqual(restored.accounts.map(\.id), [account.id])
             XCTAssertEqual(restored.menuQuotaSelection, selection)
-            XCTAssertTrue(restored.availableMenuMetrics.isEmpty)
+            XCTAssertTrue(restored.menuBarPresenter.availableMenuMetrics.isEmpty)
             try Data("invalid fixture".utf8).write(to: file)
-            await restored.refresh()
-            XCTAssertTrue(restored.availableMenuMetrics.isEmpty)
+            await restored.refreshScheduler.refresh()
+            XCTAssertTrue(restored.menuBarPresenter.availableMenuMetrics.isEmpty)
             XCTAssertEqual(restored.rememberedMenuMetrics.first?.group, "reserve")
-            XCTAssertEqual(restored.menuTooltip, "未选择菜单栏额度")
+            XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().toolTip, "未选择菜单栏额度")
         }
     }
 
@@ -454,16 +454,16 @@ final class AppStoreTests: XCTestCase {
         defer { fixture.remove() }
         let account = try fixture.snapshot(name: "Reserve only", accountID: "one", windows: [["id": "reserve", "remainingPercent": 100, "quotaGroup": "reserve"]])
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(account)
+        try await store.accountRegistry.connect(account)
         XCTAssertNil(store.menuQuotaSelection)
-        XCTAssertEqual(store.menuTitle, "—")
-        XCTAssertTrue(store.availableMenuMetrics.isEmpty)
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
+        XCTAssertTrue(store.menuBarPresenter.availableMenuMetrics.isEmpty)
         fixture.defaults.set([String](), forKey: "menuQuotaSelection.v1")
         let empty = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         let other = try fixture.snapshot(name: "Visible", accountID: "two")
-        try await empty.connect(other)
+        try await empty.accountRegistry.connect(other)
         XCTAssertEqual(empty.menuQuotaSelection, [])
-        XCTAssertEqual(empty.menuTitle, "—")
+        XCTAssertEqual(empty.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
         XCTAssertEqual(empty.accounts.map(\.id), [account.id, other.id])
     }
 
@@ -477,13 +477,13 @@ final class AppStoreTests: XCTestCase {
             ["id": "reserve", "remainingPercent": 100, "quotaGroup": "reserve", "resetsAt": now.addingTimeInterval(-1).timeIntervalSince1970]
         ], credits: ["remaining": 56_000])
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(account)
-        store.setMenuMetric(try XCTUnwrap(store.availableMenuMetrics.first { $0.kind == .credits }), enabled: true)
-        XCTAssertEqual(store.menuTitle, "42% · 56k")
-        XCTAssertTrue(store.menuTooltip.contains("56000 点"))
+        try await store.accountRegistry.connect(account)
+        store.menuBarPresenter.setMenuMetric(try XCTUnwrap(store.menuBarPresenter.availableMenuMetrics.first { $0.kind == .credits }), enabled: true)
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "42% · 56k")
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("56000 点"))
         XCTAssertEqual(store.readings[account.id]?.windows.count, 2)
         store.readings[account.id]?.status = .stale
-        XCTAssertEqual(store.menuTitle, "~42% · ~56k")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~42% · ~56k")
     }
 
     @MainActor
@@ -499,15 +499,15 @@ final class AppStoreTests: XCTestCase {
         let reserve = QuotaWindow(id: "reserve", label: "每周", remainingPercent: 100,
             resetsAt: now.addingTimeInterval(60), startsAt: now.addingTimeInterval(-604_740), group: "reserve")
         store.readings[account.id] = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: [reserve])
-        XCTAssertNil(store.takeNextExpiryNotice(at: now))
+        XCTAssertNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("notice-receipts.json").path))
         let weekly = QuotaWindow(id: "weekly", label: "每周", remainingPercent: 94,
             resetsAt: now.addingTimeInterval(3600), startsAt: now.addingTimeInterval(-601_200))
         store.readings[account.id]?.windows.append(weekly)
-        let notice = try XCTUnwrap(store.takeNextExpiryNotice(at: now))
+        let notice = try XCTUnwrap(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
         XCTAssertTrue(notice.id.contains("/weekly@"))
         XCTAssertEqual(notice.remainingPercent, 94)
-        XCTAssertNil(store.takeNextExpiryNotice(at: now))
+        XCTAssertNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
         XCTAssertEqual(store.readings[account.id]?.windows.map(\.group), ["reserve", "default"])
     }
 
@@ -517,29 +517,29 @@ final class AppStoreTests: XCTestCase {
         defer { fixture.remove() }
         let account = try fixture.snapshot(name: "Personal", accountID: "account-one")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(account)
-        store.setMenuQuota(accountID: account.id, windowID: "weekly", enabled: true)
-        let choices = store.availableMenuMetrics
-        XCTAssertEqual(store.menuTitle, "37%")
+        try await store.accountRegistry.connect(account)
+        if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == account.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
+        let choices = store.menuBarPresenter.availableMenuMetrics
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "37%")
         store.now = Date().addingTimeInterval(121)
-        XCTAssertEqual(store.menuTitle, "~37%")
-        XCTAssertTrue(store.menuTooltip.contains("上次 "))
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~37%")
+        XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("上次 "))
         try Data("invalid JSON fixture".utf8).write(to: URL(fileURLWithPath: account.location))
-        await store.refresh()
-        XCTAssertEqual(store.menuTitle, "~37%")
-        XCTAssertEqual(store.availableMenuMetrics, choices)
-        XCTAssertTrue(store.menuQuotaSelected(accountID: account.id, windowID: "weekly"))
+        await store.refreshScheduler.refresh()
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~37%")
+        XCTAssertEqual(store.menuBarPresenter.availableMenuMetrics, choices)
+        XCTAssertTrue(store.menuBarPresenter.effectiveMenuSelection.contains(MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")))
         let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        XCTAssertEqual(restored.availableMenuMetrics, choices)
-        XCTAssertEqual(restored.menuTitle, "~37%")
+        XCTAssertEqual(restored.menuBarPresenter.availableMenuMetrics, choices)
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~37%")
         // Exercise standalone cleanup after removing the seeded saved references.
-        for preset in restored.menuPresets { restored.deleteMenuPreset(id: preset.id) }
-        restored.remove(account)
-        XCTAssertTrue(restored.availableMenuMetrics.isEmpty)
+        for preset in restored.menuPresets { restored.menuPresetsController.delete(id: preset.id) }
+        restored.accountRegistry.remove(account)
+        XCTAssertTrue(restored.menuBarPresenter.availableMenuMetrics.isEmpty)
         XCTAssertEqual(restored.menuQuotaSelection, [])
-        XCTAssertEqual(restored.menuTitle, "—")
+        XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
         let removedRestored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        XCTAssertTrue(removedRestored.availableMenuMetrics.isEmpty)
+        XCTAssertTrue(removedRestored.menuBarPresenter.availableMenuMetrics.isEmpty)
         XCTAssertEqual(removedRestored.menuQuotaSelection, [])
     }
 
@@ -549,7 +549,7 @@ final class AppStoreTests: XCTestCase {
         defer { fixture.remove() }
         let config = try fixture.snapshot(name: "Primary", accountID: "account-one")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(config)
+        try await store.accountRegistry.connect(config)
         XCTAssertEqual(store.accounts, [config])
         XCTAssertEqual(store.readings[config.id]?.windows.first?.remainingPercent, 37)
         for file in ["accounts.json", "reading-cache.json"] {
@@ -576,8 +576,8 @@ final class AppStoreTests: XCTestCase {
         let first = try fixture.snapshot(name: "First", accountID: "same-account")
         let second = try fixture.snapshot(name: "Alias", accountID: "same-account")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(first)
-        do { try await store.connect(second); XCTFail("Expected duplicate identity rejection") }
+        try await store.accountRegistry.connect(first)
+        do { try await store.accountRegistry.connect(second); XCTFail("Expected duplicate identity rejection") }
         catch { XCTAssertEqual(error as? ProviderError, .duplicate) }
         XCTAssertEqual(store.accounts, [first])
         XCTAssertEqual(store.readings.count, 1)
@@ -595,13 +595,13 @@ final class AppStoreTests: XCTestCase {
         let suffix = UUID().uuidString
         let first = AccountConfig(provider: .snapshot, name: "Host A", method: .snapshotSSH, location: "/srv/quota.json", sourceAccountID: "quota", sshHost: "fixture-a-" + suffix)
         let second = AccountConfig(provider: .snapshot, name: "Host B", method: .snapshotSSH, location: "/srv/quota.json", sourceAccountID: "quota", sshHost: "fixture-b-" + suffix)
-        try await store.connect(first)
-        try await store.connect(second)
+        try await store.accountRegistry.connect(first)
+        try await store.accountRegistry.connect(second)
         XCTAssertEqual(store.accounts, [first, second])
         XCTAssertNotEqual(store.readings[first.id]?.identityKey, store.readings[second.id]?.identityKey)
         var duplicate = first
         duplicate.id = UUID()
-        do { try await store.connect(duplicate); XCTFail("Same SSH source must remain deduplicated") }
+        do { try await store.accountRegistry.connect(duplicate); XCTFail("Same SSH source must remain deduplicated") }
         catch { XCTAssertEqual(error as? ProviderError, .duplicate) }
     }
 
@@ -630,10 +630,10 @@ final class AppStoreTests: XCTestCase {
             proto.complete(data: bodies[proto.request.value(forHTTPHeaderField: "Authorization") ?? ""]!)
         }
         let store = AppStore(directory: fixture.state, client: client, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(first)
-        try await store.connect(second)
+        try await store.accountRegistry.connect(first)
+        try await store.accountRegistry.connect(second)
         XCTAssertEqual(store.accounts, [first, second])
-        do { try await store.connect(duplicate); XCTFail("A matching provider identity must still be rejected") }
+        do { try await store.accountRegistry.connect(duplicate); XCTFail("A matching provider identity must still be rejected") }
         catch { XCTAssertEqual(error as? ProviderError, .duplicate) }
 
         // Without a distinguishable identity, different Bearers must not imply
@@ -641,8 +641,8 @@ final class AppStoreTests: XCTestCase {
         let fallbackData = try JSONSerialization.data(withJSONObject: base)
         StoreURLProtocol.handler = { $0.complete(data: fallbackData) }
         let fallbackStore = AppStore(directory: fixture.directory.appendingPathComponent("fallback-state"), client: client, startTimers: false, defaults: fixture.defaults)
-        try await fallbackStore.connect(first)
-        do { try await fallbackStore.connect(second); XCTFail("Ambiguous source identity must stay deduplicated") }
+        try await fallbackStore.accountRegistry.connect(first)
+        do { try await fallbackStore.accountRegistry.connect(second); XCTFail("Ambiguous source identity must stay deduplicated") }
         catch { XCTAssertEqual(error as? ProviderError, .duplicate) }
         XCTAssertEqual(fallbackStore.accounts, [first])
     }
@@ -656,7 +656,7 @@ final class AppStoreTests: XCTestCase {
         // changing filesystem permissions or any production configuration.
         try Data("fixture".utf8).write(to: fixture.state)
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        do { try await store.connect(config); XCTFail("Expected save failure") }
+        do { try await store.accountRegistry.connect(config); XCTFail("Expected save failure") }
         catch { /* The observable state must remain transactional on any storage error. */ }
         XCTAssertTrue(store.accounts.isEmpty)
         XCTAssertTrue(store.readings.isEmpty)
@@ -669,9 +669,9 @@ final class AppStoreTests: XCTestCase {
         defer { fixture.remove() }
         let config = try fixture.snapshot(name: "Primary", accountID: "account-one")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
-        try await store.connect(config)
+        try await store.accountRegistry.connect(config)
         try Data("invalid JSON fixture".utf8).write(to: URL(fileURLWithPath: config.location))
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.readings[config.id]?.status, .unavailable)
         XCTAssertNil(store.readings[config.id]?.lastSuccessAt)
         XCTAssertTrue(store.readings[config.id]?.windows.isEmpty == true)
@@ -692,7 +692,7 @@ final class AppStoreTests: XCTestCase {
         store.accounts = [config]
         let presetFile = fixture.state.appendingPathComponent("menu-presets.json")
         XCTAssertFalse(FileManager.default.fileExists(atPath: presetFile.path), "Unknown initial selection defers preset seeding")
-        let refresh = Task { await store.refresh() }
+        let refresh = Task { await store.refreshScheduler.refresh() }
         await fulfillment(of: [requestStarted], timeout: 5)
         store.loadDemo()
         let demoIDs = store.accounts.map(\.id)
@@ -725,13 +725,13 @@ final class AppStoreTests: XCTestCase {
         let old = Date().addingTimeInterval(-600)
         store.now = old
         store.readings[config.id] = AccountReading(status: .connected, checkedAt: old, lastSuccessAt: old, windows: [QuotaWindow(id: "quota", label: "额度", remainingPercent: 70)])
-        let first = Task { await store.refresh() }
+        let first = Task { await store.refreshScheduler.refresh() }
         await fulfillment(of: [requestStarted], timeout: 5)
         XCTAssertGreaterThan(store.now, old.addingTimeInterval(590))
         XCTAssertEqual(store.readings[config.id]?.displayStatus(at: store.now), .stale)
-        XCTAssertEqual(store.menuTitle, "~70%")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~70%")
         store.now = old
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertGreaterThan(store.now, old.addingTimeInterval(590))
         XCTAssertEqual(requests, 1)
         pending?.complete()

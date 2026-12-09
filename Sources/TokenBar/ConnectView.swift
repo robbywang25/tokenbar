@@ -166,16 +166,8 @@ struct ConnectView: View {
             }
         } else if method == .snapshotSSH {
             VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("SSH 主机别名").font(.caption.weight(.medium))
-                    TextField("本机 SSH 配置中的主机别名", text: $sshHost)
-                        .textFieldStyle(.roundedBorder)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("远程 JSON 文件绝对路径").font(.caption.weight(.medium))
-                    TextField("/var/lib/agent/usage.json", text: $location)
-                        .textFieldStyle(.roundedBorder)
-                }
+                sourceTextField("SSH 主机别名", placeholder: "本机 SSH 配置中的主机别名", text: $sshHost)
+                sourceTextField("远程 JSON 文件绝对路径", placeholder: "/var/lib/agent/usage.json", text: $location)
                 Toggle("使用已有 sudo 只读权限", isOn: $sshUseSudo)
                     .toggleStyle(.checkbox).font(.caption)
                 Text("仅支持已信任且可免交互连接的 SSH，不会新增密钥或权限。")
@@ -206,6 +198,13 @@ struct ConnectView: View {
                 Text(sourceHint).font(.caption2).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private func sourceTextField(_ title: LocalizedStringKey, placeholder: LocalizedStringKey, text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.caption.weight(.medium))
+            TextField(placeholder, text: text).textFieldStyle(.roundedBorder)
         }
     }
 
@@ -299,7 +298,7 @@ struct ConnectView: View {
         isConnecting = true
         errorMessage = nil
         let before = Set(store.accounts.map(\.id))
-        await store.connectLocalAccounts()
+        await store.accountRegistry.connectLocalAccounts()
         guard store.profileGeneration == generation, !store.isStopped else { return }
         isConnecting = false
         let added = Set(store.accounts.map(\.id)).subtracting(before)
@@ -347,9 +346,9 @@ struct ConnectView: View {
         )
         do {
             if provider == .snapshot && discoversAccounts {
-                try await store.connectSnapshotSource(config, secret: secret.isEmpty ? nil : secret)
+                try await store.accountRegistry.connectSnapshotSource(config, secret: secret.isEmpty ? nil : secret)
             } else {
-                try await store.connect(config, secret: secret.isEmpty ? nil : secret)
+                try await store.accountRegistry.connect(config, secret: secret.isEmpty ? nil : secret)
             }
             guard store.profileGeneration == generation, !store.isStopped else { return }
             secret = ""

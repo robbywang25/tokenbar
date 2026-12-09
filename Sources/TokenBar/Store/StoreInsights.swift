@@ -32,33 +32,25 @@ final class StoreInsights {
     }
     var visibleInsightEvents: [QuotaInsightEvent] {
         guard !store.isDemo, !store.insightState.events.isEmpty else { return [] }
-        let accountIDs = Set(store.enabledAccounts.map(\.id))
+        let accountIDs = Set(store.accountRegistry.enabledAccounts.map(\.id))
         return store.insightState.events.filter { accountIDs.contains($0.accountID) }
     }
     var unreadInsightCount: Int {
         let readAt = store.insightState.readAt ?? .distantPast
-        return store.visibleInsightEvents.filter { $0.createdAt > readAt }.count
+        return visibleInsightEvents.filter { $0.createdAt > readAt }.count
     }
     func markInsightsRead() {
-        guard store.unreadInsightCount > 0 else { return }
+        guard unreadInsightCount > 0 else { return }
         store.insightState.readAt = Date()
         persistInsights()
     }
     func insightMessage(_ event: QuotaInsightEvent) -> String {
         let window = store.readingCache[event.accountID]?.reading?.windows.first { $0.id == event.windowID }
-        switch event.kind {
-        case .low: return (window?.label ?? "额度") + "剩余 " + (event.remaining?.formatted(.number.precision(.fractionLength(0...1))) ?? "—") + "%（低于 " + String(event.threshold ?? 0) + "%）"
-        case .reset: return (window?.label ?? "额度") + "已确认进入新周期"
-        case .expiry: return "重置卡将于 " + (event.deadline?.formatted(date: .abbreviated, time: .shortened) ?? "未提供") + " 到期"
-        case .authentication: return "需要重新登录额度来源"
-        }
+        return event.message(windowLabel: window?.label ?? "额度")
     }
+
     func takeNextNotice(at date: Date? = nil) -> MenuBarNotice? { nextNotice(at: date) }
-    func takeNextInsightNotice() -> (title: String, message: String)? {
-        guard let notice = nextNotice(at: nil, insightOnly: true) else { return nil }
-        return (notice.title, notice.message)
-    }
-    func nextNotice(at date: Date?, only kind: NoticeKind? = nil, insightOnly: Bool = false) -> MenuBarNotice? {
+    func nextNotice(at date: Date?, only kind: NoticeKind? = nil) -> MenuBarNotice? {
         guard !store.isDemo, !store.isRefreshing, !store.insightStateReadFailed else { return nil }
         // Direct expiry callers have no insight observations to prime. Once an
         // observation exists, its suppression must be durable before delivery.
@@ -71,16 +63,8 @@ final class StoreInsights {
             if hadLegacyReceipts { persistInsights() }
         }
         let zone = store.calendarTimeZoneID == "local" ? TimeZone.autoupdatingCurrent : TimeZone(identifier: store.calendarTimeZoneID) ?? .autoupdatingCurrent
-        var result: MenuBarNotice?
-        if insightOnly {
-            for kind in [NoticeKind.lowBalance, .newCycle, .resetCardExpiry, .needsLogin] where result == nil {
-                result = store.noticeCenter.takeNext(accounts: store.accounts, readings: store.readings, insightState: store.insightState,
-                    insightPreferences: store.insightPreferences, now: date ?? Date(), timeZone: zone, only: kind, identity: store.accountIdentityLabel)
-            }
-        } else {
-            result = store.noticeCenter.takeNext(accounts: store.accounts, readings: store.readings, insightState: store.insightState,
-                insightPreferences: store.insightPreferences, now: date ?? Date(), timeZone: zone, only: kind, identity: store.accountIdentityLabel)
-        }
+        let result = store.noticeCenter.takeNext(accounts: store.accounts, readings: store.readings, insightState: store.insightState,
+            insightPreferences: store.insightPreferences, now: date ?? Date(), timeZone: zone, only: kind, identity: store.accountRegistry.accountIdentityLabel)
         syncNoticeIssues()
         return result
     }
@@ -96,8 +80,8 @@ final class StoreInsights {
         store.expiryAlertsEnabled = store.noticePreferences.useBeforeReset
         if !store.isDemo { store.onSavedStateChange?() }
     }
-    var passiveNoticesAllowed: Bool { store.passiveNoticesAllowed(at: Date()) }
-    func passiveNoticesAllowed(at date: Date) -> Bool {
+    var passiveNoticesAllowed: Bool {
+        let date = Date()
         let zone = store.calendarTimeZoneID == "local" ? TimeZone.autoupdatingCurrent : TimeZone(identifier: store.calendarTimeZoneID) ?? .autoupdatingCurrent
         return store.noticeCenter.allowsDelivery(at: date, timeZone: zone)
     }
@@ -113,7 +97,7 @@ final class StoreInsights {
     }
     func persistInsights() {
         guard !store.isDemo, !store.insightStateReadFailed else { return }
-        do { try store.save(store.insightState, name: "quota-insights.json") }
+        do { try store.insightState.validate(); try store.storePersistence.save(store.insightState, name: "quota-insights.json") }
         catch { store.setIssue(.insightsWriteFailed, "提醒记录未能保存到本机。") }
     }
     func setExpiryAlertsEnabled(_ enabled: Bool) {
@@ -121,9 +105,6 @@ final class StoreInsights {
         value.useBeforeReset = enabled
         if enabled { value.enabled = true }
         updateNoticePreferences(value)
-    }
-    func takeNextExpiryNotice(at date: Date? = nil) -> ExpiryNotice? {
-        nextNotice(at: date, only: .useBeforeReset)?.expiry
     }
     func loadExpiryPreferences() {
         store.expiryAlertsEnabled = store.defaults.object(forKey: AppStore.expiryEnabledKey) == nil ? true : store.defaults.bool(forKey: AppStore.expiryEnabledKey)
@@ -134,4 +115,15 @@ final class StoreInsights {
         }
     }
 
+}
+
+extension QuotaInsightEvent {
+    func message(windowLabel: String) -> String {
+        switch kind {
+        case .low: return windowLabel + "剩余 " + (remaining?.formatted(.number.precision(.fractionLength(0...1))) ?? "—") + "%（低于 " + String(threshold ?? 0) + "%）"
+        case .reset: return windowLabel + "已确认进入新周期"
+        case .expiry: return "重置卡将于 " + (deadline?.formatted(date: .abbreviated, time: .shortened) ?? "未提供") + " 到期"
+        case .authentication: return "需要重新登录额度来源"
+        }
+    }
 }

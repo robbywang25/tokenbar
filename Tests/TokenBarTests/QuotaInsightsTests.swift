@@ -127,25 +127,25 @@ final class QuotaInsightsTests: XCTestCase {
         try JSONEncoder().encode([account]).write(to: root.appendingPathComponent("accounts.json"))
 
         let store = AppStore(directory: root, startTimers: false, defaults: defaults)
-        XCTAssertEqual(store.visibleInsightEvents.map(\.accountID), [account.id])
-        XCTAssertEqual(store.unreadInsightCount, 1)
+        XCTAssertEqual(store.storeInsights.visibleInsightEvents.map(\.accountID), [account.id])
+        XCTAssertEqual(store.storeInsights.unreadInsightCount, 1)
         store.loadDemo()
-        XCTAssertTrue(store.visibleInsightEvents.isEmpty)
-        XCTAssertEqual(store.unreadInsightCount, 0)
-        store.markInsightsRead()
+        XCTAssertTrue(store.storeInsights.visibleInsightEvents.isEmpty)
+        XCTAssertEqual(store.storeInsights.unreadInsightCount, 0)
+        store.storeInsights.markInsightsRead()
         store.exitDemo()
-        XCTAssertEqual(store.unreadInsightCount, 1)
+        XCTAssertEqual(store.storeInsights.unreadInsightCount, 1)
 
         store.accounts = []
-        store.markInsightsRead()
+        store.storeInsights.markInsightsRead()
         XCTAssertNil(store.insightState.readAt)
         XCTAssertEqual(try Data(contentsOf: file), saved)
         store.accounts = [account]
-        store.markInsightsRead()
-        XCTAssertEqual(store.unreadInsightCount, 0)
+        store.storeInsights.markInsightsRead()
+        XCTAssertEqual(store.storeInsights.unreadInsightCount, 0)
         let restored = AppStore(directory: root, startTimers: false, defaults: defaults)
-        XCTAssertEqual(restored.unreadInsightCount, 0)
-        XCTAssertEqual(restored.visibleInsightEvents.map(\.accountID), [account.id])
+        XCTAssertEqual(restored.storeInsights.unreadInsightCount, 0)
+        XCTAssertEqual(restored.storeInsights.visibleInsightEvents.map(\.accountID), [account.id])
     }
 
     @MainActor
@@ -157,15 +157,15 @@ final class QuotaInsightsTests: XCTestCase {
         let store = AppStore(directory: root, startTimers: false, defaults: defaults)
         store.setCalendarTimeZone("UTC")
         store.accounts = [account]; store.readings = [account.id: reading(90, at: now)]
-        store.toggleFavorite(account)
+        store.storeInsights.toggleFavorite(account)
         var preferences = store.insightPreferences; preferences.filter = .favorites
-        store.updateInsightPreferences(preferences)
+        store.storeInsights.updateInsightPreferences(preferences)
         XCTAssertEqual(store.visibleDashboardAccounts.count, 1)
         XCTAssertTrue(store.accounts[0].enabled)
         let formatter = ISO8601DateFormatter()
-        XCTAssertFalse(store.passiveNoticesAllowed(at: formatter.date(from: "2026-10-28T23:00:00Z")!))
-        XCTAssertTrue(store.passiveNoticesAllowed(at: formatter.date(from: "2026-10-28T12:00:00Z")!))
-        XCTAssertFalse(try store.exportCloudRecords().keys.contains { $0.contains("insight") || $0.contains("favorite") })
+        XCTAssertFalse(store.noticeCenter.allowsDelivery(at: formatter.date(from: "2026-10-28T23:00:00Z")!, timeZone: TimeZone(identifier: "UTC")!))
+        XCTAssertTrue(store.noticeCenter.allowsDelivery(at: formatter.date(from: "2026-10-28T12:00:00Z")!, timeZone: TimeZone(identifier: "UTC")!))
+        XCTAssertFalse(try store.storeCloudSync.exportCloudRecords().keys.contains { $0.contains("insight") || $0.contains("favorite") })
     }
 
     func testQuietHoursCrossMidnightAndDoNotSuppressRecording() {
@@ -202,7 +202,7 @@ final class QuotaInsightsTests: XCTestCase {
         store.accounts = [web, codex, cli]
         store.readings = [web.id: reading(40, at: now), cli.id: reading(15, at: now)]
         var prefs = QuotaInsightPreferences(favorites: [web.id, UUID()])
-        store.updateInsightPreferences(prefs)
+        store.storeInsights.updateInsightPreferences(prefs)
 
         let all = store.dashboardAccountList
         XCTAssertEqual(all.groups.map(\.id), ["google", "openai"])
@@ -213,12 +213,12 @@ final class QuotaInsightsTests: XCTestCase {
         XCTAssertEqual(all.count(for: .favorites), 1) // The saved UUID of a removed account is excluded.
 
         prefs.filter = .attention
-        store.updateInsightPreferences(prefs)
+        store.storeInsights.updateInsightPreferences(prefs)
         XCTAssertEqual(store.visibleDashboardAccounts.map(\.id), [cli.id, codex.id])
 
         prefs.codingOnly = true
         prefs.filter = .favorites
-        store.updateInsightPreferences(prefs)
+        store.storeInsights.updateInsightPreferences(prefs)
         let codingFavorites = store.dashboardAccountList
         XCTAssertTrue(codingFavorites.groups.isEmpty)
         XCTAssertEqual(codingFavorites.count(for: .all), 2)
@@ -226,7 +226,7 @@ final class QuotaInsightsTests: XCTestCase {
         XCTAssertEqual(codingFavorites.count(for: .favorites), 0)
 
         prefs.codingOnly = false
-        store.updateInsightPreferences(prefs)
+        store.storeInsights.updateInsightPreferences(prefs)
         XCTAssertEqual(store.visibleDashboardAccounts.map(\.id), [web.id])
     }
 
@@ -258,13 +258,13 @@ final class QuotaInsightsTests: XCTestCase {
 
         XCTAssertEqual(store.visibleDashboardAccounts.count, 5)
         var prefs = store.insightPreferences; prefs.codingOnly = true
-        store.updateInsightPreferences(prefs)
+        store.storeInsights.updateInsightPreferences(prefs)
         XCTAssertEqual(Set(store.visibleDashboardAccounts.map(\.id)), [codex.id, agy.id])
 
         store.setCalendarCodingOnly(true)
         let restored = AppStore(directory: root, startTimers: false, defaults: defaults)
         XCTAssertTrue(restored.insightPreferences.codingOnly)
         XCTAssertTrue(restored.calendarCodingOnly)
-        XCTAssertFalse(try store.exportCloudRecords().keys.contains { $0.lowercased().contains("coding") })
+        XCTAssertFalse(try store.storeCloudSync.exportCloudRecords().keys.contains { $0.lowercased().contains("coding") })
     }
 }

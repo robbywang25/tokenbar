@@ -24,6 +24,11 @@ final class GodWorkspace: ObservableObject {
     private var preparing = false
     private var journalReadFailed = false
     private var journal = GodSyncJournal()
+    private var persistedJournal: GodSyncJournal?
+    private(set) var journalWriteCount = 0
+    private(set) var syncFailures = 0
+    private(set) var syncRetryAt: Date?
+    var now: () -> Date = Date.init
     private var canonicalAccounts: [String: SyncJSON] = [:]
     private var sharedAccounts: [String: SyncJSON] = [:]
     private var syncTimer: Timer?
@@ -40,7 +45,9 @@ final class GodWorkspace: ObservableObject {
         authentication = GodAuthentication(directory: base, http: http, storage: storage)
         authentication.onSignIn = { [weak self] user, config in try await self?.activate(user, configuration: config) }
         authentication.onSignOut = { [weak self] in self?.returnToLocal() }
-        if startTimers && !CommandLine.arguments.contains("--demo") { Task { await authentication.restore() } }
+        if startTimers && !CommandLine.arguments.contains("--demo") {
+            store.initialRestoreTask = Task { await authentication.restore() }
+        }
     }
 
     private func activate(_ user: GodUser, configuration: GodConfiguration) async throws {
@@ -48,10 +55,10 @@ final class GodWorkspace: ObservableObject {
         epoch += 1; let run = epoch
         preparing = true
         defer { if run == epoch { preparing = false } }
-        let migration = user.quotaAccess ? try store.exportCloudRecords() : [:]
+        let migration = user.quotaAccess ? try store.storeCloudSync.exportCloudRecords() : [:]
         let bindings = store.accounts.map { account in
-            MigrationBinding(key: store.cloudKey(account), sourceAccountID: account.sourceAccountID,
-                email: store.accountEmail(account), epoch: store.readings[account.id]?.resetHistoryIdentity,
+            MigrationBinding(key: store.storeCloudSync.cloudKey(account), sourceAccountID: account.sourceAccountID,
+                email: store.accountRegistry.accountEmail(account), epoch: store.readings[account.id]?.resetHistoryIdentity,
                 registered: account.snapshotSourceID.map { authentication.connection?.migrationSourceIDs?.contains($0) == true } ?? false)
         }
         let identity = GodAuthentication.digest(configuration.apiURL + "\n" + user.id)
@@ -73,6 +80,8 @@ final class GodWorkspace: ObservableObject {
                 try journal.remote.validate()
             } else { journal = GodSyncJournal() }
         } catch { journal = GodSyncJournal(); journalReadFailed = true }
+        persistedJournal = journalReadFailed ? nil : (FileManager.default.fileExists(atPath: stateFile.path) ? journal : nil)
+        syncFailures = 0; syncRetryAt = nil
         stopSyncSchedule()
         editTask?.cancel(); editTask = nil
         profile = directory; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
@@ -88,7 +97,7 @@ final class GodWorkspace: ObservableObject {
             }, onSavedStateChange: { [weak self] in self?.captureLocalEdits() }))
         guard epoch == run else { return }
         if !user.quotaAccess { quarantineQuotas() }
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         guard epoch == run else { return }
         // Only the authenticated quota owner may migrate this Mac's pre-login
         // records. Other God subjects always start from their own cloud profile.
@@ -117,11 +126,9 @@ final class GodWorkspace: ObservableObject {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             syncSleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.epoch == run else { return }
-                    if self.syncPausedForSleep {
-                        self.syncPausedForSleep = false
-                        self.armSyncTimer(run: run)
-                    }
+                    guard let self, self.epoch == run, self.syncPausedForSleep else { return }
+                    self.syncPausedForSleep = false
+                    self.armSyncTimer(run: run)
                     await self.synchronize()
                 }
             })
@@ -208,7 +215,7 @@ final class GodWorkspace: ObservableObject {
             guard epoch == run, store.trendRange == range else { return nil }
             catalogMetadata = catalog.serverCatalog
             store.setCloudCatalog(catalog, sourceID: Self.godID)
-            store.setQuotaSourceAuthorization(Self.godID, allowed: true)
+            store.accountRegistry.setQuotaSourceAuthorization(Self.godID, allowed: true)
             var records: [String: SyncJSON] = [:]
             for entry in catalog.entries where entry.shouldDiscover {
                 let config = AccountConfig(provider: .snapshot, name: entry.serviceLabel, method: .snapshotFile,
@@ -217,7 +224,7 @@ final class GodWorkspace: ObservableObject {
             }
             canonicalAccounts = records
             if let source = store.snapshotSources.first(where: { $0.id == Self.godID }) {
-                try store.promoteSyncedGodAccounts(Set(records.keys.map { String($0.dropFirst(2)) }), source: source.connection)
+                try store.storeCloudSync.promoteSyncedGodAccounts(Set(records.keys.map { String($0.dropFirst(2)) }), source: source.connection)
             }
             return nil
         } catch is CancellationError { return .unavailable }
@@ -232,21 +239,21 @@ final class GodWorkspace: ObservableObject {
 
     private func quarantineQuotas() {
         canonicalAccounts = [:]
-        store.setQuotaSourceAuthorization(Self.godID, allowed: false)
+        store.accountRegistry.setQuotaSourceAuthorization(Self.godID, allowed: false)
         store.setCloudCatalog(nil, sourceID: Self.godID)
         syncMessage = "额度授权暂不可用，稍后刷新会重新验证。"
     }
 
     private func localRecords() throws -> [String: SyncJSON] {
-        var records = try store.exportCloudRecords()
+        var records = try store.storeCloudSync.exportCloudRecords()
         // Read-only replicas retain the originating device's identity guards;
         // they must not echo their local cache path-derived identity upstream.
         for account in store.accounts where account.snapshotSourceID == Self.sharedID {
-            let key = "a:" + store.cloudKey(account)
+            let key = "a:" + store.storeCloudSync.cloudKey(account)
             if let original = sharedAccounts[key] { records[key] = original }
         }
         for (key, value) in canonicalAccounts { records[key] = value }
-        records = store.preservingAccountSwitches(in: records, syncSwitches: syncSwitches)
+        records = store.storeCloudSync.preservingAccountSwitches(in: records, syncSwitches: syncSwitches)
         if !syncSwitches { records = records.filter { !$0.key.hasPrefix("s:") } }
         return records
     }
@@ -279,7 +286,7 @@ final class GodWorkspace: ObservableObject {
             // current local layout and drops unsent switch-only mutations.
             if enabled {
                 applying = true
-                try store.applyCloudRecords(journal.remote.records.filter { $0.key.hasPrefix("s:") || $0.key.hasPrefix("a:") }, switches: true)
+                try store.storeCloudSync.applyCloudRecords(journal.remote.records.filter { $0.key.hasPrefix("s:") || $0.key.hasPrefix("a:") }, switches: true)
                 applying = false
             }
             journal.baseline = try localRecords(); try persistJournal()
@@ -289,13 +296,17 @@ final class GodWorkspace: ObservableObject {
 
     func synchronize(seeds: [String: SyncJSON] = [:]) async {
         guard !isSyncing, !preparing, !journalReadFailed, profile != nil, authentication.hasSession else { return }
+        guard syncRetryAt.map({ $0 <= now() }) ?? true else { return }
         let run = epoch
+        var serverRetryAt: Date?
         isSyncing = true
         defer { if epoch == run { isSyncing = false } }
         do {
             if journal.initialized { journal.capture(try localRecords(), switches: syncSwitches) }
-            for _ in 0..<4 {
+            for attempt in 0..<4 {
+                serverRetryAt = nil
                 let response = try await authentication.request(path: "/sync")
+                serverRetryAt = response.retryAt
                 guard response.status == 200 else { throw GodError.unavailable }
                 let remote = try JSONDecoder().decode(GodSyncDocument.self, from: response.data); try remote.validate()
                 guard epoch == run else { return }
@@ -315,23 +326,30 @@ final class GodWorkspace: ObservableObject {
                 }
                 guard epoch == run else { return }
                 journal.baseline = try localRecords(); try persistJournal()
-                if journal.pending.isEmpty { lastSynced = Date(); syncMessage = nil; return }
+                if journal.pending.isEmpty { syncSucceeded(); return }
                 let patch = journal.patch(switches: syncSwitches)
+                serverRetryAt = nil
                 let result = try await authentication.request(path: "/sync", method: "PATCH", body: JSONEncoder().encode(patch))
                 guard epoch == run else { return }
-                if result.status == 409 { continue }
+                serverRetryAt = result.retryAt
+                if result.status == 409 {
+                    if attempt == 3 { throw GodError.unavailable }
+                    continue
+                }
                 guard result.status == 200 else { throw GodError.unavailable }
                 let accepted = try JSONDecoder().decode(GodSyncDocument.self, from: result.data); try accepted.validate()
                 journal.acknowledge(patch, document: accepted)
                 try applyRemote(accepted.records.filter { journal.pending[$0.key] == nil }, run: run)
                 journal.baseline = try localRecords(); try persistJournal()
-                lastSynced = Date(); syncMessage = nil
+                syncSucceeded()
                 if journal.pending.isEmpty { return }
             }
             syncMessage = "剩余内容将在下次同步继续。"
         } catch is CancellationError { }
         catch {
             guard epoch == run else { return }
+            syncFailures = min(syncFailures + 1, 6)
+            syncRetryAt = max(now().addingTimeInterval(min(300, 15 * pow(2, Double(syncFailures - 1)))), serverRetryAt ?? .distantPast)
             if error as? GodError == .signedOut { authentication.signOut() }
             else { syncMessage = (error as? GodError ?? .unavailable).localizedDescription }
         }
@@ -343,11 +361,11 @@ final class GodWorkspace: ObservableObject {
         defer { if epoch == run { applying = false } }
         let awaitingPresetSeed = store.menuPresetsController.isAwaitingSeed
         var cache: [SyncJSON] = []
-        let activeKeys = Set(canonicalAccounts.keys).union(store.accounts.filter { $0.snapshotSourceID != Self.sharedID }.map { "a:" + store.cloudKey($0) })
+        let activeKeys = Set(canonicalAccounts.keys).union(store.accounts.filter { $0.snapshotSourceID != Self.sharedID }.map { "a:" + store.storeCloudSync.cloudKey($0) })
         for (key, value) in records where key.hasPrefix("a:") {
             if value == .null {
                 sharedAccounts.removeValue(forKey: key)
-                for account in store.accounts where account.snapshotSourceID == Self.sharedID && "a:" + store.cloudKey(account) == key { store.remove(account) }
+                for account in store.accounts where account.snapshotSourceID == Self.sharedID && "a:" + store.storeCloudSync.cloudKey(account) == key { store.accountRegistry.remove(account) }
             } else { sharedAccounts[key] = value }
         }
         for (key, value) in sharedAccounts where !activeKeys.contains(key) {
@@ -356,22 +374,29 @@ final class GodWorkspace: ObservableObject {
         let snapshot = SyncJSON.object(["schemaVersion": .number(1), "accounts": .array(cache)])
         let data = try JSONEncoder().encode(snapshot)
         try store.feedCloudSnapshot(data, sourceID: Self.sharedID)
-        try store.applyCloudRecords(records, switches: syncSwitches)
+        try store.storeCloudSync.applyCloudRecords(records, switches: syncSwitches)
         if syncSwitches, awaitingPresetSeed, !store.menuPresetsController.isAwaitingSeed,
            records["s:menuPresets"] == nil {
             // Capture migration seeds before the sync baseline absorbs them.
-            journal.pending["s:menuPresets"] = try store.exportCloudRecords()["s:menuPresets"]
+            journal.pending["s:menuPresets"] = try store.storeCloudSync.exportCloudRecords()["s:menuPresets"]
         }
     }
 
+    private func syncSucceeded() {
+        syncFailures = 0; syncRetryAt = nil; lastSynced = now(); syncMessage = nil
+    }
+
     private func persistJournal() throws {
-        guard let profile else { return }
+        guard let profile, journal != persistedJournal else { return }
         let bytes = try JSONEncoder().encode(journal)
         guard bytes.count <= 64 * 1024 * 1024 else { throw GodError.storage }
         try GodAuthentication.savePrivate(bytes, to: profile.appendingPathComponent("sync-journal.json"))
+        persistedJournal = journal
+        journalWriteCount += 1
     }
     private func returnToLocal() {
         epoch += 1; stopSyncSchedule(); editTask?.cancel(); editTask = nil
+        persistedJournal = nil; syncFailures = 0; syncRetryAt = nil
         profile = nil; journal = GodSyncJournal(); journalReadFailed = false; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
         isSyncing = false; preparing = false; applying = false; lastSynced = nil; syncMessage = nil; syncSwitches = true
         store.reloadProfile(StoreProfile(directory: base, defaults: localDefaults))
@@ -379,7 +404,7 @@ final class GodWorkspace: ObservableObject {
             let run = epoch
             Task { [weak self] in
                 guard let self, self.epoch == run else { return }
-                await self.store.refresh()
+                await self.store.refreshScheduler.refresh()
             }
         }
     }

@@ -27,7 +27,7 @@ struct QuotaAnalysisView: View {
             guard let reading = store.readings[account.id] else { return [] }
             return reading.visibleWindows.compactMap { window in
                 QuotaAnalysisRow(account: account, reading: reading, window: window,
-                    accountLabel: store.accountIdentityLabel(account), product: store.quotaProduct(for: account, reading: reading))
+                    accountLabel: store.accountRegistry.accountIdentityLabel(account), product: store.quotaProduct(for: account, reading: reading))
             }
         }
     }
@@ -120,7 +120,7 @@ struct QuotaAnalysisView: View {
             }, set: selectAccount)) {
                 Text("选择账号").tag("")
                 ForEach(store.orderedAccounts.filter(\.enabled)) { account in
-                    Text(store.accountIdentityLabel(account) + " · " + account.displayService)
+                    Text(store.accountRegistry.accountIdentityLabel(account) + " · " + account.displayService)
                         .lineLimit(1).truncationMode(.middle).tag(account.id.uuidString)
                 }
             }

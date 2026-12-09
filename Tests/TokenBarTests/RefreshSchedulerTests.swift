@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import TokenBar
@@ -93,18 +94,18 @@ final class RefreshSchedulerTests: XCTestCase {
         let old = AccountReading(status: .connected, checkedAt: Date(), lastSuccessAt: Date(),
             windows: [QuotaWindow(id: "week", label: "每周", remainingPercent: 64)])
         store.readings = [account.id: old]
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         XCTAssertEqual(store.readings[account.id]?.windows.first?.remainingPercent, 64)
         XCTAssertTrue(store.readings[account.id]?.detail.contains("暂停重试") == true)
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let afterTimer = await probe.counts()
         XCTAssertEqual(afterTimer["/a"], 1)
         XCTAssertEqual(afterTimer["/b"], 2)
-        await store.refresh(bypassBackoff: true)
+        await store.refreshScheduler.refresh(bypassBackoff: true)
         let afterManual = await probe.counts()
         XCTAssertEqual(afterManual["/a"], 2)
         XCTAssertEqual(afterManual["/b"], 3)
-        XCTAssertNil(store.refreshBackoff.entries[store.refreshSourceKey(account)])
+        XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(account)])
         XCTAssertEqual(store.readings[account.id]?.windows.first?.remainingPercent, 77)
         XCTAssertFalse(store.readings[account.id]?.detail.contains("暂停重试") == true)
     }
@@ -115,13 +116,13 @@ final class RefreshSchedulerTests: XCTestCase {
         defer { fixture.remove() }
         let probe = FetchProbe(responses: ["/a": [.failure(.unavailable), .success(fixture.document)]])
         let first = fixture.store(probe)
-        await first.refresh(bypassBackoff: false)
-        XCTAssertFalse(first.refreshBackoff.entries.isEmpty)
+        await first.refreshScheduler.refresh(bypassBackoff: false)
+        XCTAssertFalse(first.refreshScheduler.backoff.entries.isEmpty)
         first.stop()
         let restored = fixture.store(probe)
         defer { restored.stop() }
-        XCTAssertTrue(restored.refreshBackoff.entries.isEmpty)
-        await restored.refresh(bypassBackoff: false)
+        XCTAssertTrue(restored.refreshScheduler.backoff.entries.isEmpty)
+        await restored.refreshScheduler.refresh(bypassBackoff: false)
         let counts = await probe.counts()
         XCTAssertEqual(counts["/a"], 2)
         XCTAssertEqual(restored.readings[fixture.accounts[0].id]?.status, .connected)
@@ -135,9 +136,9 @@ final class RefreshSchedulerTests: XCTestCase {
         let store = fixture.store(probe)
         defer { store.stop() }
         let account = fixture.accounts[0]
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let checkedAt = try XCTUnwrap(store.readings[account.id]?.checkedAt)
-        for bypass in [false, true] { await store.refresh(bypassBackoff: bypass) }
+        for bypass in [false, true] { await store.refreshScheduler.refresh(bypassBackoff: bypass) }
         let counts = await probe.counts()
         XCTAssertEqual(counts["/a"], 1)
         XCTAssertEqual(store.readings[account.id]?.checkedAt, checkedAt)
@@ -145,7 +146,7 @@ final class RefreshSchedulerTests: XCTestCase {
         XCTAssertEqual(store.readings[account.id]?.detail, ProviderError.invalidConfiguration.message)
         XCTAssertNil(store.refreshScheduler.remainingBackoff(for: account, at: store.now))
         store.accounts[0].location = "https://synthetic.invalid/b"
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let afterEdit = await probe.counts()
         XCTAssertEqual(afterEdit["/b"], 1)
         XCTAssertEqual(store.readings[account.id]?.status, .connected)
@@ -166,19 +167,19 @@ final class RefreshSchedulerTests: XCTestCase {
         }
         let account = fixture.accounts[0]
         // An account delay must not obscure its source's configuration error.
-        store.refreshBackoff.record(store.refreshSourceKey(account), status: .unavailable, at: Date())
-        await store.refresh(bypassBackoff: true)
+        store.refreshScheduler.backoff.record(store.refreshScheduler.refreshSourceKey(account), status: .unavailable, at: Date())
+        await store.refreshScheduler.refresh(bypassBackoff: true)
         let checkedAt = try XCTUnwrap(store.readings[account.id]?.checkedAt)
-        for bypass in [false, true] { await store.refresh(bypassBackoff: bypass) }
+        for bypass in [false, true] { await store.refreshScheduler.refresh(bypassBackoff: bypass) }
         XCTAssertEqual(hookCalls, 1)
         XCTAssertEqual(store.readings[account.id]?.checkedAt, checkedAt)
         XCTAssertEqual(store.readings[account.id]?.status, .invalidConfiguration)
         XCTAssertEqual(store.readings[account.id]?.detail, ProviderError.invalidConfiguration.message)
         let beforeEdit = await probe.counts()
         XCTAssertTrue(beforeEdit.isEmpty)
-        store.refreshBackoff.reset(store.refreshSourceKey(account))
+        store.refreshScheduler.backoff.reset(store.refreshScheduler.refreshSourceKey(account))
         store.snapshotSources[0].connection.location = "https://synthetic.invalid/fixed"
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         XCTAssertEqual(hookCalls, 2)
         let afterEdit = await probe.counts()
         XCTAssertEqual(afterEdit["/fixed"], 1)
@@ -192,14 +193,197 @@ final class RefreshSchedulerTests: XCTestCase {
         let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]], gateFirst: true)
         let store = fixture.store(probe)
         defer { store.stop() }
-        let running = Task { await store.refresh(bypassBackoff: false) }
+        let running = Task { await store.refreshScheduler.refresh(bypassBackoff: false) }
         await probe.waitUntilStarted()
-        for _ in 0..<12 { await store.refresh(bypassBackoff: false) }
+        for _ in 0..<12 { await store.refreshScheduler.refresh(bypassBackoff: false) }
         await probe.release()
         await running.value
         let counts = await probe.counts()
         XCTAssertEqual(counts["/a"], 2)
         XCTAssertFalse(store.isRefreshing)
+    }
+
+    @MainActor
+    func testUnscheduledRequestDuringScheduledRefreshStillFetchesRecentAccounts() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]], gateFirst: true)
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        let running = Task { await scheduler.refresh(bypassBackoff: false, scheduled: true) }
+        await probe.waitUntilStarted()
+        for scheduled in [true, false, true] {
+            await scheduler.refresh(bypassBackoff: false, scheduled: scheduled)
+        }
+        await probe.release()
+        await running.value
+        let counts = await probe.counts()
+        XCTAssertEqual(counts["/a"], 2)
+    }
+
+    @MainActor
+    func testScheduledRequestDuringUnscheduledRefreshDoesNotRefetchRecentAccounts() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]], gateFirst: true)
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        let running = Task { await scheduler.refresh(bypassBackoff: false) }
+        await probe.waitUntilStarted()
+        await scheduler.refresh(bypassBackoff: false, scheduled: true)
+        await probe.release()
+        await running.value
+        let counts = await probe.counts()
+        XCTAssertEqual(counts["/a"], 1)
+    }
+
+    @MainActor
+    func testWakeDoesNotArmCatchUpPollBeforeImmediateRefreshFinishes() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        var instant = Date()
+        scheduler.now = { instant }
+        scheduler.start()
+        await scheduler.refresh()
+        scheduler.pauseForIdle()
+        instant = instant.addingTimeInterval(61)
+        var rounds = 0
+        store.beforeRefresh = {
+            rounds += 1
+            XCTAssertNil(scheduler.diagnosticsPollingState.nextPollIn)
+            scheduler.schedulePoll()
+            XCTAssertNil(scheduler.diagnosticsPollingState.nextPollIn)
+        }
+        await scheduler.resumeFromIdle()
+        XCTAssertEqual(rounds, 1)
+        XCTAssertGreaterThan(try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn), 9)
+    }
+
+    @MainActor
+    func testVisibilityRefreshWaitsToArmPollAndPopoverDefersCatchUpTimer() async throws {
+        for refreshIfNeeded in [true, false] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+            let store = fixture.store(probe)
+            defer { store.stop() }
+            let scheduler = store.refreshScheduler
+            var instant = Date()
+            scheduler.now = { instant }
+            scheduler.start()
+            await scheduler.refresh()
+            instant = instant.addingTimeInterval(61)
+            var rounds = 0
+            let finished = expectation(description: "visibility refresh finished")
+            store.beforeRefresh = {
+                rounds += 1
+                XCTAssertNil(scheduler.diagnosticsPollingState.nextPollIn)
+                finished.fulfill()
+            }
+            // No reading makes the visibility refresh necessary.
+            store.readings = [:]
+            scheduler.setVisibility(panel: true, refreshIfNeeded: refreshIfNeeded)
+            if !refreshIfNeeded {
+                XCTAssertGreaterThan(try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn), 9)
+                await scheduler.refresh()
+            }
+            await fulfillment(of: [finished], timeout: 2)
+            for _ in 0..<1000 where store.isRefreshing { await Task.yield() }
+            XCTAssertEqual(rounds, 1)
+        }
+    }
+
+    @MainActor
+    func testPopoverVisibilityKeepsRemainingDelayOfPollThatIsNotYetDue() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        var instant = Date()
+        scheduler.now = { instant }
+        scheduler.start()
+        await scheduler.refresh(bypassBackoff: false, scheduled: true)
+        instant = instant.addingTimeInterval(6)
+        scheduler.setVisibility(panel: true, refreshIfNeeded: false)
+        let next = try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn)
+        XCTAssertLessThan(next, 5)
+    }
+
+    @MainActor
+    func testVisibilityRefreshQueuedBeforeSleepDoesNotRunWhilePaused() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        scheduler.start()
+        store.readings = [:]
+        var rounds = 0
+        store.beforeRefresh = { rounds += 1 }
+        scheduler.setVisibility(window: true)
+        scheduler.pauseForIdle()
+        for _ in 0..<200 { await Task.yield() }
+        XCTAssertEqual(rounds, 0)
+        scheduler.setVisibility(window: false)
+        scheduler.setVisibility(window: true)
+        for _ in 0..<1000 where rounds == 0 { await Task.yield() }
+        XCTAssertEqual(rounds, 0, "paused scheduler must not refresh on visibility")
+    }
+
+    @MainActor
+    func testSmallBackwardClockChangeDoesNotStretchNextPoll() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        var instant = Date()
+        scheduler.now = { instant }
+        scheduler.start()
+        await scheduler.refresh(bypassBackoff: false, scheduled: true)
+        instant = instant.addingTimeInterval(-30)
+        scheduler.schedulePoll()
+        let next = try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn)
+        XCTAssertLessThanOrEqual(next, store.refreshSeconds + 0.5)
+    }
+
+    @MainActor
+    func testBackwardClockChangeMakesPollDueAndRebasesNextTimer() async throws {
+        for scheduleBeforeRefresh in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+            let store = fixture.store(probe)
+            defer { store.stop() }
+            let scheduler = store.refreshScheduler
+            var instant = Date().addingTimeInterval(7200)
+            scheduler.now = { instant }
+            scheduler.start()
+            await scheduler.refresh(bypassBackoff: false, scheduled: true)
+            instant = instant.addingTimeInterval(-7200)
+            if scheduleBeforeRefresh {
+                scheduler.schedulePoll()
+                XCTAssertLessThan(try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn), 1)
+            }
+            await scheduler.refresh(bypassBackoff: false, scheduled: true)
+            var counts = await probe.counts()
+            XCTAssertEqual(counts["/a"], 2)
+            XCTAssertGreaterThan(try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn), 9)
+            XCTAssertLessThan(try XCTUnwrap(scheduler.diagnosticsPollingState.nextPollIn), 11)
+            await scheduler.refresh(bypassBackoff: false, scheduled: true)
+            counts = await probe.counts()
+            XCTAssertEqual(counts["/a"], 2)
+        }
     }
 
     @MainActor
@@ -209,17 +393,17 @@ final class RefreshSchedulerTests: XCTestCase {
         let probe = FetchProbe(responses: ["/a": [.failure(.unavailable), .success(fixture.document)]], gateFirst: true)
         let store = fixture.store(probe)
         defer { store.stop() }
-        let running = Task { await store.refresh(bypassBackoff: false) }
+        let running = Task { await store.refreshScheduler.refresh(bypassBackoff: false) }
         await probe.waitUntilStarted()
-        await store.refresh(bypassBackoff: false)
-        await store.refresh(bypassBackoff: true)
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: true)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         await probe.release()
         await running.value
         let counts = await probe.counts()
         XCTAssertEqual(counts["/a"], 2, "The queued user request must bypass the first run's new failure delay.")
         XCTAssertEqual(store.readings[fixture.accounts[0].id]?.status, .connected)
-        XCTAssertTrue(store.refreshBackoff.entries.isEmpty)
+        XCTAssertTrue(store.refreshScheduler.backoff.entries.isEmpty)
     }
 
     @MainActor
@@ -231,18 +415,18 @@ final class RefreshSchedulerTests: XCTestCase {
         let probe = FetchProbe(responses: ["/source": [.success(first), .success(second)]])
         let store = fixture.store(probe)
         defer { store.stop() }
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let login = fixture.accounts[0], healthy = fixture.accounts[1]
-        XCTAssertEqual(store.refreshBackoff.remaining(store.refreshSourceKey(login), at: store.now), 600)
-        XCTAssertNil(store.refreshBackoff.entries[store.refreshScheduler.refreshSourceKey(fixture.source)])
-        await store.refresh(bypassBackoff: false)
+        XCTAssertEqual(store.refreshScheduler.backoff.remaining(store.refreshScheduler.refreshSourceKey(login), at: store.now), 600)
+        XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(fixture.source)])
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let counts = await probe.counts()
         XCTAssertEqual(counts["/source"], 2)
         XCTAssertEqual(store.readings[login.id]?.status, .needsAuth)
         XCTAssertEqual(store.readings[healthy.id]?.windows.first?.remainingPercent, 42)
-        await store.refresh(bypassBackoff: true)
+        await store.refreshScheduler.refresh(bypassBackoff: true)
         XCTAssertEqual(store.readings[login.id]?.status, .connected)
-        XCTAssertNil(store.refreshBackoff.entries[store.refreshSourceKey(login)])
+        XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(login)])
     }
 
     @MainActor
@@ -263,11 +447,11 @@ final class RefreshSchedulerTests: XCTestCase {
                 store.accounts[0].snapshotSourceID = nil
             }
             let account = store.accounts[0]
-            await store.refresh(bypassBackoff: false)
-            let delay = try XCTUnwrap(store.refreshBackoff.remaining(store.refreshSourceKey(account), at: store.now))
+            await store.refreshScheduler.refresh(bypassBackoff: false)
+            let delay = try XCTUnwrap(store.refreshScheduler.backoff.remaining(store.refreshScheduler.refreshSourceKey(account), at: store.now))
             XCTAssertGreaterThanOrEqual(delay, 118)
             XCTAssertLessThanOrEqual(delay, 120)
-            await store.refresh(bypassBackoff: false)
+            await store.refreshScheduler.refresh(bypassBackoff: false)
             let counts = await probe.counts()
             XCTAssertEqual(counts["/source"], 1)
         }
@@ -283,12 +467,12 @@ final class RefreshSchedulerTests: XCTestCase {
         let store = fixture.store(probe)
         defer { store.stop() }
         let account = fixture.accounts[0]
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         XCTAssertEqual(store.readings[account.id]?.status, .stale)
-        let delay = try XCTUnwrap(store.refreshBackoff.remaining(store.refreshSourceKey(account), at: store.now))
+        let delay = try XCTUnwrap(store.refreshScheduler.backoff.remaining(store.refreshScheduler.refreshSourceKey(account), at: store.now))
         XCTAssertGreaterThanOrEqual(delay, 118)
         XCTAssertLessThanOrEqual(delay, 120)
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let counts = await probe.counts()
         XCTAssertEqual(counts["/source"], 1)
     }
@@ -305,18 +489,18 @@ final class RefreshSchedulerTests: XCTestCase {
         defer { store.stop() }
         let missing = fixture.accounts[0], healthy = fixture.accounts[1]
         let sourceKey = store.refreshScheduler.refreshSourceKey(fixture.source)
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let checkedAt = store.readings[missing.id]?.checkedAt
-        XCTAssertEqual(store.refreshBackoff.entries[store.refreshSourceKey(missing)]?.failures, 1)
-        XCTAssertNil(store.refreshBackoff.entries[sourceKey])
-        await store.refresh(bypassBackoff: false)
+        XCTAssertEqual(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(missing)]?.failures, 1)
+        XCTAssertNil(store.refreshScheduler.backoff.entries[sourceKey])
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         XCTAssertEqual(store.readings[missing.id]?.checkedAt, checkedAt)
         XCTAssertEqual(store.readings[healthy.id]?.windows.first?.remainingPercent, 42)
-        XCTAssertEqual(store.refreshBackoff.entries[store.refreshSourceKey(missing)]?.failures, 1)
-        await store.refresh(bypassBackoff: true)
+        XCTAssertEqual(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(missing)]?.failures, 1)
+        await store.refreshScheduler.refresh(bypassBackoff: true)
         XCTAssertEqual(store.readings[missing.id]?.windows.first?.remainingPercent, 88)
-        XCTAssertNil(store.refreshBackoff.entries[store.refreshSourceKey(missing)])
-        XCTAssertNil(store.refreshBackoff.entries[sourceKey])
+        XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(missing)])
+        XCTAssertNil(store.refreshScheduler.backoff.entries[sourceKey])
     }
 
     @MainActor
@@ -326,13 +510,13 @@ final class RefreshSchedulerTests: XCTestCase {
         let probe = FetchProbe(responses: ["/source": [.failure(.unavailable)]])
         let store = fixture.store(probe)
         defer { store.stop() }
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let sourceKey = store.refreshScheduler.refreshSourceKey(fixture.source)
-        XCTAssertEqual(store.refreshBackoff.entries[sourceKey]?.failures, 1)
+        XCTAssertEqual(store.refreshScheduler.backoff.entries[sourceKey]?.failures, 1)
         for account in fixture.accounts {
-            XCTAssertNil(store.refreshBackoff.entries[store.refreshSourceKey(account)])
+            XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(account)])
         }
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let counts = await probe.counts()
         XCTAssertEqual(counts["/source"], 1)
     }
@@ -350,8 +534,8 @@ final class RefreshSchedulerTests: XCTestCase {
             windows: [QuotaWindow(id: "week", label: "每周", remainingPercent: 64)])
         old.identityKey = AccountIdentity.verifiedKey(provider: "fixture", accountID: "same")
         store.readings = [held.id: old]
-        store.refreshBackoff.record(store.refreshSourceKey(held), status: .unavailable, at: Date())
-        await store.refresh(bypassBackoff: false)
+        store.refreshScheduler.backoff.record(store.refreshScheduler.refreshSourceKey(held), status: .unavailable, at: Date())
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let counts = await probe.counts()
         XCTAssertNil(counts["/a"])
         XCTAssertEqual(counts["/b"], 1)
@@ -374,25 +558,25 @@ final class RefreshSchedulerTests: XCTestCase {
             hookCalls += 1
             return hookCalls == 1 ? .rateLimited(retryAfter: 70) : nil
         }
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         XCTAssertEqual(hookCalls, 0)
         store.snapshotSources[0].discoversAccounts = true
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         XCTAssertEqual(hookCalls, 1)
-        let delayed = try XCTUnwrap(store.refreshBackoff.remaining(store.refreshScheduler.refreshSourceKey(fixture.source), at: store.now))
+        let delayed = try XCTUnwrap(store.refreshScheduler.backoff.remaining(store.refreshScheduler.refreshSourceKey(fixture.source), at: store.now))
         XCTAssertGreaterThanOrEqual(delayed, 68)
         XCTAssertLessThanOrEqual(delayed, 70)
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         XCTAssertEqual(hookCalls, 1)
         let beforeManual = await probe.counts()
         XCTAssertNil(beforeManual["/source"])
-        await store.refresh(bypassBackoff: true)
+        await store.refreshScheduler.refresh(bypassBackoff: true)
         XCTAssertEqual(hookCalls, 2)
         let afterManual = await probe.counts()
         XCTAssertEqual(afterManual["/source"], 1)
         XCTAssertNil(store.readings[fixture.accounts[0].id])
         XCTAssertTrue(store.accounts.contains { $0.sourceAccountID == "new" && $0.enabled })
-        XCTAssertNil(store.refreshBackoff.entries[store.refreshScheduler.refreshSourceKey(fixture.source)])
+        XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(fixture.source)])
     }
 
     @MainActor
@@ -407,17 +591,17 @@ final class RefreshSchedulerTests: XCTestCase {
             windows: [QuotaWindow(id: "week", label: "每周", remainingPercent: 64)])]
         var hookCalls = 0
         store.beforeSourceRefresh = { _ in hookCalls += 1; return hookCalls == 1 ? .unavailable : nil }
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         XCTAssertEqual(store.readings[account.id]?.windows.first?.remainingPercent, 64)
         XCTAssertTrue(store.readings[account.id]?.detail.contains("暂停重试") == true)
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         XCTAssertEqual(hookCalls, 1)
         let afterFailure = await probe.counts()
         XCTAssertNil(afterFailure["/source"])
-        await store.refresh(bypassBackoff: true)
+        await store.refreshScheduler.refresh(bypassBackoff: true)
         XCTAssertEqual(hookCalls, 2)
         XCTAssertEqual(store.readings[account.id]?.windows.first?.remainingPercent, 77)
-        XCTAssertNil(store.refreshBackoff.entries[store.refreshScheduler.refreshSourceKey(fixture.source)])
+        XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(fixture.source)])
     }
 
     @MainActor
@@ -427,12 +611,12 @@ final class RefreshSchedulerTests: XCTestCase {
         let probe = FetchProbe(responses: ["/source": [.success(try fixture.document([row("known")]))]])
         let store = fixture.store(probe)
         defer { store.stop() }
-        store.setQuotaSourceAuthorization(fixture.source.id, allowed: false)
+        store.accountRegistry.setQuotaSourceAuthorization(fixture.source.id, allowed: false)
         store.beforeSourceRefresh = { id in
-            store.setQuotaSourceAuthorization(id, allowed: true)
+            store.accountRegistry.setQuotaSourceAuthorization(id, allowed: true)
             return nil
         }
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         XCTAssertEqual(store.readings[fixture.accounts[0].id]?.status, .connected)
         XCTAssertEqual(store.readings[fixture.accounts[0].id]?.windows.first?.remainingPercent, 77)
     }
@@ -445,13 +629,132 @@ final class RefreshSchedulerTests: XCTestCase {
         let store = fixture.store(probe)
         defer { store.stop() }
         store.beforeSourceRefresh = { _ in
-            store.setAccountEnabled(fixture.accounts[0], enabled: false)
+            store.accountRegistry.setAccountEnabled(fixture.accounts[0], enabled: false)
             return nil
         }
-        await store.refresh(bypassBackoff: false)
+        await store.refreshScheduler.refresh(bypassBackoff: false)
         let counts = await probe.counts()
         XCTAssertNil(counts["/source"])
         XCTAssertFalse(store.accounts[0].enabled)
+    }
+
+    @MainActor
+    func testRefreshRoundWritesReadingCacheOnceForMultipleAccounts() async throws {
+        let fixture = try Fixture(accountCount: 2)
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)], "/b": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let before = store.persistence.writeCounts["reading-cache.json", default: 0]
+        await store.refreshScheduler.refresh()
+        XCTAssertEqual(store.persistence.writeCounts["reading-cache.json", default: 0] - before, 1)
+        XCTAssertEqual(store.readings.count, 2)
+    }
+
+    @MainActor
+    func testHiddenDirectPollingBacksOffWhileJSONKeepsCadenceAndVisibilityRefreshesOldData() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        let direct = AccountConfig(provider: .claude, name: "Fixture", method: .localFile, location: "/tmp/missing-" + UUID().uuidString)
+        let ssh = AccountConfig(provider: .snapshot, name: "Fixture", method: .snapshotSSH, location: "/tmp/quota.json", sshHost: "synthetic")
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 60)
+        XCTAssertEqual(scheduler.pollingInterval(for: ssh), 60)
+        XCTAssertEqual(scheduler.pollingInterval(for: fixture.accounts[0]), 10)
+        store.accounts.append(direct)
+        await scheduler.refresh(bypassBackoff: false, scheduled: true)
+        let checkedAt = store.readings[direct.id]?.checkedAt
+        scheduler.backoff.reset(scheduler.refreshSourceKey(direct))
+        await scheduler.refresh(bypassBackoff: false, scheduled: true)
+        XCTAssertEqual(store.readings[direct.id]?.checkedAt, checkedAt)
+        var rounds = 0
+        store.beforeRefresh = { rounds += 1 }
+        scheduler.setVisibility(window: true)
+        for _ in 0..<100 where rounds == 0 { await Task.yield() }
+        XCTAssertEqual(rounds, 1)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 10)
+        scheduler.setVisibility(panel: true, window: false)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 10)
+        scheduler.setVisibility(panel: false)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 60)
+        store.updateRefreshInterval(120)
+        XCTAssertEqual(scheduler.pollingInterval(for: fixture.accounts[0]), 120)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 120)
+        scheduler.setVisibility(panel: true, refreshIfNeeded: false)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 120)
+    }
+
+    @MainActor
+    func testWakeNotificationsResumeTimersAndCoalesceIntoOneRefresh() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let scheduler = store.refreshScheduler
+        scheduler.start()
+        XCTAssertEqual(scheduler.activeTimerCount, 2)
+        scheduler.pauseForIdle()
+        scheduler.pauseForIdle()
+        XCTAssertEqual(scheduler.activeTimerCount, 0)
+        await scheduler.resumeFromIdle()
+        await scheduler.resumeFromIdle()
+        await scheduler.resumeFromIdle()
+        XCTAssertEqual(scheduler.activeTimerCount, 2)
+        let counts = await probe.counts()
+        XCTAssertEqual(counts["/a"], 1)
+        scheduler.pauseForIdle()
+        scheduler.stop()
+        await scheduler.resumeFromIdle()
+        XCTAssertEqual(scheduler.activeTimerCount, 0)
+    }
+
+    @MainActor
+    func testLaunchRefreshWaitsForRestoreAndSkipsObsoleteLocalProfile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: ["/a": [.success(fixture.document)]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let directory = fixture.root.appendingPathComponent("Profile")
+        store.initialRestoreTask = Task { @MainActor in
+            await Task.yield()
+            store.reloadProfile(StoreProfile(directory: directory, defaults: UserDefaults(suiteName: fixture.suite)!))
+            await store.refreshScheduler.refresh()
+        }
+        await store.refreshScheduler.refresh()
+        XCTAssertEqual(store.directory, directory)
+        XCTAssertNotNil(store.lastRefresh)
+        let counts = await probe.counts()
+        XCTAssertNil(counts["/a"])
+    }
+
+    @MainActor
+    func testFullDayWaitingEscalatesThroughRefreshAndRetainsStartAcrossRounds() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let probe = FetchProbe(responses: [:])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        let account = AccountConfig(provider: .codex, name: "Fixture", method: .keychain, location: "synthetic-" + UUID().uuidString)
+        store.accounts = [account]
+        let since = Date().addingTimeInterval(-86_400)
+        var waiting = AccountReading(status: .awaitingClientRefresh, checkedAt: since, lastSuccessAt: nil)
+        waiting.awaitingClientRefreshSince = since
+        store.setReading(waiting, for: account)
+        // The provider's retryable wait is returned from a credential with no refresh token.
+        let client = ProviderClient(credentialReader: { _, _ in Data(#"{"tokens":{"access_token":"synthetic-token"}}"#.utf8) },
+            credentialKeychain: OAuthFakeKeychain(), httpReader: { _ in throw ProviderError.unauthorized })
+        let other = AppStore(directory: fixture.root, client: client, startTimers: false, defaults: UserDefaults(suiteName: fixture.suite)!)
+        defer { other.stop() }
+        other.accounts = [account]
+        other.setReading(waiting, for: account)
+        await other.refreshScheduler.refresh()
+        XCTAssertEqual(other.readings[account.id]?.status, .needsAuth)
+        XCTAssertEqual(other.readings[account.id]?.awaitingClientRefreshSince, since)
     }
 
     private func row(_ id: String, status: String = "connected", percent: Double = 77, extras: [String: Any] = [:]) -> [String: Any] {

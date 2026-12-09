@@ -1,5 +1,5 @@
 import Foundation
-import CoreFoundation
+import TokenBarWidgetShared
 
 enum QuotaHistoryRange: String, Codable, CaseIterable, Identifiable {
     case hour = "1h", day = "24h", week = "7d"
@@ -33,27 +33,29 @@ struct QuotaUsageTrend: Codable, Equatable {
     }
 
     static func parse(_ raw: Any?) -> Self? {
-        guard let value = raw as? [String: Any], value["metric"] as? String == "quota",
+        guard let value = raw as? NSDictionary, value["metric"] as? String == "quota",
               value["unit"] as? String == "percentage-points",
               let status = value["status"] as? String, ["ready", "stale", "collecting", "unavailable"].contains(status),
               let from = instant(value["from"]), let to = instant(value["to"]),
-              let bucket = number(value["bucketSeconds"]),
+              let bucket = ProviderClient.number(value["bucketSeconds"]),
               [(3_600.0, 300.0), (86_400, 3_600), (604_800, 21_600)].contains(where: { to.timeIntervalSince(from) == $0.0 && bucket == $0.1 }),
-              let coverage = number(value["coverageSeconds"]), coverage >= 0, coverage <= to.timeIntervalSince(from),
-              let rows = value["balancePoints"] as? [[String: Any]], rows.count <= 512 else { return nil }
+              let coverage = ProviderClient.number(value["coverageSeconds"]), coverage >= 0, coverage <= to.timeIntervalSince(from),
+              let rows = value["balancePoints"] as? NSArray, rows.count <= 512 else { return nil }
         var points: [QuotaBalancePoint] = []
-        for row in rows {
-            guard let at = instant(row["at"]), at >= from, at <= to,
+        points.reserveCapacity(rows.count)
+        let atKey = "at" as NSString, remainingKey = "remaining" as NSString, connectKey = "connect" as NSString
+        for rawRow in rows {
+            guard let row = rawRow as? NSDictionary,
+                  let at = instant(row[atKey]), at >= from, at <= to,
                   points.last.map({ at > $0.at }) ?? true,
-                  let remaining = number(row["remaining"]), (0...100).contains(remaining),
-                  let connectNumber = row["connect"] as? NSNumber,
-                  CFGetTypeID(connectNumber) == CFBooleanGetTypeID() else { return nil }
-            let connected = points.last.map { connectNumber.boolValue && remaining <= $0.remaining } ?? false
+                  let remaining = ProviderClient.number(row[remainingKey]), (0...100).contains(remaining),
+                  let connect = ProviderClient.boolean(row[connectKey]) else { return nil }
+            let connected = points.last.map { connect && remaining <= $0.remaining } ?? false
             points.append(QuotaBalancePoint(at: at, remaining: remaining, connect: connected))
         }
         var used: Double?
         if let rawUsed = value["totalUsed"], !(rawUsed is NSNull) {
-            guard let amount = number(rawUsed), amount >= 0, amount <= 9_007_199_254_740_991 else { return nil }
+            guard let amount = ProviderClient.number(rawUsed), amount >= 0, amount <= 9_007_199_254_740_991 else { return nil }
             used = coverage > 0 ? amount : nil
         }
         var observed: Date?
@@ -65,18 +67,17 @@ struct QuotaUsageTrend: Codable, Equatable {
                     balancePoints: points, totalUsed: used, coverageSeconds: coverage, observedAt: observed)
     }
 
-    static func number(_ raw: Any?) -> Double? {
-        guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
-        return n.doubleValue
-    }
-
     static func instant(_ raw: Any?) -> Date? {
         // Every accepted spelling is ASCII and at most 35 bytes. Validate the
         // fixed grammar directly: constructing formatters for each of thousands
         // of history points blocks the native UI, and shared mutable formatters
         // would be unsafe when independent sources parse concurrently.
-        guard let text = raw as? String, (20...35).contains(text.utf8.count) else { return nil }
-        let bytes = Array(text.utf8)
+        guard var text = raw as? String else { return nil }
+        return text.withUTF8 { instant(bytes: $0) }
+    }
+
+    private static func instant(bytes: UnsafeBufferPointer<UInt8>) -> Date? {
+        guard (20...35).contains(bytes.count) else { return nil }
         guard bytes[4] == 45, bytes[7] == 45, bytes[10] == 84,
               bytes[13] == 58, bytes[16] == 58 else { return nil }
         func digits(_ start: Int, _ length: Int) -> Int? {
@@ -150,17 +151,17 @@ struct QuotaUsageTrend: Codable, Equatable {
         let pace = QuotaUsageAnalysis.cyclePace(window: window, reading: reading, now: now)
         guard [.connected, .stale].contains(reading.status), status != "unavailable",
               window.isVisibleInUI, !window.unlimited, window.unit == "percent",
-              to <= now.addingTimeInterval(60), balancePoints.allSatisfy({ $0.at <= now.addingTimeInterval(60) }) else {
+              to <= now.addingTimeInterval(ObservationClock.futureTolerance), balancePoints.allSatisfy({ $0.at <= now.addingTimeInterval(ObservationClock.futureTolerance) }) else {
             return QuotaUsageAnalysis(status: "unavailable", points: [], used: nil, coveragePercent: 0, forecast: nil, pace: pace)
         }
         let stale = status == "stale" || !reading.isFresh(at: now) ||
-            observedAt.map { now.timeIntervalSince($0) > 120 || $0 > now.addingTimeInterval(60) } ?? true ||
+            observedAt.map { now.timeIntervalSince($0) > 120 || $0 > now.addingTimeInterval(ObservationClock.futureTolerance) } ?? true ||
             balancePoints.last.map { now.timeIntervalSince($0.at) > 120 } ?? true
         var result = QuotaUsageAnalysis(status: stale ? "stale" : status, points: balancePoints,
             used: coverageSeconds > 0 ? totalUsed : nil,
             coveragePercent: min(100, coverageSeconds / to.timeIntervalSince(from) * 100), forecast: nil, pace: pace)
         guard !stale, status == "ready", coverageSeconds >= 600,
-              let observed = observedAt, observed <= now.addingTimeInterval(1),
+              let observed = observedAt, observed <= now.addingTimeInterval(ObservationClock.futureTolerance),
               let success = reading.lastSuccessAt, abs(success.timeIntervalSince(observed)) <= 1,
               let last = balancePoints.last, abs(last.at.timeIntervalSince(observed)) <= 1,
               let remaining = window.remainingPercent, remaining > 0, abs(remaining - last.remaining) <= 0.01,
@@ -206,7 +207,7 @@ struct QuotaUsageAnalysis: Equatable {
         guard reading.isFresh(at: now), window.isVisibleInUI, !window.unlimited, window.unit == "percent",
               let remaining = window.remainingPercent, remaining.isFinite, (0...100).contains(remaining),
               let start = window.startsAt, let end = window.resetsAt, let observed = reading.lastSuccessAt,
-              start < observed, observed < end, observed <= now, end > now else { return nil }
+              start < observed, observed < end, observed <= now.addingTimeInterval(ObservationClock.futureTolerance), end > now else { return nil }
         let elapsed = observed.timeIntervalSince(start) / end.timeIntervalSince(start) * 100
         guard observed.timeIntervalSince(start) >= 600, elapsed >= 3 else { return nil }
         let used = 100 - remaining, difference = used - elapsed

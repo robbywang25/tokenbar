@@ -6,14 +6,22 @@ import TokenBarWidgetShared
 final class RefreshScheduler {
     unowned let store: AppStore
     var backoff = RefreshBackoff()
+    var now: () -> Date = Date.init
     private var pendingRefresh = false
     private var pendingBypass = false
     private var pendingHistoryOnly = true
+    private var pendingScheduled = true
+    private var visibilityToken: UInt64?
+    private var nextVisibilityToken: UInt64 = 0
+    private var refreshStarting: Bool { visibilityToken != nil }
     private var clock: Timer?
     private var poll: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var running = false
     private var pausedForSleep = false
+    private(set) var panelVisible = false
+    private(set) var windowVisible = false
+    private var lastPolled: [String: Date] = [:]
     var activeTimerCount: Int { [clock, poll].compactMap { $0 }.filter(\.isValid).count }
 
     func start() {
@@ -66,28 +74,27 @@ final class RefreshScheduler {
         clock = timer
     }
 
-    private func pauseForIdle() {
+    func pauseForIdle() {
         guard running, !pausedForSleep else { return }
         pausedForSleep = true
         poll?.invalidate(); poll = nil
         clock?.invalidate(); clock = nil
     }
 
-    private func resumeFromIdle() async {
-        guard running else { return }
-        if pausedForSleep {
-            pausedForSleep = false
-            startClock(generation: store.profileGeneration)
-            schedulePoll()
-        }
+    func resumeFromIdle() async {
+        guard running, pausedForSleep else { return }
+        pausedForSleep = false
+        startClock(generation: store.profileGeneration)
         await refresh(bypassBackoff: false)
     }
 
     func stop() {
         running = false
         pausedForSleep = false
-        pendingRefresh = false; pendingBypass = false; pendingHistoryOnly = true
+        pendingRefresh = false; pendingBypass = false; pendingHistoryOnly = true; pendingScheduled = true
+        visibilityToken = nil
         backoff = RefreshBackoff()
+        lastPolled = [:]
         poll?.invalidate(); poll = nil; clock?.invalidate(); clock = nil
         for observer in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
@@ -97,8 +104,14 @@ final class RefreshScheduler {
 
     init(store: AppStore) { self.store = store }
 
-    func refresh(historyOnly: Bool = false, bypassBackoff: Bool = true) async {
+    func refresh(historyOnly: Bool = false, bypassBackoff: Bool = true, scheduled: Bool = false) async {
         let store = self.store
+        if let restore = store.initialRestoreTask {
+            let generation = store.profileGeneration
+            await restore.value
+            guard store.profileGeneration == generation else { return }
+            store.initialRestoreTask = nil
+        }
         guard !store.isStopped else { return }
         store.now = Date()
         guard !store.isDemo else { return }
@@ -106,17 +119,21 @@ final class RefreshScheduler {
             pendingRefresh = true
             pendingBypass = pendingBypass || bypassBackoff
             pendingHistoryOnly = pendingHistoryOnly && historyOnly
+            pendingScheduled = pendingScheduled && scheduled
             return
         }
+        poll?.invalidate(); poll = nil
         let generation = store.profileGeneration
-        var nextHistory = historyOnly, nextBypass = bypassBackoff
+        defer { if store.profileGeneration == generation { schedulePoll() } }
+        var nextHistory = historyOnly, nextBypass = bypassBackoff, nextScheduled = scheduled
         repeat {
             pendingRefresh = false
             pendingBypass = false
             pendingHistoryOnly = true
-            await performRefresh(historyOnly: nextHistory, bypassBackoff: nextBypass)
+            pendingScheduled = true
+            await performRefresh(historyOnly: nextHistory, bypassBackoff: nextBypass, scheduled: nextScheduled && !nextBypass)
             guard store.profileGeneration == generation else { return }
-            nextHistory = pendingHistoryOnly; nextBypass = pendingBypass
+            nextHistory = pendingHistoryOnly; nextBypass = pendingBypass; nextScheduled = pendingScheduled
         } while !store.isStopped && !store.isDemo && pendingRefresh
     }
     func refreshSourceKey(_ account: AccountConfig) -> String {
@@ -135,15 +152,15 @@ final class RefreshScheduler {
         return max(accountDelay, sourceDelay) > 0 ? max(accountDelay, sourceDelay) : nil
     }
 
-    func performRefresh(historyOnly: Bool, bypassBackoff: Bool) async {
+    func performRefresh(historyOnly: Bool, bypassBackoff: Bool, scheduled: Bool = false) async {
         let store = self.store
         guard !store.isStopped, !store.isDemo else { return }
         let requestedRange = store.trendRange
         let generation = store.profileGeneration
         defer { if store.profileGeneration == generation { store.isRefreshing = false } }
-        store.rememberMenuReadings()
-        store.rememberAccountEmails()
-        store.rememberMenuChoices()
+        store.menuBarPresenter.rememberMenuReadings()
+        store.accountRegistry.rememberAccountEmails()
+        store.menuBarPresenter.rememberMenuChoices()
         store.isRefreshing = true
         let currentRevision = store.revision
         await store.beforeRefresh?()
@@ -154,7 +171,7 @@ final class RefreshScheduler {
                 authorizations[id, default: 0] == store.quotaSourceAuthorizationRevisions[id, default: 0]
         }
         let provider = store.client
-        let startedAt = Date()
+        let startedAt = now()
         var skippedSources: Set<UUID> = []
         var catalogs: [UUID: SnapshotCatalog] = [:]
         var sourceErrors: [UUID: ProviderError] = [:]
@@ -164,10 +181,17 @@ final class RefreshScheduler {
                 let known = store.accounts.filter { $0.snapshotSourceID == source.id }
                 let collectible = known.filter { $0.enabled && backoff.shouldRefresh(refreshSourceKey($0), at: startedAt, bypassBackoff: bypassBackoff) }
                 guard source.discoversAccounts || !collectible.isEmpty else { skippedSources.insert(source.id); continue }
+                if scheduled && !pollIsDue(source.connection, key: sourceKey, at: startedAt) {
+                    skippedSources.insert(source.id); continue
+                }
                 if !backoff.shouldRefresh(sourceKey, at: startedAt, bypassBackoff: bypassBackoff) {
                     skippedSources.insert(source.id); continue
                 }
+                lastPolled[sourceKey] = startedAt
+                let collectionStarted = ProcessInfo.processInfo.systemUptime
+                let isGod = store.cloudQuotaSources[source.id] != nil
                 if let error = await store.beforeSourceRefresh?(source.id) {
+                    Diagnostics.shared.recordCollection(account: source.connection, startedAt: collectionStarted, status: error.readingStatus, error: error, isGod: isGod)
                     guard store.revision == currentRevision, store.profileGeneration == generation else { group.cancelAll(); break }
                     sourceErrors[source.id] = error
                     backoff.record(sourceKey, status: error.readingStatus, error: error, at: Date())
@@ -179,17 +203,26 @@ final class RefreshScheduler {
                 if let cloud = store.cloudQuotaSources[source.id] {
                     do {
                         catalogs[source.id] = try cloud.fetchCatalog()
+                        Diagnostics.shared.recordCollection(account: source.connection, startedAt: collectionStarted, status: .connected, isGod: true)
                         backoff.reset(sourceKey)
                     } catch {
                         let error = error as? ProviderError ?? .unavailable
+                        Diagnostics.shared.recordCollection(account: source.connection, startedAt: collectionStarted, status: error.readingStatus, error: error, isGod: true)
                         sourceErrors[source.id] = error
                         backoff.record(sourceKey, status: error.readingStatus, error: error, at: Date())
                     }
                     continue
                 }
                 group.addTask {
-                    do { return (source.id, sourceKey, .success(try await provider.fetchCatalog(source.connection, range: !collectible.isEmpty ? requestedRange : .hour))) }
-                    catch { return (source.id, sourceKey, .failure(error as? ProviderError ?? .unavailable)) }
+                    do {
+                        let catalog = try await provider.fetchCatalog(source.connection, range: !collectible.isEmpty ? requestedRange : .hour)
+                        Diagnostics.shared.recordCollection(account: source.connection, startedAt: collectionStarted, status: .connected)
+                        return (source.id, sourceKey, .success(catalog))
+                    } catch {
+                        let error = error as? ProviderError ?? .unavailable
+                        Diagnostics.shared.recordCollection(account: source.connection, startedAt: collectionStarted, status: error.readingStatus, error: error)
+                        return (source.id, sourceKey, .failure(error))
+                    }
                 }
             }
             for await (id, sourceKey, result) in group {
@@ -210,18 +243,26 @@ final class RefreshScheduler {
         for source in store.snapshotSources where !sourceReadIsAuthorized(source.id) {
             catalogs.removeValue(forKey: source.id)
         }
-        store.reconcileSnapshotAccounts(catalogs)
+        store.accountRegistry.reconcileSnapshotAccounts(catalogs)
         let configs = store.accounts.filter { account in
             guard account.enabled, !historyOnly || account.provider == .snapshot else { return false }
             if let source = account.snapshotSourceID, skippedSources.contains(source) { return false }
+            if scheduled, account.snapshotSourceID == nil, !pollIsDue(account, key: refreshSourceKey(account), at: startedAt) { return false }
             return backoff.shouldRefresh(refreshSourceKey(account), at: startedAt, bypassBackoff: bypassBackoff)
         }
         await withTaskGroup(of: (UUID, AccountReading, ProviderError?).self) { group in
             for config in configs where config.snapshotSourceID == nil {
+                lastPolled[refreshSourceKey(config)] = startedAt
                 group.addTask {
-                    do { return (config.id, try await provider.fetch(config, range: requestedRange), nil) }
+                    let collectionStarted = ProcessInfo.processInfo.systemUptime
+                    do {
+                        let reading = try await provider.fetch(config, range: requestedRange)
+                        Diagnostics.shared.recordCollection(account: config, startedAt: collectionStarted, status: reading.status)
+                        return (config.id, reading, nil)
+                    }
                     catch {
                         let error = error as? ProviderError ?? .unavailable
+                        Diagnostics.shared.recordCollection(account: config, startedAt: collectionStarted, status: error.readingStatus, error: error)
                         return (config.id, AccountReading(status: error.readingStatus,
                             checkedAt: Date(), lastSuccessAt: nil, detail: error.message), error)
                     }
@@ -280,7 +321,7 @@ final class RefreshScheduler {
                 if let identity = reading.identityKey, !identities.insert(identity).inserted {
                     reading = AccountReading(status: .notConfigured, checkedAt: Date(), lastSuccessAt: nil, detail: ProviderError.duplicate.message, reason: "duplicate")
                 }
-                store.recordResetHistory(account: config, previous: baseline[id], next: reading)
+                store.storePersistence.recordResetHistory(account: config, previous: baseline[id], next: reading)
                 store.setReading(reading, for: config)
                 if config.provider == .snapshot, let order = reading.displayOrder,
                    let index = store.accounts.firstIndex(where: { $0.id == id }), store.accounts[index].displayOrder != order {
@@ -289,15 +330,15 @@ final class RefreshScheduler {
                 }
             }
             if orderChanged {
-                do { try store.save(store.accounts, name: "accounts.json") }
+                do { try store.storePersistence.save(store.accounts, name: "accounts.json") }
                 catch { store.setIssue(.accountsWriteFailed, "账号排序暂未保存，下次刷新会重试。") }
             }
         }
-        if store.revision == currentRevision { store.lastRefresh = Date(); store.rememberMenuReadings(); store.rememberAccountEmails(); store.rememberMenuChoices(); store.persistReadings(); store.persistResetCalendarHistoryIfNeeded() }
+        if store.revision == currentRevision { store.lastRefresh = Date(); store.menuBarPresenter.rememberMenuReadings(); store.accountRegistry.rememberAccountEmails(); store.menuBarPresenter.rememberMenuChoices(); store.storePersistence.persistReadings(); store.storePersistence.persistResetCalendarHistoryIfNeeded() }
         guard store.revision == currentRevision, store.profileGeneration == generation else { return }
         store.now = Date()
         store.isRefreshing = false
-        if store.revision == currentRevision { store.updateInsights() }
+        if store.revision == currentRevision { store.storeInsights.updateInsights() }
         if store.revision == currentRevision { store.publishWidgetSnapshot() }
     }
     private func recordHealth(_ reading: AccountReading, account: AccountConfig, error: ProviderError? = nil) {
@@ -307,17 +348,88 @@ final class RefreshScheduler {
         backoff.record(refreshSourceKey(account), status: reading.status, error: error ?? retry, at: date)
     }
 
-    func schedulePoll() {
+    func pollingInterval(for account: AccountConfig) -> TimeInterval {
+        if !panelVisible && !windowVisible && (account.provider != .snapshot || account.method == .snapshotSSH) { return max(60, store.refreshSeconds) }
+        return store.refreshSeconds
+    }
+
+    var pollInterval: TimeInterval {
+        let connections = store.accounts.filter(\.enabled) + store.snapshotSources.filter(\.discoversAccounts).map(\.connection)
+        return connections.map { pollingInterval(for: $0) }.min() ?? store.refreshSeconds
+    }
+
+    var diagnosticsPollingState: Diagnostics.PollingState {
+        .init(interval: pollInterval, nextPollIn: poll?.fireDate.timeIntervalSinceNow,
+              panelVisible: panelVisible, windowVisible: windowVisible,
+              active: running && !pausedForSleep && !store.isStopped, sleeping: pausedForSleep)
+    }
+
+    private func pollIsDue(_ account: AccountConfig, key: String, at date: Date) -> Bool {
+        rebaseFuturePoll(key, at: date, interval: pollingInterval(for: account))
+        return lastPolled[key].map { date.timeIntervalSince($0) >= pollingInterval(for: account) } ?? true
+    }
+
+    private func rebaseFuturePoll(_ key: String, at date: Date, interval: TimeInterval) {
+        if let last = lastPolled[key], last.timeIntervalSince(date) > 1 {
+            lastPolled[key] = date.addingTimeInterval(-interval)
+        }
+    }
+
+    func setVisibility(panel: Bool? = nil, window: Bool? = nil, refreshIfNeeded: Bool = true) {
+        let wasVisible = panelVisible || windowVisible
+        if let panel { panelVisible = panel }
+        if let window { windowVisible = window }
+        guard refreshIfNeeded, !wasVisible, panelVisible || windowVisible, !pausedForSleep, !store.isStopped,
+              !store.isRefreshing, !refreshStarting else { schedulePoll(allowCatchUp: refreshIfNeeded); return }
+        let now = now()
+        guard store.accounts.contains(where: { account in
+            account.enabled && (store.readingCache[account.id]?.reading?.observationTime.map {
+                now.timeIntervalSince($0) >= store.refreshSeconds
+            } ?? true)
+        }) else { schedulePoll(); return }
         poll?.invalidate(); poll = nil
-        guard running, !pausedForSleep, !store.isStopped else { return }
+        nextVisibilityToken &+= 1
+        let token = nextVisibilityToken
+        visibilityToken = token
         let generation = store.profileGeneration
-        let timer = Timer.scheduledTimer(withTimeInterval: store.refreshSeconds, repeats: true) { [weak self] _ in
+        Task { [weak self] in
+            guard let self, self.visibilityToken == token else { return }
+            self.visibilityToken = nil
+            guard self.store.profileGeneration == generation, !self.pausedForSleep, !self.store.isStopped else {
+                self.schedulePoll(); return
+            }
+            await self.refresh(bypassBackoff: false)
+        }
+    }
+
+    func schedulePoll(allowCatchUp: Bool = true) {
+        poll?.invalidate(); poll = nil
+        guard running, !pausedForSleep, !store.isStopped, !store.isRefreshing, !refreshStarting else { return }
+        let generation = store.profileGeneration
+        let now = now()
+        let connections = store.accounts.filter { $0.enabled && $0.snapshotSourceID == nil }.map { ($0, refreshSourceKey($0)) } +
+            store.snapshotSources.filter { source in
+                source.discoversAccounts || store.accounts.contains { account in
+                    account.enabled && account.snapshotSourceID == source.id &&
+                        backoff.shouldRefresh(refreshSourceKey(account), at: now, bypassBackoff: false)
+                }
+            }.map { ($0.connection, refreshSourceKey($0)) }
+        let delay = connections.map { account, key -> TimeInterval in
+            guard backoff.shouldRefresh(key, at: now, bypassBackoff: false) else { return pollInterval }
+            let interval = pollingInterval(for: account)
+            rebaseFuturePoll(key, at: now, interval: interval)
+            return lastPolled[key].map {
+                let remaining = $0.addingTimeInterval(interval).timeIntervalSince(now)
+                return remaining > 0.1 ? remaining : (allowCatchUp ? 0.1 : interval)
+            } ?? pollInterval
+        }.min() ?? pollInterval
+        let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
-                await self.refresh(bypassBackoff: false)
+                await self.refresh(bypassBackoff: false, scheduled: true)
             }
         }
-        timer.tolerance = min(2.0, store.refreshSeconds * 0.15)
+        timer.tolerance = min(2.0, pollInterval * 0.15)
         poll = timer
     }
 

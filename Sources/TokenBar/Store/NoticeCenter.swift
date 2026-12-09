@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import TokenBarWidgetShared
 
 struct NoticePreferences: Codable, Equatable {
     var enabled = true
@@ -19,10 +20,7 @@ struct NoticePreferences: Codable, Equatable {
     }
 
     func isQuiet(at now: Date, timeZone: TimeZone) -> Bool {
-        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
-        let hour = calendar.component(.hour, from: now)
-        guard quietStart != quietEnd else { return false }
-        return quietStart < quietEnd ? hour >= quietStart && hour < quietEnd : hour >= quietStart || hour < quietEnd
+        QuotaInsightPreferences(quietStart: quietStart, quietEnd: quietEnd).isQuiet(at: now, timeZone: timeZone)
     }
 
     func allows(_ kind: NoticeKind) -> Bool {
@@ -124,17 +122,25 @@ final class NoticeCenter {
                   insightPreferences: QuotaInsightPreferences, now: Date, timeZone: TimeZone,
                   only kind: NoticeKind? = nil, identity: (AccountConfig) -> String) -> MenuBarNotice? {
         guard allowsDelivery(at: now, timeZone: timeZone) else { return nil }
+        // Keep live cycles even if an account is temporarily disabled or absent.
+        let retained = receipts.filter { $0.retainUntil > now }
+        let seen = Set(retained.map(\.key))
         let active = accounts.filter(\.enabled)
         var candidates: [Candidate] = []
         for event in insightState.events where preferences.allows(NoticeKind(event.kind)) {
-            guard now.timeIntervalSince(event.createdAt) >= 0, now.timeIntervalSince(event.createdAt) <= 60,
+            guard now.timeIntervalSince(event.createdAt) >= -ObservationClock.futureTolerance, now.timeIntervalSince(event.createdAt) <= 60,
                   let account = active.first(where: { $0.id == event.accountID }), let reading = readings[account.id],
                   insightState.isActionable(event, account: account, reading: reading, preferences: insightPreferences, now: now) else { continue }
+            if event.kind == .low, event.threshold == 20 {
+                let legacyKey = Self.key(event.accountID, window: event.windowID,
+                    cycle: event.deadline ?? Date(timeIntervalSince1970: 0), kind: .lowBalance)
+                if seen.contains(legacyKey) { continue }
+            }
             let cycle = event.deadline ?? event.createdAt
             let eventKind = NoticeKind(event.kind)
             candidates.append(Candidate(key: Self.key(for: event), cycle: cycle,
                 notice: MenuBarNotice(title: identity(account) + " · " + account.displayService,
-                    message: Self.message(event, reading: reading), kind: eventKind, expiry: nil)))
+                    message: event.message(windowLabel: reading.windows.first { $0.id == event.windowID }?.label ?? "额度"), kind: eventKind, expiry: nil)))
         }
         if preferences.useBeforeReset {
             for account in active {
@@ -154,9 +160,6 @@ final class NoticeCenter {
                 }
             }
         }
-        // Keep live cycles even if an account is temporarily disabled or absent.
-        let retained = receipts.filter { $0.retainUntil > now }
-        let seen = Set(retained.map(\.key))
         guard retained.count < 4096,
               let candidate = candidates.enumerated().filter({ !seen.contains($0.element.key) && (kind == nil || $0.element.notice.kind == kind) })
                 .min(by: { $0.element.cycle == $1.element.cycle ? $0.offset < $1.offset : $0.element.cycle < $1.element.cycle })?.element else { return nil }
@@ -193,11 +196,13 @@ final class NoticeCenter {
         // Unknown quota cycles share a stable sentinel. Login notices instead
         // use their episode time so a later login failure can be reported.
         let cycle = event.deadline ?? (event.kind == .low ? Date(timeIntervalSince1970: 0) : event.createdAt)
-        return key(event.accountID, window: event.windowID, cycle: cycle, kind: NoticeKind(event.kind))
+        return key(event.accountID, window: event.windowID, cycle: cycle, kind: NoticeKind(event.kind), threshold: event.kind == .low ? event.threshold : nil)
     }
 
-    static func key(_ accountID: UUID, window: String?, cycle: Date, kind: NoticeKind) -> String {
-        let value = accountID.uuidString + "/" + (window ?? "") + "@" + String(cycle.timeIntervalSince1970) + "|" + kind.rawValue
+    static func key(_ accountID: UUID, window: String?, cycle: Date, kind: NoticeKind, threshold: Int? = nil) -> String {
+        var value: String = accountID.uuidString + "/" + (window ?? "")
+        value += "@" + String(cycle.timeIntervalSince1970) + "|" + kind.rawValue
+        if let threshold { value += "|" + String(threshold) }
         return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -221,15 +226,5 @@ final class NoticeCenter {
         receipts = migrated.map { Receipt(key: $0.key, retainUntil: $0.value) }.sorted { $0.key < $1.key }
         do { try persistence.save(receipts, to: Self.receiptFile) }
         catch { writeFailed = true; readFailed = true }
-    }
-
-    private static func message(_ event: QuotaInsightEvent, reading: AccountReading) -> String {
-        let label = reading.windows.first { $0.id == event.windowID }?.label ?? "额度"
-        switch event.kind {
-        case .low: return label + "剩余 " + (event.remaining?.formatted(.number.precision(.fractionLength(0...1))) ?? "—") + "%（低于 " + String(event.threshold ?? 0) + "%）"
-        case .reset: return label + "已确认进入新周期"
-        case .expiry: return "重置卡将于 " + (event.deadline?.formatted(date: .abbreviated, time: .shortened) ?? "未提供") + " 到期"
-        case .authentication: return "需要重新登录额度来源"
-        }
     }
 }

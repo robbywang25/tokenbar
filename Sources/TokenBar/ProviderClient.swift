@@ -3,7 +3,11 @@ import TokenBarWidgetShared
 
 /// Dispatches validated accounts to their provider; readers never log payloads.
 struct ProviderClient {
-    let configuration: URLSessionConfiguration
+    let codexCardDetails = CodexCardDetails()
+    static let fallbackVersion = "0"
+    static func appVersion(bundle: Bundle = .main) -> String {
+        (bundle.infoDictionary?["CFBundleShortVersionString"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackVersion
+    }
     let now: () -> Date
     let credentialReader: @Sendable (String, String?) throws -> Data
     let credentialKeychain: any CredentialKeychain
@@ -16,7 +20,6 @@ struct ProviderClient {
          credentialKeychain: any CredentialKeychain = SystemCredentialKeychain(),
          httpReader: (@Sendable (URLRequest) async throws -> Data)? = nil,
          sshReader: @escaping @Sendable ([String]) async throws -> Data = { try await SnapshotProcessReader().read(executable: "/usr/bin/ssh", arguments: $0) }) {
-        configuration = sessionConfiguration
         self.now = now
         self.credentialReader = credentialReader ?? { try credentialKeychain.read(service: $0, account: $1) }
         self.credentialKeychain = credentialKeychain

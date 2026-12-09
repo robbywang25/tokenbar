@@ -28,6 +28,79 @@ final class NoticeCenterTests: XCTestCase {
             insightPreferences: QuotaInsightPreferences(), now: at ?? now, timeZone: utc, identity: { _ in "测试账号" })
     }
 
+    func testEveryInsightNoticeMatchesSharedFormatterByteForByte() throws {
+        for kind: QuotaInsightEvent.Kind in [.low, .reset, .expiry, .authentication] {
+            for label in ["每周 · 模型", ""] {
+                try fixture { root, defaults in
+                    let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+                    var r = reading(account, percent: 5)
+                    r.windows[0].label = label
+                    var state = QuotaInsightState()
+                    state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: now)
+                    var event = try XCTUnwrap(state.events.first)
+                    event.kind = kind
+                    if kind == .authentication { r.status = .needsAuth; event.windowID = nil }
+                    if kind == .expiry {
+                        r.resetCards = [ResetCard(status: "available", expiresAt: event.deadline)]
+                        event.windowID = nil
+                    }
+                    state.events = [event]
+                    let center = center(root, defaults)
+                    center.updatePreferences(NoticePreferences(useBeforeReset: false, lowBalance: true, newCycle: true,
+                        resetCardExpiry: true, needsLogin: true, quietStart: 0, quietEnd: 0))
+                    let notice = try XCTUnwrap(take(center, account: account, reading: r, state: state))
+                    let expected = event.message(windowLabel: event.windowID == nil ? "额度" : label)
+                    XCTAssertEqual(Array(notice.message.utf8), Array(expected.utf8), "\(kind)")
+                }
+            }
+        }
+    }
+
+    func testSharedInsightFormatterPreservesLegacyBytesForAllKindsAndMissingValues() {
+        var event = QuotaInsightEvent(id: "fixture", accountID: UUID(), identity: "fixture", kind: .low, createdAt: now)
+        for label in ["额度", "每周 · 模型", ""] {
+            for (remaining, threshold) in [(nil, nil), (0.0, 10), (12.34, 20), (100.0, 20)] as [(Double?, Int?)] {
+                event.remaining = remaining; event.threshold = threshold
+                let value = remaining?.formatted(.number.precision(.fractionLength(0...1))) ?? "—"
+                let expected = label + "剩余 " + value + "%（低于 " + String(threshold ?? 0) + "%）"
+                XCTAssertEqual(Array(event.message(windowLabel: label).utf8), Array(expected.utf8))
+            }
+            event.kind = .reset
+            XCTAssertEqual(Array(event.message(windowLabel: label).utf8), Array((label + "已确认进入新周期").utf8))
+            event.kind = .authentication
+            XCTAssertEqual(Array(event.message(windowLabel: label).utf8), Array("需要重新登录额度来源".utf8))
+            event.kind = .expiry
+            for deadline in [nil, now] {
+                event.deadline = deadline
+                let expected = "重置卡将于 " + (deadline?.formatted(date: .abbreviated, time: .shortened) ?? "未提供") + " 到期"
+                XCTAssertEqual(Array(event.message(windowLabel: label).utf8), Array(expected.utf8))
+            }
+            event.kind = .low
+        }
+    }
+
+    func testQuietHoursMatchForEveryStartEndHourAndMinuteBoundary() {
+        for offset in [0, 8 * 3600, -7 * 3600] {
+            let zone = TimeZone(secondsFromGMT: offset)!
+            var calendar = Calendar(identifier: .gregorian); calendar.timeZone = zone
+            let midnight = calendar.startOfDay(for: now)
+            for start in 0..<24 {
+                for end in 0..<24 {
+                    let notices = NoticePreferences(quietStart: start, quietEnd: end)
+                    let insights = QuotaInsightPreferences(quietStart: start, quietEnd: end)
+                    for hour in 0..<24 {
+                        let expected = (hour - start + 24) % 24 < (end - start + 24) % 24
+                        for minute in [0, 1, 59] {
+                            let date = midnight.addingTimeInterval(Double(hour * 3600 + minute * 60))
+                            XCTAssertEqual(notices.isQuiet(at: date, timeZone: zone), expected, "\(start)–\(end) at \(hour):\(minute)")
+                            XCTAssertEqual(insights.isQuiet(at: date, timeZone: zone), expected, "\(start)–\(end) at \(hour):\(minute)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testAllKindsShareMasterSwitchAndQuietHours() throws {
         try fixture { root, defaults in
             let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
@@ -80,7 +153,7 @@ final class NoticeCenterTests: XCTestCase {
         }
     }
 
-    func testUnifiedQueueKeepsKindsIndependentAndUsesOneDedupePerCycle() throws {
+    func testUnifiedQueueKeepsKindsAndThresholdsIndependentAndDeduplicatesEachThresholdPerCycle() throws {
         try fixture { root, defaults in
             let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
             let r = reading(account, percent: 5)
@@ -92,13 +165,14 @@ final class NoticeCenterTests: XCTestCase {
             XCTAssertNil(take(center, account: account, reading: r, state: state))
             state.events[0].id = String(repeating: "b", count: 64)
             state.events[0].threshold = 20
+            XCTAssertEqual(take(center, account: account, reading: r, state: state)?.kind, .lowBalance)
             XCTAssertNil(take(center, account: account, reading: r, state: state))
-            XCTAssertEqual(center.receipts.count, 1)
+            XCTAssertEqual(center.receipts.count, 2)
             XCTAssertNil(take(self.center(root, defaults), account: account, reading: r, state: state))
         }
     }
 
-    func testUnknownLowQuotaCycleDeduplicatesThresholdChangesAcrossDeliveryMigrationAndPriming() throws {
+    func testUnknownLowQuotaCycleKeepsThresholdsIndependentAcrossDeliveryMigrationAndPriming() throws {
         try fixture { root, defaults in
             let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
             var r = reading(account, percent: 15); r.windows[0].resetsAt = nil
@@ -114,14 +188,15 @@ final class NoticeCenterTests: XCTestCase {
             r.windows[0].remainingPercent = 5; r.lastSuccessAt = next; r.checkedAt = next
             state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: next)
             XCTAssertEqual(state.events.count, 2)
+            XCTAssertEqual(take(delivered, account: account, reading: r, state: state, at: next)?.kind, .lowBalance)
             XCTAssertNil(take(delivered, account: account, reading: r, state: state, at: next))
-            XCTAssertEqual(delivered.receipts.count, 1)
+            XCTAssertEqual(delivered.receipts.count, 2)
             var legacy = first; legacy.notified = Set(first.events.map(\.id))
             let migrated = center(root.appendingPathComponent("migrated"), defaults, state: legacy)
-            XCTAssertNil(take(migrated, account: account, reading: r, state: state, at: next))
+            XCTAssertEqual(take(migrated, account: account, reading: r, state: state, at: next)?.kind, .lowBalance)
             let primed = center(root.appendingPathComponent("primed"), defaults)
             XCTAssertTrue(primed.primeExisting(state: first, now: now))
-            XCTAssertNil(take(primed, account: account, reading: r, state: state, at: next))
+            XCTAssertEqual(take(primed, account: account, reading: r, state: state, at: next)?.kind, .lowBalance)
         }
     }
 
@@ -143,6 +218,34 @@ final class NoticeCenterTests: XCTestCase {
             state.update(accounts: [account], readings: [account.id: r], preferences: prefs, now: next)
             XCTAssertEqual(take(center, account: account, reading: r, state: state, at: next)?.kind, .needsLogin)
             XCTAssertEqual(center.receipts.count, 2)
+        }
+    }
+
+    func testLegacyLowBalanceReceiptSuppressesTwentyPercentAfterEventEvictionButAllowsTenPercent() throws {
+        for knownCycle in [true, false] {
+            try fixture { root, defaults in
+                let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+                var r = reading(account, percent: 15)
+                if !knownCycle { r.windows[0].resetsAt = nil }
+                let cycle = r.windows[0].resetsAt ?? Date(timeIntervalSince1970: 0)
+                let receipt = NoticeCenter.Receipt(key: NoticeCenter.key(account.id, window: "weekly", cycle: cycle, kind: .lowBalance),
+                    retainUntil: now.addingTimeInterval(86_400))
+                try PersistenceStore(directory: root).save([receipt], to: NoticeCenter.receiptFile)
+                let center = center(root, defaults)
+                var prefs = center.preferences; prefs.lowBalance = true; prefs.useBeforeReset = false
+                center.updatePreferences(prefs)
+                var state = QuotaInsightState()
+                state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: now)
+                XCTAssertEqual(state.events.first?.threshold, 20)
+                XCTAssertNil(take(center, account: account, reading: r, state: state))
+                r.windows[0].remainingPercent = 5
+                state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: now)
+                let notice = take(center, account: account, reading: r, state: state)
+                XCTAssertEqual(notice?.kind, .lowBalance)
+                XCTAssertTrue(notice?.message.contains("低于 10%") == true)
+                XCTAssertNil(take(center, account: account, reading: r, state: state))
+                XCTAssertNil(take(self.center(root, defaults), account: account, reading: r, state: state))
+            }
         }
     }
 
@@ -184,23 +287,23 @@ final class NoticeCenterTests: XCTestCase {
                 var notices = NoticePreferences()
                 notices.enabled = false; notices.useBeforeReset = false; notices.lowBalance = true
                 notices.newCycle = true; notices.needsLogin = true; notices.quietStart = 9; notices.quietEnd = 11
-                source.updateNoticePreferences(notices)
+                source.storeInsights.updateNoticePreferences(notices)
                 var local = target.insightPreferences; local.codingOnly = true; local.filter = .favorites
-                target.updateInsightPreferences(local)
-                let records = try source.exportCloudRecords()
+                target.storeInsights.updateInsightPreferences(local)
+                let records = try source.storeCloudSync.exportCloudRecords()
                 XCTAssertNil(records["s:quotaInsightPreferences"])
-                try target.applyCloudRecords(records, switches: false)
+                try target.storeCloudSync.applyCloudRecords(records, switches: false)
                 XCTAssertNotEqual(target.noticePreferences, notices)
-                try target.applyCloudRecords(records, switches: true)
+                try target.storeCloudSync.applyCloudRecords(records, switches: true)
                 XCTAssertEqual(target.noticePreferences, notices)
                 XCTAssertTrue(target.insightPreferences.codingOnly)
                 XCTAssertEqual(target.insightPreferences.filter, .favorites)
                 let restored = AppStore(directory: targetRoot, startTimers: false, defaults: targetDefaults)
                 XCTAssertEqual(restored.noticePreferences, notices)
-                try target.applyCloudRecords(["s:expiryAlertsEnabled": .object(["value": .bool(true)])], switches: true)
+                try target.storeCloudSync.applyCloudRecords(["s:expiryAlertsEnabled": .object(["value": .bool(true)])], switches: true)
                 XCTAssertTrue(target.noticePreferences.useBeforeReset)
                 let legacy = QuotaInsightPreferences(quietStart: 12, quietEnd: 14, passiveNotices: true)
-                try target.applyCloudRecords(["s:quotaInsightPreferences": .object(["value": try SyncJSON.encode(legacy)])], switches: true)
+                try target.storeCloudSync.applyCloudRecords(["s:quotaInsightPreferences": .object(["value": try SyncJSON.encode(legacy)])], switches: true)
                 XCTAssertTrue(target.noticePreferences.lowBalance && target.noticePreferences.newCycle)
                 XCTAssertTrue(target.noticePreferences.resetCardExpiry && target.noticePreferences.needsLogin)
                 XCTAssertEqual(target.noticePreferences.quietStart, 12)
@@ -221,13 +324,13 @@ final class NoticeCenterTests: XCTestCase {
             store.insightState.update(accounts: [account], readings: [account.id: r], preferences: store.insightPreferences, now: now)
             store.insightState.notified.insert(try XCTUnwrap(store.insightState.events.first?.id))
             var notices = NoticePreferences(); notices.lowBalance = true; notices.quietEnd = notices.quietStart
-            store.updateNoticePreferences(notices)
+            store.storeInsights.updateNoticePreferences(notices)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let victim = root.appendingPathComponent("protected.json")
             let bytes = Data("synthetic protected state".utf8); try bytes.write(to: victim)
             try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("notice-receipts.json"), withDestinationURL: victim)
             store.setIssue(.insightsWriteFailed, "提醒观察记录写入失败")
-            XCTAssertNil(store.takeNextNotice(at: now))
+            XCTAssertNil(store.storeInsights.takeNextNotice(at: now))
             XCTAssertFalse(store.insightsPrimed)
             XCTAssertFalse(store.insightState.notified.isEmpty)
             XCTAssertTrue(store.issues.contains { $0.key == .noticeReceiptsWriteFailed })

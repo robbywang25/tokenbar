@@ -9,8 +9,8 @@ extension AppStore {
         // Resolve the initial default once. Rebuilding the full metric catalog
         // for each window makes a 30-account projection unnecessarily quadratic.
         let currentReadings = readings
-        let selection = selectedMenuMetricIDs
-        let selected = Set(availableMenuMetrics.filter { selection.contains($0.id) }.map(\.accountID))
+        let selection = menuBarPresenter.effectiveMenuSelection
+        let selected = Set(menuBarPresenter.availableMenuMetrics.filter { selection.contains($0.id) }.map(\.accountID))
         let eligible = orderedAccounts.filter { account in
             guard account.enabled else { return false }
             let reading = currentReadings[account.id]
@@ -25,14 +25,16 @@ extension AppStore {
             if leftSelected != rightSelected { return leftSelected && !rightSelected }
             return first.offset < second.offset
         }.map(\.element)
-        let capped = Array(prioritized.prefix(TokenBarWidgetConstants.maximumDisplayedAccounts))
-        let chosen = Dictionary(grouping: capped) { (currentReadings[$0.id]?.widgetPriority ?? .normal).priorityRank }
-            .sorted { $0.key < $1.key }
-            .flatMap { AccountDisplayOrder.sorted($0.value, order: { $0.accountDisplayOrder }, stableID: { $0.orderingSourceID }) }
-        let rows = chosen.map { account in
+        let rows = prioritized.map { account in
             widgetAccount(account, reading: currentReadings[account.id], at: date, selection: selection)
         }
-        return TokenBarWidgetSnapshot(generatedAt: date, accounts: rows)
+        var snapshot = TokenBarWidgetSnapshot(generatedAt: date, accounts: rows, totalAccountCount: eligible.count)
+        let ranked = snapshot.rankedAccounts(at: date)
+        snapshot.accounts = Array([TokenWidgetPriority.pinned, .normal, .low].flatMap { priority in
+            ranked.filter { ($0.widgetPriority ?? .normal) == priority }
+        }.prefix(TokenBarWidgetConstants.maximumDisplayedAccounts))
+        snapshot.accounts = snapshot.displayOrderedAccounts()
+        return snapshot
     }
 
     private func widgetAccount(_ account: AccountConfig, reading: AccountReading?, at date: Date, selection: Set<String>) -> TokenBarWidgetAccount {
@@ -62,7 +64,7 @@ extension AppStore {
         var resetCardExpirations: [Date]?
         var urgencyWindow: QuotaUrgencyWindow?
         if let reading, observed != nil {
-            let allowedWindowIDs = ProviderCatalog.shared.urgencyWindowIDs(provider: account.menuAgentPrefix)
+            let allowedWindowIDs = ProviderCatalog.shared.urgencyWindowIDs(providerKey: account.accountDisplayOrder.providerKey)
             let windows = reading.windows.filter {
                 $0.group == "default" && !$0.unlimited && (allowedWindowIDs == nil || allowedWindowIDs!.contains($0.id.lowercased()))
             }.compactMap { window -> QuotaUrgencyWindow? in
@@ -113,7 +115,7 @@ extension AppStore {
            !metrics.contains(where: { $0.id == "credits" }) {
             metrics = Array(metrics.prefix(TokenBarWidgetConstants.maximumMetrics - 1)) + [credits]
         }
-        return TokenBarWidgetAccount(id: account.id, email: AccountEmail.validated(accountEmail(account)), provider: provider, plan: plan,
+        return TokenBarWidgetAccount(id: account.id, email: AccountEmail.validated(accountRegistry.accountEmail(account)), provider: provider, plan: plan,
                                      status: status, observedAt: observed, freshUntil: freshUntil,
                                      metrics: metrics, resetCards: resetCards, urgencyWindow: urgencyWindow,
                                      rankingObservedAt: rankingObserved, rankingObservedAtPresent: true,

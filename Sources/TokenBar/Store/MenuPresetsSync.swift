@@ -77,7 +77,7 @@ enum MenuPresetsSync {
     }
 
     static func encodeMenuSelection(store: AppStore) throws -> SyncJSON {
-        let metrics = portableSelection(Array(store.effectiveMenuSelection), store: store)
+        let metrics = portableSelection(Array(store.menuBarPresenter.effectiveMenuSelection), store: store)
         let choices = metrics.map { metric -> SyncJSON in
             switch metric {
             case .raw(let raw): return .object(["rawID": .string(raw)])
@@ -133,7 +133,7 @@ enum MenuPresetsSync {
         for value in store.menuPresets.flatMap(\.selection) {
             if let reference = reference(value), let id = reference.localAccountID { keys[id] = reference.accountKey }
         }
-        for account in store.accounts { keys[account.id] = store.cloudKey(account) }
+        for account in store.accounts { keys[account.id] = store.storeCloudSync.cloudKey(account) }
         return keys
     }
 
@@ -142,7 +142,7 @@ enum MenuPresetsSync {
         for value in store.menuPresets.flatMap(\.selection) {
             if let reference = reference(value), let id = reference.localAccountID { ids[reference.accountKey] = id }
         }
-        let current = Dictionary(store.accounts.map { (store.cloudKey($0), $0.id) }, uniquingKeysWith: { first, _ in first })
+        let current = Dictionary(store.accounts.map { (store.storeCloudSync.cloudKey($0), $0.id) }, uniquingKeysWith: { first, _ in first })
         ids.merge(current) { _, current in current }
         return ids
     }
