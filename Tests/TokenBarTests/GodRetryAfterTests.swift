@@ -130,7 +130,7 @@ final class GodRetryAfterTests: XCTestCase {
         await workspace.authentication.restore()
         let previous = try XCTUnwrap(workspace.lastSynced)
         workspace.now = { previous.addingTimeInterval(60) }
-        workspace.store.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
+        workspace.store.menuBarPresenter.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
         backend.patchConflicts = 4
         let reads = backend.syncReads
         await workspace.synchronize()
@@ -157,7 +157,7 @@ final class GodRetryAfterTests: XCTestCase {
         await workspace.authentication.restore()
         let instant = Date()
         workspace.now = { instant }
-        workspace.store.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
+        workspace.store.menuBarPresenter.setShowsAgentPrefix(!workspace.store.showsAgentPrefix)
         var requests = 0
         GodRetryURLProtocol.handler = { request in
             guard request.url?.path == "/api/tokenbar/v1/sync" else { return backend.respond(request) }
