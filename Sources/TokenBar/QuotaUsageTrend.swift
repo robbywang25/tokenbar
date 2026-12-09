@@ -1,4 +1,5 @@
 import Foundation
+import TokenBarWidgetShared
 import CoreFoundation
 
 enum QuotaHistoryRange: String, Codable, CaseIterable, Identifiable {
@@ -150,17 +151,17 @@ struct QuotaUsageTrend: Codable, Equatable {
         let pace = QuotaUsageAnalysis.cyclePace(window: window, reading: reading, now: now)
         guard [.connected, .stale].contains(reading.status), status != "unavailable",
               window.isVisibleInUI, !window.unlimited, window.unit == "percent",
-              to <= now.addingTimeInterval(60), balancePoints.allSatisfy({ $0.at <= now.addingTimeInterval(60) }) else {
+              to <= now.addingTimeInterval(ObservationClock.futureTolerance), balancePoints.allSatisfy({ $0.at <= now.addingTimeInterval(ObservationClock.futureTolerance) }) else {
             return QuotaUsageAnalysis(status: "unavailable", points: [], used: nil, coveragePercent: 0, forecast: nil, pace: pace)
         }
         let stale = status == "stale" || !reading.isFresh(at: now) ||
-            observedAt.map { now.timeIntervalSince($0) > 120 || $0 > now.addingTimeInterval(60) } ?? true ||
+            observedAt.map { now.timeIntervalSince($0) > 120 || $0 > now.addingTimeInterval(ObservationClock.futureTolerance) } ?? true ||
             balancePoints.last.map { now.timeIntervalSince($0.at) > 120 } ?? true
         var result = QuotaUsageAnalysis(status: stale ? "stale" : status, points: balancePoints,
             used: coverageSeconds > 0 ? totalUsed : nil,
             coveragePercent: min(100, coverageSeconds / to.timeIntervalSince(from) * 100), forecast: nil, pace: pace)
         guard !stale, status == "ready", coverageSeconds >= 600,
-              let observed = observedAt, observed <= now.addingTimeInterval(1),
+              let observed = observedAt, observed <= now.addingTimeInterval(ObservationClock.futureTolerance),
               let success = reading.lastSuccessAt, abs(success.timeIntervalSince(observed)) <= 1,
               let last = balancePoints.last, abs(last.at.timeIntervalSince(observed)) <= 1,
               let remaining = window.remainingPercent, remaining > 0, abs(remaining - last.remaining) <= 0.01,
@@ -206,7 +207,7 @@ struct QuotaUsageAnalysis: Equatable {
         guard reading.isFresh(at: now), window.isVisibleInUI, !window.unlimited, window.unit == "percent",
               let remaining = window.remainingPercent, remaining.isFinite, (0...100).contains(remaining),
               let start = window.startsAt, let end = window.resetsAt, let observed = reading.lastSuccessAt,
-              start < observed, observed < end, observed <= now, end > now else { return nil }
+              start < observed, observed < end, observed <= now.addingTimeInterval(ObservationClock.futureTolerance), end > now else { return nil }
         let elapsed = observed.timeIntervalSince(start) / end.timeIntervalSince(start) * 100
         guard observed.timeIntervalSince(start) >= 600, elapsed >= 3 else { return nil }
         let used = 100 - remaining, difference = used - elapsed

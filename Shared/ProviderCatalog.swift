@@ -158,7 +158,13 @@ public struct ProviderCatalog: Decodable, Sendable {
         return displayPrefixes[base]?.logo
     }
 
-    public func urgencyWindowIDs(provider: String) -> [String]? { urgencyWindowOverrides[provider] }
+    public func urgencyWindowIDs(provider: String) -> [String]? {
+        urgencyWindowIDs(providerKey: providerKey(provider: provider))
+    }
+
+    public func urgencyWindowIDs(providerKey: String) -> [String]? {
+        urgencyWindowOverrides.first { self.providerKey(provider: $0.key) == providerKey }?.value
+    }
 
     public func isCoding(product: String?, sourceID: String, serviceLabel: String) -> Bool {
         let product = product?.lowercased() ?? ""

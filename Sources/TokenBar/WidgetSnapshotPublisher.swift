@@ -26,6 +26,8 @@ final class WidgetSnapshotPublisher {
 
     private let queue = DispatchQueue(label: "wang.robby.tokenbar.widget-snapshot", qos: .utility)
     private var sequence = 0
+    private var lastWrittenSequence = 0
+    private var pendingWrites = 0
     private var lastReload: Date = .distantPast
     private var pendingReload: DispatchWorkItem?
     private var previousAccountIDs: [UUID]?
@@ -33,11 +35,26 @@ final class WidgetSnapshotPublisher {
     private var lastEarliestFreshUntil: Date?
     private var pausedForSleep = false
     private var sleepObservers: [NSObjectProtocol] = []
-    private let minimumReloadInterval: TimeInterval = 75
-    private let leaseRenewalLeadTime: TimeInterval = 45
+    nonisolated static let minimumReloadInterval: TimeInterval = 30
+    nonisolated static let leaseRenewalLeadTime: TimeInterval = 100
+    private let writeSnapshot: (TokenBarWidgetSnapshot) throws -> Void
+    private let reload: () -> Void
+    private let notificationCenter: NotificationCenter
+    private let publishingEnabled: Bool
+    private var latestSnapshot: TokenBarWidgetSnapshot?
+    private var lastPublishedAccountCount: Int?
+    private var forceReload = false
 
-    init() {
-        let center = NSWorkspace.shared.notificationCenter
+    init(write: ((TokenBarWidgetSnapshot) throws -> Void)? = nil,
+         reload: @escaping () -> Void = { WidgetCenter.shared.reloadTimelines(ofKind: TokenBarWidgetConstants.kind) },
+         notificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter) {
+        self.writeSnapshot = write ?? { snapshot in
+            try TokenBarWidgetSnapshotStore.write(snapshot, directory: TokenBarWidgetSnapshotStore.containerDirectory())
+        }
+        self.reload = reload
+        self.notificationCenter = notificationCenter
+        publishingEnabled = write != nil || Bundle.main.object(forInfoDictionaryKey: "TokenBarAppGroup") is String
+        let center = notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             sleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -50,7 +67,11 @@ final class WidgetSnapshotPublisher {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             sleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.pausedForSleep = false
+                    guard let self else { return }
+                    self.pausedForSleep = false
+                    self.lastPublishedDigests = nil
+                    self.forceReload = true
+                    if let snapshot = self.latestSnapshot { self.submit(snapshot) }
                 }
             })
         }
@@ -58,7 +79,7 @@ final class WidgetSnapshotPublisher {
 
     deinit {
         for observer in sleepObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            notificationCenter.removeObserver(observer)
         }
     }
 
@@ -66,15 +87,15 @@ final class WidgetSnapshotPublisher {
                               previousDigests: [AccountDigest]?,
                               previousEarliestFreshUntil: Date?,
                               at now: Date = Date(),
-                              leadTime: TimeInterval = 45) -> (publish: Bool, visualChange: Bool, digests: [AccountDigest], earliestFreshUntil: Date?) {
+                              leadTime: TimeInterval = leaseRenewalLeadTime) -> (publish: Bool, visualChange: Bool, digests: [AccountDigest], earliestFreshUntil: Date?) {
         let digests = snapshot.accounts.map { account in
             AccountDigest(
                 id: account.id,
                 email: account.email,
                 provider: account.provider,
                 plan: account.plan,
-                status: account.displayStatus(at: snapshot.generatedAt),
-                isFresh: account.freshnessLevel(at: snapshot.generatedAt) == .fresh,
+                status: account.displayStatus(at: now),
+                isFresh: account.freshnessLevel(at: now) == .fresh,
                 metrics: account.metrics,
                 resetCards: account.resetCards,
                 resetCardExpirations: account.resetCardExpirations,
@@ -85,7 +106,7 @@ final class WidgetSnapshotPublisher {
             )
         }
         let earliestFreshUntil = snapshot.accounts
-            .filter { $0.freshnessLevel(at: snapshot.generatedAt) == .fresh }
+            .filter { $0.freshnessLevel(at: now) == .fresh }
             .compactMap(\.freshUntil)
             .min()
 
@@ -107,48 +128,59 @@ final class WidgetSnapshotPublisher {
     }
 
     func submit(_ snapshot: TokenBarWidgetSnapshot) {
-        guard !pausedForSleep else { return }
-        guard Bundle.main.object(forInfoDictionaryKey: "TokenBarAppGroup") is String else { return }
+        latestSnapshot = snapshot
+        guard !pausedForSleep, publishingEnabled else { return }
         let now = Date()
         let decision = Self.shouldPublish(
             snapshot,
             previousDigests: lastPublishedDigests,
             previousEarliestFreshUntil: lastEarliestFreshUntil,
             at: now,
-            leadTime: leaseRenewalLeadTime
+            leadTime: Self.leaseRenewalLeadTime
         )
-        guard decision.publish else { return }
-        lastPublishedDigests = decision.digests
-        lastEarliestFreshUntil = decision.earliestFreshUntil
+        guard decision.publish || pendingWrites > 0 || snapshot.accountCount != lastPublishedAccountCount else { return }
 
         sequence += 1
+        pendingWrites += 1
         let submittedSequence = sequence
         let ids = snapshot.accounts.map(\.id)
-        let visualChange = decision.visualChange
+        let visualChange = decision.visualChange || snapshot.accountCount != lastPublishedAccountCount
+        let forceReload = self.forceReload
+        let write = writeSnapshot
         queue.async { [weak self] in
-            do {
-                let directory = try TokenBarWidgetSnapshotStore.containerDirectory()
-                try TokenBarWidgetSnapshotStore.write(snapshot, directory: directory)
-                Task { @MainActor [weak self] in
-                    guard let self, self.sequence == submittedSequence, !self.pausedForSleep else { return }
-                    let structuralChange = self.previousAccountIDs != ids
-                    self.previousAccountIDs = ids
-                    self.requestReload(immediately: structuralChange || (visualChange && Date().timeIntervalSince(self.lastReload) >= 15))
-                }
-            } catch {
-                // No fallback to account files or network access. A previously
-                // rendered widget will become stale using its existing timeline.
+            let succeeded: Bool
+            do { try write(snapshot); succeeded = true }
+            catch { succeeded = false }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.pendingWrites -= 1
+                guard succeeded, submittedSequence > self.lastWrittenSequence else { return }
+                self.lastWrittenSequence = submittedSequence
+                self.lastPublishedDigests = decision.digests
+                self.lastEarliestFreshUntil = decision.earliestFreshUntil
+                self.lastPublishedAccountCount = snapshot.accountCount
+                let structuralChange = self.previousAccountIDs != ids
+                self.previousAccountIDs = ids
+                guard !self.pausedForSleep else { return }
+                self.forceReload = false
+                self.requestReload(immediately: forceReload || structuralChange || (visualChange && Date().timeIntervalSince(self.lastReload) >= 15))
             }
         }
     }
 
+    func flush() async {
+        await withCheckedContinuation { continuation in
+            queue.async { Task { @MainActor in continuation.resume() } }
+        }
+    }
+
     private func requestReload(immediately: Bool) {
-        let delay = minimumReloadInterval - Date().timeIntervalSince(lastReload)
+        let delay = Self.minimumReloadInterval - Date().timeIntervalSince(lastReload)
         if immediately || delay <= 0 {
             pendingReload?.cancel()
             pendingReload = nil
             lastReload = Date()
-            WidgetCenter.shared.reloadTimelines(ofKind: TokenBarWidgetConstants.kind)
+            reload()
         } else if pendingReload == nil {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.pausedForSleep else { return }

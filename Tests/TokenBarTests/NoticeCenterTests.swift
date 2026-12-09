@@ -80,7 +80,7 @@ final class NoticeCenterTests: XCTestCase {
         }
     }
 
-    func testUnifiedQueueKeepsKindsIndependentAndUsesOneDedupePerCycle() throws {
+    func testUnifiedQueueKeepsKindsAndThresholdsIndependentAndDeduplicatesEachThresholdPerCycle() throws {
         try fixture { root, defaults in
             let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
             let r = reading(account, percent: 5)
@@ -92,13 +92,14 @@ final class NoticeCenterTests: XCTestCase {
             XCTAssertNil(take(center, account: account, reading: r, state: state))
             state.events[0].id = String(repeating: "b", count: 64)
             state.events[0].threshold = 20
+            XCTAssertEqual(take(center, account: account, reading: r, state: state)?.kind, .lowBalance)
             XCTAssertNil(take(center, account: account, reading: r, state: state))
-            XCTAssertEqual(center.receipts.count, 1)
+            XCTAssertEqual(center.receipts.count, 2)
             XCTAssertNil(take(self.center(root, defaults), account: account, reading: r, state: state))
         }
     }
 
-    func testUnknownLowQuotaCycleDeduplicatesThresholdChangesAcrossDeliveryMigrationAndPriming() throws {
+    func testUnknownLowQuotaCycleKeepsThresholdsIndependentAcrossDeliveryMigrationAndPriming() throws {
         try fixture { root, defaults in
             let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
             var r = reading(account, percent: 15); r.windows[0].resetsAt = nil
@@ -114,14 +115,15 @@ final class NoticeCenterTests: XCTestCase {
             r.windows[0].remainingPercent = 5; r.lastSuccessAt = next; r.checkedAt = next
             state.update(accounts: [account], readings: [account.id: r], preferences: QuotaInsightPreferences(), now: next)
             XCTAssertEqual(state.events.count, 2)
+            XCTAssertEqual(take(delivered, account: account, reading: r, state: state, at: next)?.kind, .lowBalance)
             XCTAssertNil(take(delivered, account: account, reading: r, state: state, at: next))
-            XCTAssertEqual(delivered.receipts.count, 1)
+            XCTAssertEqual(delivered.receipts.count, 2)
             var legacy = first; legacy.notified = Set(first.events.map(\.id))
             let migrated = center(root.appendingPathComponent("migrated"), defaults, state: legacy)
-            XCTAssertNil(take(migrated, account: account, reading: r, state: state, at: next))
+            XCTAssertEqual(take(migrated, account: account, reading: r, state: state, at: next)?.kind, .lowBalance)
             let primed = center(root.appendingPathComponent("primed"), defaults)
             XCTAssertTrue(primed.primeExisting(state: first, now: now))
-            XCTAssertNil(take(primed, account: account, reading: r, state: state, at: next))
+            XCTAssertEqual(take(primed, account: account, reading: r, state: state, at: next)?.kind, .lowBalance)
         }
     }
 
