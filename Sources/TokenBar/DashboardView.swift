@@ -2,6 +2,17 @@ import SwiftUI
 import AppKit
 import TokenBarWidgetShared
 
+private struct DashboardCountdownsPausedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var dashboardCountdownsPaused: Bool {
+        get { self[DashboardCountdownsPausedKey.self] }
+        set { self[DashboardCountdownsPausedKey.self] = newValue }
+    }
+}
+
 enum DashboardSection: String {
     case accounts, calendar, analysis
 
@@ -57,6 +68,7 @@ struct DashboardView: View {
 
 private struct ProfileDashboardView: View {
     @ObservedObject var store: AppStore
+    @Environment(\.dashboardCountdownsPaused) private var countdownsPaused
     var cloud: GodWorkspace?
     var panel: DashboardPanelState?
     var fillsWindow: Bool
@@ -912,10 +924,15 @@ private struct ProfileDashboardView: View {
                 Spacer(minLength: 4)
                 if let reset = window.resetsAt {
                     if fresh {
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            Text(countdown(to: reset, now: context.date)).monospacedDigit()
+                        if countdownsPaused {
+                            Text(countdown(to: reset, now: .now)).monospacedDigit()
+                                .help(reset.formatted(date: .complete, time: .complete))
+                        } else {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                Text(countdown(to: reset, now: context.date)).monospacedDigit()
+                            }
+                            .help(reset.formatted(date: .complete, time: .complete))
                         }
-                        .help(reset.formatted(date: .complete, time: .complete))
                     } else {
                         Text(presentation.value(reset.formatted(date: .abbreviated, time: .shortened)) + " 重置")
                             .monospacedDigit()
