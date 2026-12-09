@@ -323,13 +323,13 @@ final class RefreshScheduler {
     }
 
     func pollingInterval(for account: AccountConfig) -> TimeInterval {
-        if !panelVisible && !windowVisible && (account.provider != .snapshot || account.method == .snapshotSSH) { return 60 }
-        return min(60, store.refreshSeconds)
+        if !panelVisible && !windowVisible && (account.provider != .snapshot || account.method == .snapshotSSH) { return max(60, store.refreshSeconds) }
+        return store.refreshSeconds
     }
 
     var pollInterval: TimeInterval {
         let connections = store.accounts.filter(\.enabled) + store.snapshotSources.filter(\.discoversAccounts).map(\.connection)
-        return connections.map { pollingInterval(for: $0) }.min() ?? min(60, store.refreshSeconds)
+        return connections.map { pollingInterval(for: $0) }.min() ?? store.refreshSeconds
     }
 
     private func pollIsDue(_ account: AccountConfig, key: String, at date: Date) -> Bool {
@@ -346,7 +346,7 @@ final class RefreshScheduler {
         let now = Date()
         guard store.accounts.contains(where: { account in
             account.enabled && (store.readingCache[account.id]?.reading?.observationTime.map {
-                now.timeIntervalSince($0) >= min(60, store.refreshSeconds)
+                now.timeIntervalSince($0) >= store.refreshSeconds
             } ?? true)
         }) else { return }
         let generation = store.profileGeneration

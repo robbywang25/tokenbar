@@ -498,7 +498,10 @@ final class RefreshSchedulerTests: XCTestCase {
         scheduler.setVisibility(panel: false)
         XCTAssertEqual(scheduler.pollingInterval(for: direct), 60)
         store.updateRefreshInterval(120)
-        XCTAssertEqual(scheduler.pollingInterval(for: fixture.accounts[0]), 60)
+        XCTAssertEqual(scheduler.pollingInterval(for: fixture.accounts[0]), 120)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 120)
+        scheduler.setVisibility(panel: true, refreshIfNeeded: false)
+        XCTAssertEqual(scheduler.pollingInterval(for: direct), 120)
     }
 
     @MainActor
