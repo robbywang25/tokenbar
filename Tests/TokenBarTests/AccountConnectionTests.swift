@@ -150,7 +150,7 @@ final class AccountConnectionTests: XCTestCase {
         XCTAssertEqual(store.accounts, accounts)
         XCTAssertFalse(store.issues.contains { $0.key == .accountsUnreadable })
         XCTAssertEqual(try Data(contentsOf: accountsURL), original)
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.readings[valid.id]?.status, .connected)
         XCTAssertEqual(store.readings[valid.id]?.windows.first?.remainingPercent, 42)
         XCTAssertEqual(store.readings[invalid.id]?.status, .invalidConfiguration)

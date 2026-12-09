@@ -22,7 +22,7 @@ final class EmailIdentityTests: XCTestCase {
         XCTAssertEqual(permissions, 0o600)
 
         try environment.write(email: nil, status: "needs_auth")
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.readings[id]?.status, .needsAuth)
         XCTAssertEqual(store.accountRegistry.accountIdentityLabel(environment.account), "person@example.com")
         XCTAssertTrue(store.accountRegistry.accountIdentityHelp(environment.account).contains("上次识别"))
@@ -32,8 +32,8 @@ final class EmailIdentityTests: XCTestCase {
         let restored = environment.store()
         XCTAssertEqual(restored.accountRegistry.accountIdentityLabel(environment.account), "person@example.com")
         XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~94%")
-        restored.remove(environment.account)
-        XCTAssertNil(restored.accountEmail(environment.account))
+        restored.accountRegistry.remove(environment.account)
+        XCTAssertNil(restored.accountRegistry.accountEmail(environment.account))
     }
 
     @MainActor func testIdentityChangeAndExplicitMissingEmailCannotReusePreviousIdentity() async throws {
@@ -43,16 +43,16 @@ final class EmailIdentityTests: XCTestCase {
         let store = environment.store()
         try await store.accountRegistry.connect(environment.account)
         try environment.write(email: nil, status: "needs_auth", identity: "different-account")
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accountRegistry.accountIdentityLabel(environment.account), "邮箱待确认")
         XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("first@example.com"))
 
         try environment.write(email: "second@example.com", identity: "different-account")
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accountRegistry.accountIdentityLabel(environment.account), "second@example.com")
         try environment.write(email: nil, identity: "different-account")
-        await store.refresh()
-        XCTAssertNil(store.accountEmail(environment.account))
+        await store.refreshScheduler.refresh()
+        XCTAssertNil(store.accountRegistry.accountEmail(environment.account))
         XCTAssertEqual(store.accountRegistry.accountIdentityLabel(environment.account), "邮箱待确认")
     }
 
@@ -86,10 +86,10 @@ final class EmailIdentityTests: XCTestCase {
             try await store.accountRegistry.connect(environment.account)
             let originalIdentity = store.readings[environment.account.id]?.identityKey
             try environment.write(email: nil, status: status, epoch: nextEpoch)
-            await store.refresh()
+            await store.refreshScheduler.refresh()
             XCTAssertEqual(store.readings[environment.account.id]?.identityKey, originalIdentity,
                            "A source slot may retain its key while its account epoch changes.")
-            XCTAssertNil(store.accountEmail(environment.account))
+            XCTAssertNil(store.accountRegistry.accountEmail(environment.account))
             XCTAssertFalse(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("previous@example.test"))
             if let reading = store.readings[environment.account.id], let window = reading.windows.first {
                 let row = try XCTUnwrap(QuotaAnalysisRow(account: environment.account, reading: reading, window: window,
@@ -99,11 +99,11 @@ final class EmailIdentityTests: XCTestCase {
             // Clearing the mismatched binding must survive a later response
             // without an epoch and a restart, rather than just hiding the label.
             try environment.write(email: nil, status: "needs_auth")
-            await store.refresh()
-            XCTAssertNil(store.accountEmail(environment.account))
+            await store.refreshScheduler.refresh()
+            XCTAssertNil(store.accountRegistry.accountEmail(environment.account))
             let restarted = environment.store()
             defer { restarted.stop() }
-            XCTAssertNil(restarted.accountEmail(environment.account))
+            XCTAssertNil(restarted.accountRegistry.accountEmail(environment.account))
         }
     }
 
@@ -116,11 +116,11 @@ final class EmailIdentityTests: XCTestCase {
         defer { store.stop() }
         try await store.accountRegistry.connect(environment.account)
         try environment.write(email: nil, status: "needs_auth", epoch: epoch)
-        await store.refresh()
-        XCTAssertEqual(store.accountEmail(environment.account), "same@example.test")
+        await store.refreshScheduler.refresh()
+        XCTAssertEqual(store.accountRegistry.accountEmail(environment.account), "same@example.test")
         let restarted = environment.store()
         defer { restarted.stop() }
-        XCTAssertEqual(restarted.accountEmail(environment.account), "same@example.test")
+        XCTAssertEqual(restarted.accountRegistry.accountEmail(environment.account), "same@example.test")
     }
 
     @MainActor func testLegacyEmailCacheLoadsButCannotIdentifyAnUnboundEpoch() async throws {
@@ -136,20 +136,21 @@ final class EmailIdentityTests: XCTestCase {
         try original.write(to: cache)
         let store = environment.store()
         defer { store.stop() }
-        XCTAssertEqual(store.accountEmail(environment.account), "legacy@example.test")
+        XCTAssertEqual(store.accountRegistry.accountEmail(environment.account), "legacy@example.test")
         let restarted = environment.store()
         defer { restarted.stop() }
-        XCTAssertEqual(restarted.accountEmail(environment.account), "legacy@example.test")
+        XCTAssertEqual(restarted.accountRegistry.accountEmail(environment.account), "legacy@example.test")
         try environment.write(email: nil, status: "stale", epoch: "22222222-2222-4222-8222-222222222222")
-        await restarted.refresh()
-        XCTAssertNil(restarted.accountEmail(environment.account))
+        await restarted.refreshScheduler.refresh()
+        XCTAssertNil(restarted.accountRegistry.accountEmail(environment.account))
         XCTAssertEqual(try Data(contentsOf: cache), original, "Legacy files remain untouched for downgrade safety.")
         let file = PersistenceFile<[String: ReadingCache]>(name: "reading-cache.json", schemaVersion: 1)
         guard case let .loaded(records) = PersistenceStore(directory: environment.state).load(file) else {
             return XCTFail("Migrated cache must remain readable.")
         }
         XCTAssertNil(records[environment.account.id.uuidString]?.email)
-        XCTAssertNil(environment.store().accountEmail(environment.account))
+        let reloaded = environment.store()
+        XCTAssertNil(reloaded.accountRegistry.accountEmail(environment.account))
     }
 
     @MainActor func testNotificationsAndMenusUseEmailWithoutChangingSelectionIDs() async throws {

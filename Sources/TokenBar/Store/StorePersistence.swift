@@ -39,9 +39,9 @@ final class StorePersistence {
         }
         loadReadingCache()
         loadResetCalendarHistory()
-        store.rememberAccountEmails()
-        store.rememberMenuReadings()
-        store.rememberMenuChoices(persist: false)
+        store.accountRegistry.rememberAccountEmails()
+        store.menuBarPresenter.rememberMenuReadings()
+        store.menuBarPresenter.rememberMenuChoices(persist: false)
         persistReadings()
     }
     func loadReadingCache() {

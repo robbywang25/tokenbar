@@ -51,7 +51,7 @@ final class CloudQuotaSourceTests: XCTestCase {
         XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection, [metric.id])
         XCTAssertTrue(store.resetCalendarHistory.accounts[account.id]?.archived.contains(past) == true)
         XCTAssertNil(store.cloudQuotaSources[CloudQuotaSource.godID]?.catalog, "The import receipt must prevent legacy relay re-reading.")
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertFalse(store.accounts.contains { $0.sourceAccountID == "relay-must-be-ignored" })
         XCTAssertEqual(try Data(contentsOf: f.cloud.appendingPathComponent("snapshot-sources.json")), descriptors)
     }
@@ -66,7 +66,7 @@ final class CloudQuotaSourceTests: XCTestCase {
         XCTAssertEqual(store.readings[account.id]?.windows.first?.remainingPercent, 72)
         try store.feedCloudSnapshot(f.payload([("memory-first", 43), ("memory-new", 18)]), sourceID: CloudQuotaSource.godID)
         store.readingCache = [:]
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accounts.first { $0.sourceAccountID == "memory-first" }?.id, account.id)
         XCTAssertEqual(Set(store.accounts.map(\.sourceAccountID)), ["memory-first", "memory-new"])
         XCTAssertEqual(store.readings[account.id]?.windows.first?.remainingPercent, 43)
@@ -90,7 +90,7 @@ final class CloudQuotaSourceTests: XCTestCase {
         try store.feedCloudSnapshot(f.payload([("memory-fixture", 36)]), sourceID: CloudQuotaSource.godID)
         let account = try XCTUnwrap(store.accounts.first)
         store.readingCache = [:]
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.readings[account.id]?.windows.first?.remainingPercent, 36)
         XCTAssertEqual(store.readings[account.id]?.status, .connected)
         XCTAssertEqual(try Data(contentsOf: f.cloud.appendingPathComponent("god-quotas.json")), bytes)

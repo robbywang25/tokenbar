@@ -19,7 +19,7 @@ final class AppStoreTests: XCTestCase {
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertEqual(store.readings[config.id], reading)
         XCTAssertTrue(store.issues.contains { $0.key == .legacyMenuReadingsUnreadable })
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(try Data(contentsOf: legacy), original)
         XCTAssertEqual(try String(contentsOf: corrupt, encoding: .utf8), "corrupt synthetic cache")
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("reading-cache.json").path))
@@ -35,7 +35,7 @@ final class AppStoreTests: XCTestCase {
         store.accounts[0].location += ".replacement"
         let replacement = store.accounts[0]
         XCTAssertNil(store.readings[config.id])
-        XCTAssertNil(store.accountEmail(replacement))
+        XCTAssertNil(store.accountRegistry.accountEmail(replacement))
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
     }
 
@@ -49,18 +49,18 @@ final class AppStoreTests: XCTestCase {
         let config = try fixture.snapshot(name: "Fixture", accountID: "synthetic")
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertEqual(store.issues.first(where: { $0.key == .accountsUnreadable })?.text, AppIssue.accountsUnreadableMessage)
-        XCTAssertNotNil(store.remove(config))
+        XCTAssertNotNil(store.accountRegistry.remove(config))
         do { try await store.accountRegistry.connect(config); XCTFail("Corrupt accounts must reject connection") }
         catch { XCTAssertTrue(error is AccountMutationError) }
-        XCTAssertThrowsError(try store.save([config], name: "accounts.json"))
-        XCTAssertThrowsError(try store.exportCloudRecords(), "Unreadable accounts must not be exported as cloud deletions")
-        await store.refresh()
+        XCTAssertThrowsError(try store.storePersistence.save([config], name: "accounts.json"))
+        XCTAssertThrowsError(try store.storeCloudSync.exportCloudRecords(), "Unreadable accounts must not be exported as cloud deletions")
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(try Data(contentsOf: file), original)
         XCTAssertTrue(store.accounts.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("reading-cache.json").path))
         try JSONEncoder().encode([AccountConfig]()).write(to: file)
         store.loadDemo(); store.exitDemo()
-        XCTAssertNotNil(store.remove(config), "Quarantine lasts for this process even after external repair")
+        XCTAssertNotNil(store.accountRegistry.remove(config), "Quarantine lasts for this process even after external repair")
         let relaunched = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         XCTAssertFalse(relaunched.issues.contains { $0.key == .accountsUnreadable })
         try await relaunched.accountRegistry.connect(config)
@@ -79,7 +79,7 @@ final class AppStoreTests: XCTestCase {
         store.setIssue(.accountsWriteFailed, "第一次失败")
         store.setIssue(.accountsWriteFailed, "再次失败")
         XCTAssertEqual(store.issues.filter { $0.key == .accountsWriteFailed }.map(\.text), ["再次失败"])
-        try store.save([AccountConfig](), name: "accounts.json")
+        try store.storePersistence.save([AccountConfig](), name: "accounts.json")
         XCTAssertFalse(store.issues.contains { $0.key == .accountsWriteFailed })
         XCTAssertEqual(store.issues.count, 3)
         XCTAssertEqual(store.errorMessage, store.issues.first?.text)
@@ -92,11 +92,11 @@ final class AppStoreTests: XCTestCase {
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         try await store.accountRegistry.connect(config)
         // The first refresh imports the source display order into the account config.
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         let files = ["accounts.json", "reading-cache.json"]
         let before = try files.map { try FileManager.default.attributesOfItem(atPath: fixture.state.appendingPathComponent($0).path)[.systemFileNumber] as? NSNumber }
         // The fixed snapshot has the same timestamps and values on every fetch.
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         let after = try files.map { try FileManager.default.attributesOfItem(atPath: fixture.state.appendingPathComponent($0).path)[.systemFileNumber] as? NSNumber }
         XCTAssertEqual(before, after)
     }
@@ -300,7 +300,7 @@ final class AppStoreTests: XCTestCase {
         restored.now = Date().addingTimeInterval(121)
         XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~37% · ~∞")
         XCTAssertTrue(restored.menuBarPresenter.statusItemSnapshot().toolTip.contains("上次 "))
-        restored.remove(account)
+        restored.accountRegistry.remove(account)
         let savedWindow = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")
         XCTAssertEqual(restored.menuQuotaSelection, [savedWindow], "The seeded preset retains its window; unsaved credits are removed")
         XCTAssertTrue(restored.menuBarPresenter.availableMenuMetrics.isEmpty)
@@ -323,7 +323,7 @@ final class AppStoreTests: XCTestCase {
         store.menuBarPresenter.setMenuMetric(metric, enabled: true)
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "0")
         try Data("invalid JSON fixture".utf8).write(to: URL(fileURLWithPath: account.location))
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~0")
         XCTAssertTrue(store.menuBarPresenter.menuMetricSelected(metric))
         XCTAssertEqual(store.menuBarPresenter.availableMenuMetrics, [metric])
@@ -400,7 +400,7 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "42% · 123.5")
         let selected = try XCTUnwrap(restored.menuQuotaSelection)
         try Data("invalid fixture".utf8).write(to: URL(fileURLWithPath: account.location))
-        await restored.refresh()
+        await restored.refreshScheduler.refresh()
         XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~42% · ~123.5")
         XCTAssertFalse(restored.menuBarPresenter.statusItemSnapshot().toolTip.contains("Reserve"))
         XCTAssertEqual(restored.menuQuotaSelection, selected)
@@ -430,7 +430,7 @@ final class AppStoreTests: XCTestCase {
             var source = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
             source["windows"] = [window]
             try JSONSerialization.data(withJSONObject: source).write(to: file)
-            await store.refresh()
+            await store.refreshScheduler.refresh()
             XCTAssertEqual(store.readings[account.id]?.windows.first?.group, "reserve")
             XCTAssertTrue(store.menuBarPresenter.availableMenuMetrics.isEmpty)
             XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
@@ -441,7 +441,7 @@ final class AppStoreTests: XCTestCase {
             XCTAssertEqual(restored.menuQuotaSelection, selection)
             XCTAssertTrue(restored.menuBarPresenter.availableMenuMetrics.isEmpty)
             try Data("invalid fixture".utf8).write(to: file)
-            await restored.refresh()
+            await restored.refreshScheduler.refresh()
             XCTAssertTrue(restored.menuBarPresenter.availableMenuMetrics.isEmpty)
             XCTAssertEqual(restored.rememberedMenuMetrics.first?.group, "reserve")
             XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().toolTip, "未选择菜单栏额度")
@@ -525,7 +525,7 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~37%")
         XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("上次 "))
         try Data("invalid JSON fixture".utf8).write(to: URL(fileURLWithPath: account.location))
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~37%")
         XCTAssertEqual(store.menuBarPresenter.availableMenuMetrics, choices)
         XCTAssertTrue(store.menuBarPresenter.effectiveMenuSelection.contains(MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")))
@@ -534,7 +534,7 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~37%")
         // Exercise standalone cleanup after removing the seeded saved references.
         for preset in restored.menuPresets { restored.menuPresetsController.delete(id: preset.id) }
-        restored.remove(account)
+        restored.accountRegistry.remove(account)
         XCTAssertTrue(restored.menuBarPresenter.availableMenuMetrics.isEmpty)
         XCTAssertEqual(restored.menuQuotaSelection, [])
         XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
@@ -671,7 +671,7 @@ final class AppStoreTests: XCTestCase {
         let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
         try await store.accountRegistry.connect(config)
         try Data("invalid JSON fixture".utf8).write(to: URL(fileURLWithPath: config.location))
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.readings[config.id]?.status, .unavailable)
         XCTAssertNil(store.readings[config.id]?.lastSuccessAt)
         XCTAssertTrue(store.readings[config.id]?.windows.isEmpty == true)
@@ -692,7 +692,7 @@ final class AppStoreTests: XCTestCase {
         store.accounts = [config]
         let presetFile = fixture.state.appendingPathComponent("menu-presets.json")
         XCTAssertFalse(FileManager.default.fileExists(atPath: presetFile.path), "Unknown initial selection defers preset seeding")
-        let refresh = Task { await store.refresh() }
+        let refresh = Task { await store.refreshScheduler.refresh() }
         await fulfillment(of: [requestStarted], timeout: 5)
         store.loadDemo()
         let demoIDs = store.accounts.map(\.id)
@@ -725,13 +725,13 @@ final class AppStoreTests: XCTestCase {
         let old = Date().addingTimeInterval(-600)
         store.now = old
         store.readings[config.id] = AccountReading(status: .connected, checkedAt: old, lastSuccessAt: old, windows: [QuotaWindow(id: "quota", label: "额度", remainingPercent: 70)])
-        let first = Task { await store.refresh() }
+        let first = Task { await store.refreshScheduler.refresh() }
         await fulfillment(of: [requestStarted], timeout: 5)
         XCTAssertGreaterThan(store.now, old.addingTimeInterval(590))
         XCTAssertEqual(store.readings[config.id]?.displayStatus(at: store.now), .stale)
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~70%")
         store.now = old
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertGreaterThan(store.now, old.addingTimeInterval(590))
         XCTAssertEqual(requests, 1)
         pending?.complete()

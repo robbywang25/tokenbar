@@ -16,7 +16,7 @@ final class MenuRetentionTests: XCTestCase {
             windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 67)], credits: 125,
             sourceCollectedAt: observed)
         store.readings[f.id] = cached
-        store.rememberMenuReadings()
+        store.menuBarPresenter.rememberMenuReadings()
         if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == f.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
         let credits = try XCTUnwrap(store.menuBarPresenter.availableMenuMetrics.first { $0.kind == .credits })
         store.menuBarPresenter.setMenuMetric(credits, enabled: true)
@@ -55,7 +55,7 @@ final class MenuRetentionTests: XCTestCase {
         let store = f.store(); try await store.accountRegistry.connect(f.account)
         let observed = try XCTUnwrap(store.readings[f.account.id]?.lastSuccessAt)
         try Data("unavailable fixture".utf8).write(to: f.file)
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~67%")
         XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("上次 "))
         XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("暂时不可用"))
@@ -67,7 +67,7 @@ final class MenuRetentionTests: XCTestCase {
         let data = try f.persistedCache()
         XCTAssertEqual(data[f.account.id.uuidString]?.menu?.reading.lastSuccessAt, observed)
         try f.write(percent: 54)
-        await restored.refresh()
+        await restored.refreshScheduler.refresh()
         XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "54%")
         XCTAssertFalse(restored.menuBarPresenter.statusItemSnapshot().toolTip.contains("上次 "))
     }
@@ -88,7 +88,7 @@ final class MenuRetentionTests: XCTestCase {
             try f.write(percent: nil, status: "needs_auth", email: change == "email" ? "new@example.test" : "old@example.test",
                 identity: change == "identity" ? "different" : "one",
                 epoch: change == "epoch" ? "12345678-1234-1234-1234-123456789abc" : "12345678-1234-1234-1234-123456789aaa")
-            await store.refresh()
+            await store.refreshScheduler.refresh()
             XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—", change)
             XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "—", change)
         }
@@ -98,10 +98,10 @@ final class MenuRetentionTests: XCTestCase {
     func testSameIdentityAuthenticationFailureKeepsLastValueAndRemovalDeletesIt() async throws {
         let f = try MenuFixture(); defer { f.remove() }
         try f.write(percent: 67); let store = f.store(); try await store.accountRegistry.connect(f.account)
-        try f.write(percent: nil, status: "needs_auth"); await store.refresh()
+        try f.write(percent: nil, status: "needs_auth"); await store.refreshScheduler.refresh()
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~67%")
         XCTAssertTrue(store.menuBarPresenter.statusItemSnapshot().toolTip.contains("需要登录"))
-        store.remove(f.account)
+        store.accountRegistry.remove(f.account)
         XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "—")
         let cache = try f.persistedCache()
         XCTAssertTrue(cache.isEmpty)
@@ -112,10 +112,10 @@ final class MenuRetentionTests: XCTestCase {
         let f = try MenuFixture(); defer { f.remove() }
         try f.write(percent: 67); let store = f.store(); try await store.accountRegistry.connect(f.account)
         let file = f.state.appendingPathComponent("reading-cache.json"), before = try Data(contentsOf: file)
-        store.loadDemo(); await store.refresh()
+        store.loadDemo(); await store.refreshScheduler.refresh()
         XCTAssertEqual(try Data(contentsOf: file), before)
         store.exitDemo()
-        try f.write(percent: nil, status: "unavailable", reason: "invalid_data"); await store.refresh()
+        try f.write(percent: nil, status: "unavailable", reason: "invalid_data"); await store.refreshScheduler.refresh()
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
         XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "—")
     }
@@ -141,7 +141,7 @@ final class MenuRetentionTests: XCTestCase {
         let store = f.store()
         XCTAssertEqual(store.readings[f.account.id]?.status, .needsAuth)
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~67%")
-        XCTAssertEqual(store.accountEmail(f.account), "legacy@example.test")
+        XCTAssertEqual(store.accountRegistry.accountEmail(f.account), "legacy@example.test")
         let record = try XCTUnwrap(f.persistedCache()[f.account.id.uuidString])
         XCTAssertEqual(record.sourceSignature, AccountEmail.sourceSignature(f.account))
         XCTAssertEqual(record.reading?.status, .needsAuth)
@@ -149,9 +149,9 @@ final class MenuRetentionTests: XCTestCase {
         XCTAssertEqual(record.email?.email, "legacy@example.test")
         XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "~67%")
         try f.write(percent: 54, email: "legacy@example.test")
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "54%")
-        store.remove(f.account)
+        store.accountRegistry.remove(f.account)
         XCTAssertTrue(try f.persistedCache().isEmpty)
         XCTAssertEqual(withExtendedLifetime(f.store()) { $0.menuBarPresenter.statusItemSnapshot().accessibilityTitle }, "—")
         for (name, data) in originals {
@@ -168,13 +168,13 @@ final class MenuRetentionTests: XCTestCase {
         try broken.write(to: cache)
         let store = f.store()
         XCTAssertNil(store.readings[f.account.id])
-        XCTAssertNil(store.accountEmail(f.account))
+        XCTAssertNil(store.accountRegistry.accountEmail(f.account))
         XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
         XCTAssertNotNil(store.errorMessage)
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(try Data(contentsOf: cache), broken)
         let restarted = f.store()
-        XCTAssertNil(restarted.accountEmail(f.account))
+        XCTAssertNil(restarted.accountRegistry.accountEmail(f.account))
         XCTAssertEqual(restarted.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
         XCTAssertEqual(try Data(contentsOf: cache), broken)
         for (name, data) in originals {

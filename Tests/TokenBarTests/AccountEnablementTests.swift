@@ -18,8 +18,8 @@ final class AccountEnablementTests: XCTestCase {
             AccountConfig(provider: .snapshot, name: "Disabled JSON", method: .snapshotURL,
                           location: "https://fixture.example.test/disabled", enabled: false)
         ]
-        await store.refresh()
-        await store.refresh(historyOnly: true)
+        await store.refreshScheduler.refresh()
+        await store.refreshScheduler.refresh(historyOnly: true)
         XCTAssertEqual(io.httpReads, 0)
         XCTAssertEqual(io.credentialReads, 0)
         XCTAssertEqual(io.sshReads, 0)
@@ -38,7 +38,7 @@ final class AccountEnablementTests: XCTestCase {
         try await store.accountRegistry.connect(account)
         if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == account.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
         store.insightsPrimed = true
-        store.updateInsights()
+        store.storeInsights.updateInsights()
         XCTAssertFalse(store.visibleDashboardAccounts.isEmpty)
         XCTAssertFalse(store.menuBarPresenter.selectedMenuMetrics.isEmpty)
         XCTAssertEqual(store.widgetSnapshot()?.accounts.map(\.id), [account.id])
@@ -58,7 +58,7 @@ final class AccountEnablementTests: XCTestCase {
         XCTAssertTrue(store.calendarModel().events.isEmpty)
         XCTAssertTrue(store.storeInsights.visibleInsightEvents.isEmpty)
         XCTAssertEqual(store.storeInsights.unreadInsightCount, 0)
-        XCTAssertNil(store.takeNextNotice())
+        XCTAssertNil(store.storeInsights.takeNextNotice())
         XCTAssertNotNil(store.readings[account.id])
     }
 
@@ -75,14 +75,14 @@ final class AccountEnablementTests: XCTestCase {
         store.readings = [account.id: AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
             windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 5, resetsAt: now.addingTimeInterval(3600))])]
         store.insightsPrimed = true
-        store.updateInsights()
+        store.storeInsights.updateInsights()
         let original = store.insightState
         XCTAssertEqual(original.events.count, 1)
         var notices = store.noticePreferences
         notices.enabled = true; notices.lowBalance = true; notices.quietStart = 0; notices.quietEnd = 0
         store.storeInsights.updateNoticePreferences(notices)
         store.accountRegistry.setAccountEnabled(account, enabled: false)
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.insightState.events, original.events)
         XCTAssertEqual(store.insightState.previous, original.previous)
         XCTAssertEqual(store.insightState.identities, original.identities)
@@ -90,13 +90,13 @@ final class AccountEnablementTests: XCTestCase {
         XCTAssertEqual(store.insightState.seen, original.seen)
         XCTAssertTrue(store.storeInsights.visibleInsightEvents.isEmpty)
         XCTAssertEqual(store.storeInsights.unreadInsightCount, 0)
-        XCTAssertNil(store.takeNextNotice())
+        XCTAssertNil(store.storeInsights.takeNextNotice())
         XCTAssertEqual(io.httpReads, 0)
         store.accountRegistry.setAccountEnabled(account, enabled: true)
         XCTAssertEqual(store.storeInsights.visibleInsightEvents, original.events)
         XCTAssertEqual(store.storeInsights.unreadInsightCount, 1)
         XCTAssertEqual(io.httpReads, 0, "The retained inbox returns before the re-enable refresh starts.")
-        store.updateInsights()
+        store.storeInsights.updateInsights()
         XCTAssertEqual(store.insightState.events, original.events, "Re-enabling must not generate the same low-balance event again.")
     }
 
@@ -113,12 +113,12 @@ final class AccountEnablementTests: XCTestCase {
         if let metric = store.menuBarPresenter.availableMenuMetrics.first(where: { $0.kind != .credits && $0.accountID == account.id && $0.windowID == "weekly" }) { store.menuBarPresenter.setMenuMetric(metric, enabled: true) }
         let past = QuotaResetRecord(id: "weekly", label: "每周", group: "default", resetsAt: Date().addingTimeInterval(-60))
         store.resetCalendarHistory.mergeSynced([past], account: account, reading: store.readings[account.id], at: Date())
-        store.persistResetCalendarHistoryIfNeeded()
+        store.storePersistence.persistResetCalendarHistoryIfNeeded()
         let selection = store.menuQuotaSelection
         let reading = try XCTUnwrap(store.readings[account.id])
         let history = store.resetCalendarHistory
         store.accountRegistry.setAccountEnabled(account, enabled: false)
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(store.readings[account.id], reading)
         XCTAssertEqual(store.resetCalendarHistory, history)
         XCTAssertEqual(store.menuQuotaSelection, selection)
@@ -137,7 +137,7 @@ final class AccountEnablementTests: XCTestCase {
         XCTAssertTrue(restored.menuBarPresenter.effectiveMenuSelection.contains(MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly")))
         XCTAssertTrue(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle.contains("73%"))
         XCTAssertEqual(io.httpReads, readsBeforeEnable, "Cached values return before the re-enable refresh starts.")
-        await restored.refresh()
+        await restored.refreshScheduler.refresh()
         XCTAssertGreaterThan(io.httpReads, readsBeforeEnable)
         XCTAssertFalse(restored.calendarModel().events.isEmpty)
     }
@@ -156,14 +156,14 @@ final class AccountEnablementTests: XCTestCase {
         let old = store.readings[account.id]
         let reads = io.httpReads, credentials = io.credentialReads
         io.replaceData(Data("invalid synthetic snapshot".utf8))
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertNoThrow(try store.storeCloudSync.importCloudCatalog(SnapshotCatalog(entries: []), sourceID: fixture.source.id))
         XCTAssertEqual(io.httpReads, reads)
         XCTAssertEqual(io.credentialReads, credentials)
         XCTAssertEqual(store.readings[account.id], old)
         let restored = fixture.store(io: io)
         defer { restored.stop() }
-        await restored.refresh()
+        await restored.refreshScheduler.refresh()
         XCTAssertEqual(io.httpReads, reads)
         XCTAssertEqual(io.credentialReads, credentials)
         XCTAssertFalse(try XCTUnwrap(restored.accounts.first).enabled)
@@ -183,7 +183,7 @@ final class AccountEnablementTests: XCTestCase {
         let old = store.readings[disabled.id]
         let reads = io.httpReads
         io.replaceData(try fixture.document([fixture.row("one", percent: 1), fixture.row("two", percent: 88)]))
-        await store.refresh()
+        await store.refreshScheduler.refresh()
         XCTAssertEqual(io.httpReads, reads + 1)
         XCTAssertEqual(store.accounts.count, 2)
         XCTAssertFalse(try XCTUnwrap(store.accounts.first { $0.id == disabled.id }).enabled)
@@ -213,10 +213,10 @@ final class AccountEnablementTests: XCTestCase {
                              defaults: UserDefaults(suiteName: fixture.suite)!)
         defer { store.stop() }
         let old = try XCTUnwrap(store.readings[account.id])
-        let refresh = Task { await store.refresh() }
+        let refresh = Task { await store.refreshScheduler.refresh() }
         await gate.waitUntilStarted()
-        let key = store.cloudKey(account)
-        try store.applyCloudRecords([
+        let key = store.storeCloudSync.cloudKey(account)
+        try store.storeCloudSync.applyCloudRecords([
             "a:" + key: .object(["enabled": .bool(false)]),
             "s:enabledAccounts": .object(["value": .object([key: .bool(true)])])
         ], switches: true)
@@ -241,29 +241,29 @@ final class AccountEnablementTests: XCTestCase {
         var account = fixture.source
         account.sourceAccountID = "one"
         store.accounts = [account]
-        try store.save(store.accounts, name: "accounts.json")
-        let key = store.cloudKey(account)
-        try store.applyCloudRecords([
+        try store.storePersistence.save(store.accounts, name: "accounts.json")
+        let key = store.storeCloudSync.cloudKey(account)
+        try store.storeCloudSync.applyCloudRecords([
             "a:" + key: .object(["enabled": .bool(false)]),
             "s:enabledAccounts": .object(["value": .object([key: .bool(true)])])
         ], switches: true)
         XCTAssertFalse(try XCTUnwrap(store.accounts.first).enabled, "The per-account choice overrides a conflicting legacy aggregate.")
-        let exported = try store.exportCloudRecords()
+        let exported = try store.storeCloudSync.exportCloudRecords()
         XCTAssertEqual(exported["a:" + key]?["enabled"], .bool(false))
         let readOnly = ["a:" + key: SyncJSON.object(["enabled": .bool(true), "source": .string("god")])]
-        let kept = store.preservingAccountSwitches(in: readOnly, syncSwitches: true)
+        let kept = store.storeCloudSync.preservingAccountSwitches(in: readOnly, syncSwitches: true)
         XCTAssertEqual(kept["a:" + key]?["enabled"], .bool(false))
         XCTAssertEqual(kept["a:" + key]?["source"], .string("god"))
-        XCTAssertNil(store.preservingAccountSwitches(in: readOnly, syncSwitches: false)["a:" + key]?["enabled"])
+        XCTAssertNil(store.storeCloudSync.preservingAccountSwitches(in: readOnly, syncSwitches: false)["a:" + key]?["enabled"])
         XCTAssertEqual(exported["s:enabledAccounts"]?["value"]?[key], .bool(false))
         let restored = fixture.store(io: EnablementIO(), rejectsReads: true)
         defer { restored.stop() }
         XCTAssertFalse(try XCTUnwrap(restored.accounts.first).enabled)
-        try restored.applyCloudRecords(["a:" + key: .object(["kind": .string("account")])], switches: true)
+        try restored.storeCloudSync.applyCloudRecords(["a:" + key: .object(["kind": .string("account")])], switches: true)
         XCTAssertFalse(try XCTUnwrap(restored.accounts.first).enabled, "A record without the additive field keeps the stored choice.")
-        try restored.applyCloudRecords(["s:enabledAccounts": .object(["value": .object([key: .bool(true)])])], switches: true)
+        try restored.storeCloudSync.applyCloudRecords(["s:enabledAccounts": .object(["value": .object([key: .bool(true)])])], switches: true)
         XCTAssertTrue(try XCTUnwrap(restored.accounts.first).enabled)
-        try restored.applyCloudRecords(["a:" + key: .object(["enabled": .bool(false)])], switches: false)
+        try restored.storeCloudSync.applyCloudRecords(["a:" + key: .object(["enabled": .bool(false)])], switches: false)
         XCTAssertTrue(try XCTUnwrap(restored.accounts.first).enabled, "Switch sync remains opt-in.")
         XCTAssertTrue(try XCTUnwrap(fixture.store(io: EnablementIO(), rejectsReads: true).accounts.first).enabled)
     }

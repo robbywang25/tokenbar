@@ -97,7 +97,7 @@ final class StoreInsights {
     }
     func persistInsights() {
         guard !store.isDemo, !store.insightStateReadFailed else { return }
-        do { try store.insightState.validate(); try store.save(store.insightState, name: "quota-insights.json") }
+        do { try store.insightState.validate(); try store.storePersistence.save(store.insightState, name: "quota-insights.json") }
         catch { store.setIssue(.insightsWriteFailed, "提醒记录未能保存到本机。") }
     }
     func setExpiryAlertsEnabled(_ enabled: Bool) {

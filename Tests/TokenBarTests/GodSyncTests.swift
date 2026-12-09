@@ -141,7 +141,7 @@ final class GodSyncTests: XCTestCase {
         XCTAssertEqual(backend.documents[SyncFixture.ownerID]?.records["a:god:claude-1"]?["enabled"], .bool(false))
         XCTAssertTrue(try XCTUnwrap(second.store.accounts.first).enabled)
         backend.advanceObservation()
-        await second.store.refresh(); await second.synchronize(); await first.synchronize()
+        await second.store.refreshScheduler.refresh(); await second.synchronize(); await first.synchronize()
         XCTAssertFalse(try XCTUnwrap(first.store.accounts.first).enabled)
         XCTAssertFalse(try XCTUnwrap(second.store.accounts.first).enabled)
         XCTAssertEqual(backend.documents[SyncFixture.ownerID]?.records["a:god:claude-1"]?["enabled"], .bool(false))
@@ -154,7 +154,7 @@ final class GodSyncTests: XCTestCase {
         let fixture = try SyncFixture(); defer { fixture.remove(); SyncURLProtocol.handler = nil }
         let workspace = fixture.workspace(); defer { workspace.stop() }
         await workspace.authentication.restore()
-        backend.advanceObservation(); await workspace.store.refresh()
+        backend.advanceObservation(); await workspace.store.refreshScheduler.refresh()
         workspace.store.accountRegistry.setAccountEnabled(try XCTUnwrap(workspace.store.accounts.first), enabled: false)
         workspace.store.menuBarPresenter.setShowsAgentPrefix(false)
         let file = workspace.store.directory.appendingPathComponent("sync-journal.json")
@@ -274,7 +274,7 @@ final class GodSyncTests: XCTestCase {
         let account = try XCTUnwrap(first.store.accounts.first)
         let record: SyncJSON = .object(["kind": .string("history"), "accountID": .string("god:claude-1"),
             "epoch": .string(SyncFixture.historyEpoch), "events": .array([.object(["id": .string("historic"), "label": .string("每周"), "group": .string("default"), "resetsAt": .number(Date().addingTimeInterval(-86400).timeIntervalSince1970)])])])
-        try first.store.applyCloudRecords(["h:god:claude-1": record], switches: false)
+        try first.store.storeCloudSync.applyCloudRecords(["h:god:claude-1": record], switches: false)
         await first.synchronize(); await second.synchronize()
         XCTAssertTrue(second.store.calendarModel().events.contains { $0.id.windowID == "historic" })
         first.stop()
@@ -299,7 +299,7 @@ final class GodSyncTests: XCTestCase {
         XCTAssertEqual(cloud.store.accounts.count, 1)
         local = try XCTUnwrap(cloud.store.accounts.first)
         XCTAssertTrue(cloud.store.menuBarPresenter.effectiveMenuSelection.contains(MenuQuotaMetric.selectionID(accountID: local.id, windowID: "weekly")))
-        let records = try cloud.store.exportCloudRecords(), bytes = try JSONEncoder().encode(records)
+        let records = try cloud.store.storeCloudSync.exportCloudRecords(), bytes = try JSONEncoder().encode(records)
         XCTAssertNil(records["h:god:claude-1"], "future schedules must not be unioned into historical events")
         let text = String(decoding: bytes, as: UTF8.self)
         for forbidden in [f.root.path, "private-local-source", "Private local name", "accessToken", "refreshToken", "sshHost", "\"location\""] { XCTAssertFalse(text.contains(forbidden), forbidden) }
@@ -420,10 +420,10 @@ final class GodSyncTests: XCTestCase {
             try JSONSerialization.data(withJSONObject: localData).write(to: localFile)
             let local = AccountConfig(provider: .snapshot, name: "Independent", method: .snapshotFile, location: localFile.path)
             workspace.store.accounts.append(local)
-            await workspace.store.refresh()
+            await workspace.store.refreshScheduler.refresh()
             let localReading = try XCTUnwrap(workspace.store.readings[local.id])
             backend.quotaStatus = status; backend.tokenStatus = 500
-            await workspace.store.refresh(historyOnly: true)
+            await workspace.store.refreshScheduler.refresh(historyOnly: true)
             XCTAssertTrue(workspace.authentication.hasSession); XCTAssertNotNil(workspace.authentication.user)
             XCTAssertEqual(workspace.store.readings[god.id]?.status, .needsAuth)
             XCTAssertTrue(workspace.store.readings[god.id]?.windows.isEmpty == true)
@@ -434,11 +434,11 @@ final class GodSyncTests: XCTestCase {
             let godFile = workspace.store.directory.appendingPathComponent("god-quotas.json")
             try JSONSerialization.data(withJSONObject: backend.quotas()).write(to: godFile)
             let reloaded = AppStore(directory: workspace.store.directory, startTimers: false, defaults: workspace.store.preferences)
-            await reloaded.refresh(historyOnly: true)
+            await reloaded.refreshScheduler.refresh(historyOnly: true)
             XCTAssertEqual(reloaded.readings[god.id]?.status, .needsAuth)
             XCTAssertFalse(reloaded.menuBarPresenter.statusItemSnapshot().accessibilityTitle.contains("70"))
             backend.quotaStatus = 200; backend.tokenStatus = 200
-            await workspace.store.refresh(historyOnly: true)
+            await workspace.store.refreshScheduler.refresh(historyOnly: true)
             XCTAssertEqual(workspace.store.readings[god.id]?.windows.first?.remainingPercent, 70)
             XCTAssertNotNil(workspace.store.readings[god.id]?.windows.first?.usageTrend)
             XCTAssertTrue(workspace.authentication.hasSession)
@@ -546,7 +546,7 @@ final class GodSyncTests: XCTestCase {
         XCTAssertEqual(cloud.store.menuPresetsController.active?.name, "工作")
         XCTAssertFalse(cloud.store.menuPresetsController.isModified)
         let uploaded = try XCTUnwrap(backend.documents[SyncFixture.ownerID]?.records["s:menuPresets"])
-        XCTAssertEqual(uploaded, try cloud.store.exportCloudRecords()["s:menuPresets"])
+        XCTAssertEqual(uploaded, try cloud.store.storeCloudSync.exportCloudRecords()["s:menuPresets"])
         XCTAssertEqual(uploaded["value"]?["presets"]?.array?.count, 2)
         for preset in uploaded["value"]?["presets"]?.array ?? [] {
             XCTAssertEqual(preset["selection"]?.array?.count, 1)

@@ -83,16 +83,16 @@ final class DiagnosticsTests: XCTestCase {
             let account = AccountConfig(provider: .snapshot, name: "ignored", method: .snapshotURL, location: "https://synthetic.invalid/quota")
             store.accounts = [account]
             let initial = Diagnostics.shared.snapshot.collectionCount
-            await store.refresh(bypassBackoff: false)
+            await store.refreshScheduler.refresh(bypassBackoff: false)
             XCTAssertEqual(Diagnostics.shared.snapshot.collectionCount, initial + 1)
             XCTAssertEqual(Diagnostics.shared.snapshot.collections.last?.status, .connected)
             await probe.fail()
-            await store.refresh(bypassBackoff: false)
+            await store.refreshScheduler.refresh(bypassBackoff: false)
             let state = Diagnostics.shared.snapshot
             XCTAssertEqual(state.collectionCount, initial + 2)
             XCTAssertEqual(state.collections.last?.error, .rateLimited)
             XCTAssertEqual(state.collections.last?.status, .unavailable)
-            await store.refresh(bypassBackoff: false)
+            await store.refreshScheduler.refresh(bypassBackoff: false)
             XCTAssertEqual(Diagnostics.shared.snapshot.collectionCount, initial + 2)
         }
     }
@@ -114,26 +114,26 @@ final class DiagnosticsTests: XCTestCase {
                 "windows": [["id": "week", "remainingPercent": 75]]] }
             try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "accounts": rows]).write(to: URL(fileURLWithPath: connection.location))
             let initial = Diagnostics.shared.snapshot.collectionCount
-            await store.refresh()
+            await store.refreshScheduler.refresh()
             XCTAssertEqual(Diagnostics.shared.snapshot.collectionCount, initial + 1)
             XCTAssertEqual(Diagnostics.shared.snapshot.collections.last?.source, .json)
             store.cloudQuotaSources[source.id] = CloudQuotaSource(source: source, catalog: SnapshotCatalog(entries: []))
-            await store.refresh()
+            await store.refreshScheduler.refresh()
             XCTAssertEqual(Diagnostics.shared.snapshot.collectionCount, initial + 2)
             XCTAssertEqual(Diagnostics.shared.snapshot.collections.last?.source, .god)
             store.beforeSourceRefresh = { _ in .unauthorized }
-            await store.refresh()
+            await store.refreshScheduler.refresh()
             XCTAssertEqual(Diagnostics.shared.snapshot.collectionCount, initial + 3)
             XCTAssertEqual(Diagnostics.shared.snapshot.collections.last?.source, .god)
             XCTAssertEqual(Diagnostics.shared.snapshot.collections.last?.error, .needsAuth)
             store.beforeSourceRefresh = nil
             store.cloudQuotaSources[source.id]?.catalog = nil
-            await store.refresh()
+            await store.refreshScheduler.refresh()
             XCTAssertEqual(Diagnostics.shared.snapshot.collectionCount, initial + 4)
             XCTAssertEqual(Diagnostics.shared.snapshot.collections.last?.error, .unavailable)
             store.cloudQuotaSources = [:]
             try FileManager.default.removeItem(atPath: connection.location)
-            await store.refresh()
+            await store.refreshScheduler.refresh()
             XCTAssertEqual(Diagnostics.shared.snapshot.collectionCount, initial + 5)
             XCTAssertEqual(Diagnostics.shared.snapshot.collections.last?.source, .json)
             XCTAssertEqual(Diagnostics.shared.snapshot.collections.last?.error, .invalidConfiguration)

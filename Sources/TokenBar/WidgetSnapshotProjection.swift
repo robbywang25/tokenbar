@@ -115,7 +115,7 @@ extension AppStore {
            !metrics.contains(where: { $0.id == "credits" }) {
             metrics = Array(metrics.prefix(TokenBarWidgetConstants.maximumMetrics - 1)) + [credits]
         }
-        return TokenBarWidgetAccount(id: account.id, email: AccountEmail.validated(accountEmail(account)), provider: provider, plan: plan,
+        return TokenBarWidgetAccount(id: account.id, email: AccountEmail.validated(accountRegistry.accountEmail(account)), provider: provider, plan: plan,
                                      status: status, observedAt: observed, freshUntil: freshUntil,
                                      metrics: metrics, resetCards: resetCards, urgencyWindow: urgencyWindow,
                                      rankingObservedAt: rankingObserved, rankingObservedAtPresent: true,

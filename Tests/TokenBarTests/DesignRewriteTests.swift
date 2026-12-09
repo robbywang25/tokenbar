@@ -175,9 +175,9 @@ final class DesignRewriteTests: XCTestCase {
         let store = AppStore(directory: root, client: client, startTimers: false, defaults: defaults)
         let account = AccountConfig(provider: .claude, name: "Claude", method: .keychain, location: "Claude Code-credentials")
         store.accounts = [account]
-        try store.save(store.accounts, name: "accounts.json")
+        try store.storePersistence.save(store.accounts, name: "accounts.json")
 
-        XCTAssertNil(store.remove(account))
+        XCTAssertNil(store.accountRegistry.remove(account))
         for _ in 0..<20 where (try? keychain.readRecovery(account: recoveryKey)) != nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }

@@ -165,7 +165,7 @@ final class QuotaInsightsTests: XCTestCase {
         let formatter = ISO8601DateFormatter()
         XCTAssertFalse(store.noticeCenter.allowsDelivery(at: formatter.date(from: "2026-10-28T23:00:00Z")!, timeZone: TimeZone(identifier: "UTC")!))
         XCTAssertTrue(store.noticeCenter.allowsDelivery(at: formatter.date(from: "2026-10-28T12:00:00Z")!, timeZone: TimeZone(identifier: "UTC")!))
-        XCTAssertFalse(try store.exportCloudRecords().keys.contains { $0.contains("insight") || $0.contains("favorite") })
+        XCTAssertFalse(try store.storeCloudSync.exportCloudRecords().keys.contains { $0.contains("insight") || $0.contains("favorite") })
     }
 
     func testQuietHoursCrossMidnightAndDoNotSuppressRecording() {
@@ -265,6 +265,6 @@ final class QuotaInsightsTests: XCTestCase {
         let restored = AppStore(directory: root, startTimers: false, defaults: defaults)
         XCTAssertTrue(restored.insightPreferences.codingOnly)
         XCTAssertTrue(restored.calendarCodingOnly)
-        XCTAssertFalse(try store.exportCloudRecords().keys.contains { $0.lowercased().contains("coding") })
+        XCTAssertFalse(try store.storeCloudSync.exportCloudRecords().keys.contains { $0.lowercased().contains("coding") })
     }
 }
