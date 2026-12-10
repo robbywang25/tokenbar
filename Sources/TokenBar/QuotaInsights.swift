@@ -114,6 +114,7 @@ struct QuotaInsightState: Codable, Equatable {
         verifiedEmails = verifiedEmails.filter { configuredIDs.contains($0.key) }
         // Disabling hides observations without turning it into account deletion.
         var next = previous.filter { key, _ in disabledPrefixes.contains(where: key.hasPrefix) }
+        var eventIDs = Set(events.map(\.id))
         for account in accounts.prefix(1000) where account.enabled {
             guard let reading = readings[account.id] else { continue }
             let base = Self.identity(account, reading: reading, fallback: sourceIdentities[account.id])
@@ -125,7 +126,7 @@ struct QuotaInsightState: Codable, Equatable {
             let authKey = account.id.uuidString + "/auth", oldAuth = previous[authKey]
             if reading.status == .needsAuth && (oldAuth?.identity != who || oldAuth?.status != .needsAuth) {
                 emit(account, who, window: nil, kind: .authentication,
-                     key: "auth|" + who + "|" + String(now.timeIntervalSince1970), now: now)
+                     key: "auth|" + who + "|" + String(now.timeIntervalSince1970), now: now, eventIDs: &eventIDs)
             }
             let authStatus: ReadingStatus = reading.status == .needsAuth ? .needsAuth : reading.isFresh(at: now) ? .connected : oldAuth?.identity == who && oldAuth?.status == .needsAuth ? .needsAuth : reading.status
             next[authKey] = Observation(identity: who, status: authStatus)
@@ -143,7 +144,7 @@ struct QuotaInsightState: Codable, Equatable {
                 let cycle = confirmed || old == nil ? reset : old?.cycleAt
                 if confirmed {
                     emit(account, who, window: window.id, kind: .reset,
-                         key: "reset|" + who + "|" + key + "|" + String(reset!.timeIntervalSince1970), now: now, deadline: reset)
+                         key: "reset|" + who + "|" + key + "|" + String(reset!.timeIntervalSince1970), now: now, deadline: reset, eventIDs: &eventIDs)
                 }
                 let cycleKey = cycle.map { String($0.timeIntervalSince1970) } ?? "unknown"
                 var crossed: [(Int, String)] = []
@@ -154,7 +155,7 @@ struct QuotaInsightState: Codable, Equatable {
                 }
                 if let severe = crossed.min(by: { $0.0 < $1.0 }) {
                     let eventID = Self.digest(severe.1 + "|" + String(now.timeIntervalSince1970))
-                    if !events.contains(where: { $0.id == eventID }) {
+                    if eventIDs.insert(eventID).inserted {
                         events.append(QuotaInsightEvent(id: eventID, accountID: account.id, identity: who, windowID: window.id,
                             kind: .low, createdAt: now, remaining: remaining, threshold: severe.0, deadline: reset))
                     }
@@ -166,12 +167,12 @@ struct QuotaInsightState: Codable, Equatable {
                 guard let expiry = card.expiresAt, expiry > now,
                       expiry.timeIntervalSince(now) <= Double(preferences.expiryHours) * 3600 else { continue }
                 emit(account, who, window: nil, kind: .expiry,
-                     key: "expiry|" + who + "|" + String(expiry.timeIntervalSince1970), now: now, deadline: expiry)
+                     key: "expiry|" + who + "|" + String(expiry.timeIntervalSince1970), now: now, deadline: expiry, eventIDs: &eventIDs)
             }
         }
         previous = next
         events = Array(events.filter { configuredIDs.contains($0.accountID) && identities[$0.accountID] == $0.identity && $0.createdAt >= cutoff }.suffix(100))
-        let eventIDs = Set(events.map(\.id)); notified.formIntersection(eventIDs)
+        let retainedIDs = Set(events.map(\.id)); notified.formIntersection(retainedIDs)
         if seen.count > 4096 { seen = Dictionary(uniqueKeysWithValues: seen.sorted { $0.value > $1.value }.prefix(4096).map { ($0.key, $0.value) }) }
     }
 
@@ -214,10 +215,11 @@ struct QuotaInsightState: Codable, Equatable {
     }
 
     private mutating func emit(_ account: AccountConfig, _ who: String, window: String?, kind: QuotaInsightEvent.Kind,
-                               key: String, now: Date, deadline: Date? = nil) {
+                               key: String, now: Date, deadline: Date? = nil, eventIDs: inout Set<String>) {
         let id = Self.digest(key)
         guard seen[id] == nil else { return }
         seen[id] = now
+        eventIDs.insert(id)
         events.append(QuotaInsightEvent(id: id, accountID: account.id, identity: who, windowID: window, kind: kind,
             createdAt: now, remaining: nil, threshold: nil, deadline: deadline))
     }

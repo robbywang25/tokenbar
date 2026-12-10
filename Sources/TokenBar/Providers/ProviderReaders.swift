@@ -295,11 +295,16 @@ final class BoundedHTTPReader: NSObject, PooledHTTPTaskHandler, @unchecked Senda
 
     static func retryAfter(_ response: HTTPURLResponse, now: Date = Date()) -> TimeInterval? {
         guard let raw = response.value(forHTTPHeaderField: "Retry-After"), raw.utf8.count <= 128 else { return nil }
-        if let seconds = TimeInterval(raw), seconds.isFinite, seconds >= 0 { return seconds }
+        // HTTP delay-seconds is ASCII digits only; cap upstream advice at one day.
+        if !raw.isEmpty, raw.utf8.allSatisfy({ (48...57).contains($0) }), let seconds = TimeInterval(raw) {
+            return min(seconds, 86_400)
+        }
+        guard raw.utf8.count == 29 else { return nil }
         ProviderClient.retryAfterLock.lock()
         let parsed = ProviderClient.retryAfterFormatter.date(from: raw)
+        let date = parsed.flatMap { ProviderClient.retryAfterFormatter.string(from: $0) == raw ? $0 : nil }
         ProviderClient.retryAfterLock.unlock()
-        return parsed.map { max(0, $0.timeIntervalSince(now)) }
+        return date.map { min(86_400, max(0, $0.timeIntervalSince(now))) }
     }
 
     private func cancel() {

@@ -38,6 +38,16 @@ final class RefreshSchedulerTests: XCTestCase {
         XCTAssertNil(backoff.remaining("unrelated", at: now))
     }
 
+    func testRetryAfterBackoffNeverExceedsOneDay() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for delay in [86_400.0, 86_401, 1e100, Double.greatestFiniteMagnitude] {
+            var backoff = RefreshBackoff()
+            backoff.record("limited", status: .unavailable, error: .rateLimited(retryAfter: delay), at: now)
+            XCTAssertEqual(backoff.remaining("limited", at: now), 86_400, "delay=\(delay)")
+            XCTAssertTrue(backoff.shouldRefresh("limited", at: now.addingTimeInterval(86_400), bypassBackoff: false))
+        }
+    }
+
     func testConfigurationFailuresHaveNoRetryDeadlineAndCannotBeBypassed() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         for (status, error): (ReadingStatus, ProviderError?) in [(.invalidConfiguration, nil), (.unavailable, .invalidConfiguration)] {
@@ -75,9 +85,16 @@ final class RefreshSchedulerTests: XCTestCase {
                 statusCode: 429, httpVersion: "HTTP/1.1", headerFields: ["Retry-After": value]))
         }
         XCTAssertEqual(BoundedHTTPReader.retryAfter(try response("37"), now: now), 37)
+        XCTAssertEqual(BoundedHTTPReader.retryAfter(try response("0"), now: now), 0)
+        XCTAssertEqual(BoundedHTTPReader.retryAfter(try response("00900"), now: now), 900)
+        for value in ["86400", "86401", String(repeating: "9", count: 128), "Thu, 31 Dec 2099 23:59:59 GMT"] {
+            XCTAssertEqual(BoundedHTTPReader.retryAfter(try response(value), now: now), 86_400, value)
+        }
         XCTAssertEqual(BoundedHTTPReader.retryAfter(try response("Wed, 21 Oct 2015 07:29:00 GMT"), now: now), 60)
         XCTAssertEqual(BoundedHTTPReader.retryAfter(try response("Wed, 21 Oct 2015 07:27:00 GMT"), now: now), 0)
-        for value in ["invalid", "-5", "inf", String(repeating: "1", count: 129)] {
+        for value in ["invalid", "-5", "inf", "NaN", "1.5", "1e3", "+37", "٣٧",
+                      "Wed, 21 Oct 2015 07:29:00 GMT" + String(repeating: " ", count: 100),
+                      String(repeating: "1", count: 129)] {
             XCTAssertNil(BoundedHTTPReader.retryAfter(try response(value), now: now), value)
         }
     }
