@@ -32,15 +32,19 @@ struct QuotaAnalysisRow: Identifiable {
     let window: QuotaWindow
     let accountLabel: String
     let product: String?
+    // Display metadata from AccountRegistry, including its source/identity guards.
+    // Never infer an email from the user-editable account label.
+    let verifiedEmail: String?
     let semantics: QuotaWindowSemantics
 
-    init?(account: AccountConfig, reading: AccountReading, window: QuotaWindow, accountLabel: String, product: String?) {
+    init?(account: AccountConfig, reading: AccountReading, window: QuotaWindow, accountLabel: String, product: String?, verifiedEmail: String? = nil) {
         guard let semantics = Self.semantics(for: window, in: reading) else { return nil }
         self.account = account
         self.reading = reading
         self.window = window
         self.accountLabel = accountLabel
         self.product = product
+        self.verifiedEmail = AccountEmail.validated(verifiedEmail)
         self.semantics = semantics
     }
 
@@ -88,6 +92,36 @@ struct QuotaAnalysisRow: Identifiable {
             coveragePercent: analysis.coveragePercent, observedAt: analysis.points.last?.at,
             status: analysis.status)
     }
+}
+
+/// Presentation only: retain every account/window row and its original identity,
+/// balance, comparison eligibility and history. An email is not an account ID.
+struct QuotaAnalysisEmailGroup: Identifiable {
+    let id: String
+    let rows: [QuotaAnalysisRow]
+
+    var title: String { id.isEmpty ? "邮箱待确认" : id }
+
+    static func make(rows: [QuotaAnalysisRow]) -> [Self] {
+        var keys: [String] = []
+        var grouped: [String: [QuotaAnalysisRow]] = [:]
+        for row in rows {
+            let key = row.verifiedEmail?.lowercased() ?? ""
+            if grouped[key] == nil { keys.append(key) }
+            grouped[key, default: []].append(row)
+        }
+        // Preserve account ordering within each group and first-seen email order.
+        // Keep unidentified accounts together after the identified groups.
+        return (keys.filter { !$0.isEmpty } + keys.filter(\.isEmpty)).map {
+            Self(id: $0, rows: grouped[$0] ?? [])
+        }
+    }
+}
+
+enum QuotaAnalysisGrouping: String, CaseIterable, Identifiable {
+    case account, email
+    var id: String { rawValue }
+    var title: String { self == .email ? "按邮箱" : "按账号" }
 }
 
 struct QuotaRecapSummary: Equatable {

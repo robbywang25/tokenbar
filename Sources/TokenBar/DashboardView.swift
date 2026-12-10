@@ -717,6 +717,7 @@ private struct ProfileDashboardView: View {
                 if expanded { accountDetails(account, reading: reading, fresh: fresh) }
             } else if expanded {
                 sourceDetails(account)
+                officialUsageLink(account, reading: nil)
                 removeButton(account)
             }
         }
@@ -967,6 +968,7 @@ private struct ProfileDashboardView: View {
                     .accessibilityLabel("邮箱，" + email)
             }
             sourceDetails(account)
+            officialUsageLink(account, reading: reading)
             if fresh, !reading.detail.isEmpty {
                 Text(reading.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -989,6 +991,17 @@ private struct ProfileDashboardView: View {
                 Spacer()
                 removeButton(account)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func officialUsageLink(_ account: AccountConfig, reading: AccountReading?) -> some View {
+        if let page = OfficialUsagePage.destination(for: account, reading: reading) {
+            Link(destination: page.url) {
+                Label("官方用量页", systemImage: "arrow.up.right.square")
+            }
+            .font(.caption)
+            .accessibilityLabel(page.accessibilityLabel)
         }
     }
 

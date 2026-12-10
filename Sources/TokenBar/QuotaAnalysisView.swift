@@ -7,6 +7,7 @@ struct QuotaAnalysisView: View {
     @State private var selection: QuotaAnalysisSelection
     @State private var hasStoredSelection: Bool
     @State private var inspectionAt: Date?
+    @State private var grouping: QuotaAnalysisGrouping
     @State private var exporting = false
     @State private var exportDocument = QuotaCSVDocument(text: "")
     @State private var exportFilename = "TokenBar.csv"
@@ -14,12 +15,13 @@ struct QuotaAnalysisView: View {
     @State private var exportSession: FileExportSession?
     private let generation: Int
 
-    init(store: AppStore, initialSelection: QuotaAnalysisSelection? = nil) {
+    init(store: AppStore, initialSelection: QuotaAnalysisSelection? = nil, initialGrouping: QuotaAnalysisGrouping = .account) {
         self.store = store
         self.generation = store.profileGeneration
         let initial = initialSelection ?? (store.isDemo ? nil : QuotaAnalysisSelection.load(from: store.preferences))
         _selection = State(initialValue: initial ?? QuotaAnalysisSelection())
         _hasStoredSelection = State(initialValue: initial != nil)
+        _grouping = State(initialValue: initialGrouping)
     }
 
     private var rows: [QuotaAnalysisRow] {
@@ -27,7 +29,8 @@ struct QuotaAnalysisView: View {
             guard let reading = store.readings[account.id] else { return [] }
             return reading.visibleWindows.compactMap { window in
                 QuotaAnalysisRow(account: account, reading: reading, window: window,
-                    accountLabel: store.accountRegistry.accountIdentityLabel(account), product: store.quotaProduct(for: account, reading: reading))
+                    accountLabel: store.accountRegistry.accountIdentityLabel(account), product: store.quotaProduct(for: account, reading: reading),
+                    verifiedEmail: store.accountRegistry.accountEmail(account))
             }
         }
     }
@@ -252,10 +255,28 @@ struct QuotaAnalysisView: View {
                 Spacer()
                 Button("导出 CSV", action: prepareExport).disabled(rows.isEmpty || exporting)
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 10) {
-                ForEach(rows) { row in recapRow(row) }
+            Picker("复盘分组", selection: $grouping) {
+                ForEach(QuotaAnalysisGrouping.allCases) { value in Text(value.title).tag(value) }
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 200)
+            if grouping == .email {
+                ForEach(QuotaAnalysisEmailGroup.make(rows: rows)) { group in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(group.title).font(.subheadline.weight(.semibold))
+                            .textSelection(.enabled).lineLimit(2).truncationMode(.middle)
+                        recapGrid(group.rows)
+                    }
+                }
+            } else {
+                recapGrid(rows)
             }
             Text("仅统计已有连续采样；不同账号、窗口和单位分别记录。").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func recapGrid(_ rows: [QuotaAnalysisRow]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 10) {
+            ForEach(rows) { row in recapRow(row) }
         }
     }
 

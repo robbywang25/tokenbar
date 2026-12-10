@@ -70,8 +70,8 @@ final class QuotaAnalysisLayoutTests: XCTestCase {
         let selection = QuotaAnalysisSelection(accountID: accounts[0].id.uuidString, windowKey: semantics.selectionKey,
                                                comparisonID: accounts[1].id.uuidString)
         selection.save(to: preferences)
-        for width in [520.0, 900.0] {
-            let host = NSHostingView(rootView: QuotaAnalysisView(store: store).frame(width: width).background(Color(nsColor: .windowBackgroundColor)))
+        for (width, grouping) in [(520.0, QuotaAnalysisGrouping.account), (900.0, .account), (520.0, .email), (900.0, .email)] {
+            let host = NSHostingView(rootView: QuotaAnalysisView(store: store, initialGrouping: grouping).frame(width: width).background(Color(nsColor: .windowBackgroundColor)))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: width, height: 740),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false; window.contentView = host
@@ -88,7 +88,7 @@ final class QuotaAnalysisLayoutTests: XCTestCase {
                 XCTAssertEqual(host.fittingSize.height, fitted.height, accuracy: 0.5)
             }
             XCTAssertEqual(QuotaAnalysisSelection.load(from: preferences), selection)
-            if width == 900, let path = ProcessInfo.processInfo.environment["TOKENBAR_ANALYSIS_PREVIEW_PATH"], !path.isEmpty {
+            if width == 900, grouping == .account, let path = ProcessInfo.processInfo.environment["TOKENBAR_ANALYSIS_PREVIEW_PATH"], !path.isEmpty {
                 let output = URL(fileURLWithPath: path)
                 try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
                 host.setFrameSize(fitted); host.layoutSubtreeIfNeeded()
