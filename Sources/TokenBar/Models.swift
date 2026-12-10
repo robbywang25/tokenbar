@@ -136,6 +136,29 @@ struct QuotaWindow: Codable, Identifiable, Equatable {
     }
 }
 
+extension QuotaWindow {
+    enum CodingKeys: String, CodingKey {
+        case id, label, remainingPercent, remaining, limit, unit, resetsAt, startsAt, group, model, unlimited, usageTrend
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        label = try values.decode(String.self, forKey: .label)
+        remainingPercent = try values.decodeIfPresent(Double.self, forKey: .remainingPercent)
+        remaining = try values.decodeIfPresent(Double.self, forKey: .remaining)
+        limit = try values.decodeIfPresent(Double.self, forKey: .limit)
+        unit = try values.decode(String.self, forKey: .unit)
+        resetsAt = try values.decodeIfPresent(Date.self, forKey: .resetsAt)
+        startsAt = try values.decodeIfPresent(Date.self, forKey: .startsAt)
+        group = try values.decode(String.self, forKey: .group)
+        model = try values.decodeIfPresent(String.self, forKey: .model)
+        unlimited = try values.decode(Bool.self, forKey: .unlimited)
+        // Optional history must not reject a usable quota or quarantine its cache file.
+        usageTrend = try? values.decode(QuotaUsageTrend.self, forKey: .usageTrend)
+    }
+}
+
 /// One observed reset instant. Balances, credentials, and account names do not belong here.
 struct QuotaResetRecord: Codable, Equatable {
     var id: String
@@ -272,8 +295,12 @@ struct AccountReading: Codable, Equatable {
     var hasUsageMetrics: Bool { usageMetrics?.isEmpty == false }
 
     var observationTime: Date? {
-        guard let success = lastSuccessAt else { return nil }
-        return ([success] + [sourceCollectedAt].compactMap { $0 } + (usageMetrics ?? []).map(\.observedAt)).min()
+        guard var earliest = lastSuccessAt else { return nil }
+        if let sourceCollectedAt, sourceCollectedAt < earliest { earliest = sourceCollectedAt }
+        if let usageMetrics {
+            for metric in usageMetrics where metric.observedAt < earliest { earliest = metric.observedAt }
+        }
+        return earliest
     }
 
     var freshnessDeadline: Date? {

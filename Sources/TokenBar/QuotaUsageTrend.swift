@@ -17,6 +17,8 @@ struct QuotaBalancePoint: Codable, Equatable {
 
 /// Bounded, optional source history. Invalid history cannot reject a valid quota.
 struct QuotaUsageTrend: Codable, Equatable {
+    static let maximumBalancePoints = 512
+
     var status: String
     var from: Date
     var to: Date
@@ -40,7 +42,7 @@ struct QuotaUsageTrend: Codable, Equatable {
               let bucket = ProviderClient.number(value["bucketSeconds"]),
               [(3_600.0, 300.0), (86_400, 3_600), (604_800, 21_600)].contains(where: { to.timeIntervalSince(from) == $0.0 && bucket == $0.1 }),
               let coverage = ProviderClient.number(value["coverageSeconds"]), coverage >= 0, coverage <= to.timeIntervalSince(from),
-              let rows = value["balancePoints"] as? NSArray, rows.count <= 512 else { return nil }
+              let rows = value["balancePoints"] as? NSArray, rows.count <= maximumBalancePoints else { return nil }
         var points: [QuotaBalancePoint] = []
         points.reserveCapacity(rows.count)
         let atKey = "at" as NSString, remainingKey = "remaining" as NSString, connectKey = "connect" as NSString
@@ -191,6 +193,37 @@ struct QuotaUsageTrend: Codable, Equatable {
             validFrom: max(max(latest, observed).addingTimeInterval(-ObservationClock.futureTolerance),
                 window.startsAt ?? .distantPast),
             freshUntil: min(observed, last.at).addingTimeInterval(120))
+    }
+}
+
+extension QuotaUsageTrend {
+    enum CodingKeys: String, CodingKey {
+        case status, from, to, bucketSeconds, balancePoints, totalUsed, coverageSeconds, observedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        var rows = try values.nestedUnkeyedContainer(forKey: .balancePoints)
+        if let count = rows.count, count > Self.maximumBalancePoints {
+            throw DecodingError.dataCorruptedError(in: rows, debugDescription: "Too many quota trend points")
+        }
+        var points: [QuotaBalancePoint] = []
+        points.reserveCapacity(rows.count ?? 0)
+        while !rows.isAtEnd {
+            // Also bound decoders whose unkeyed containers do not advertise a count.
+            guard points.count < Self.maximumBalancePoints else {
+                throw DecodingError.dataCorruptedError(in: rows, debugDescription: "Too many quota trend points")
+            }
+            points.append(try rows.decode(QuotaBalancePoint.self))
+        }
+        status = try values.decode(String.self, forKey: .status)
+        from = try values.decode(Date.self, forKey: .from)
+        to = try values.decode(Date.self, forKey: .to)
+        bucketSeconds = try values.decode(Double.self, forKey: .bucketSeconds)
+        balancePoints = points
+        totalUsed = try values.decodeIfPresent(Double.self, forKey: .totalUsed)
+        coverageSeconds = try values.decode(Double.self, forKey: .coverageSeconds)
+        observedAt = try values.decodeIfPresent(Date.self, forKey: .observedAt)
     }
 }
 

@@ -3,6 +3,53 @@ import XCTest
 @testable import TokenBar
 
 final class ReadingCacheEncodingTests: XCTestCase {
+    func testCacheBoundsOptionalTrendWithoutLosingReadingsOrBlockingSaves() throws {
+        for pointCount in [512, 513] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            var expected = cache()
+            let key = try XCTUnwrap(expected.first(where: { $0.value.reading != nil })?.key)
+            let point = try XCTUnwrap(expected[key]?.reading?.windows[0].usageTrend?.balancePoints.first)
+            expected[key]?.reading?.windows[0].usageTrend?.balancePoints = (0..<pointCount).map { index in
+                QuotaBalancePoint(at: point.at.addingTimeInterval(Double(index - pointCount + 1)),
+                    remaining: point.remaining, connect: index > 0)
+            }
+            struct Envelope: Encodable { let schemaVersion = 1; let value: [String: ReadingCache] }
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try JSONEncoder().encode(Envelope(value: expected)).write(to: root.appendingPathComponent(ReadingCache.file.name))
+            if pointCount > 512 { expected[key]?.reading?.windows[0].usageTrend = nil }
+            let store = PersistenceStore(directory: root)
+            guard case .loaded(var restored) = store.load(ReadingCache.file) else {
+                return XCTFail("Optional history must not quarantine valid cached balances")
+            }
+            XCTAssertEqual(restored, expected, "Keep every account and quota field at \(pointCount) points")
+            if pointCount > 512 { XCTAssertNil(restored[key]?.reading?.windows[0].usageTrend) }
+            else { XCTAssertEqual(restored[key]?.reading?.windows[0].usageTrend?.balancePoints.count, 512) }
+            restored[key]?.reading?.credits = 12
+            XCTAssertTrue(try store.save(restored, to: ReadingCache.file))
+            guard case .loaded(let saved) = PersistenceStore(directory: root).load(ReadingCache.file) else {
+                return XCTFail("A discarded optional trend must not block subsequent persistence")
+            }
+            XCTAssertEqual(saved, restored)
+        }
+    }
+
+    func testMalformedOptionalTrendDoesNotRejectQuotaWindow() throws {
+        let window = QuotaWindow(id: "weekly", label: "每周", remainingPercent: 42, remaining: 21,
+            limit: 50, unit: "requests", resetsAt: Date(timeIntervalSince1970: 1_793_145_600),
+            startsAt: Date(timeIntervalSince1970: 1_793_142_000), group: "additional", model: "test", unlimited: true)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(window)) as? [String: Any])
+        for invalid: Any in ["broken", ["balancePoints": "broken"], NSNull()] {
+            object["usageTrend"] = invalid
+            let restored = try JSONDecoder().decode(QuotaWindow.self, from: JSONSerialization.data(withJSONObject: object))
+            XCTAssertEqual(restored, window)
+        }
+        object.removeValue(forKey: "usageTrend")
+        XCTAssertEqual(try JSONDecoder().decode(QuotaWindow.self, from: JSONSerialization.data(withJSONObject: object)), window)
+        object["remainingPercent"] = "broken"
+        XCTAssertThrowsError(try JSONDecoder().decode(QuotaWindow.self, from: JSONSerialization.data(withJSONObject: object)))
+    }
+
     private func cache() -> [String: ReadingCache] {
         let now = Date(timeIntervalSince1970: 1_793_145_600)
         let trend = QuotaUsageTrend(status: "ready", from: now.addingTimeInterval(-3_600), to: now,
