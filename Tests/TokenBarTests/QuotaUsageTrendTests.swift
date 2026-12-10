@@ -3,6 +3,48 @@ import XCTest
 @testable import TokenBar
 
 final class QuotaUsageTrendTests: XCTestCase {
+    func testMissingUsageWithFullCoverageExplainsThatTotalWasNotProvided() throws {
+        for missing: Any? in [nil, NSNull()] {
+            var raw = rawTrend()
+            raw["totalUsed"] = missing
+            raw["coverageSeconds"] = 3_600
+            let trend = try XCTUnwrap(QuotaUsageTrend.parse(raw))
+            let w = window(trend: trend), r = reading([w])
+            let analysis = trend.analysis(window: w, reading: r, now: now)
+            XCTAssertNil(analysis.used)
+            XCTAssertEqual(analysis.coveragePercent, 100)
+            let view = QuotaTrendView(window: w, reading: r, now: now)
+            XCTAssertEqual(view.usageDescription(trend, analysis: analysis), "总量未提供 · 覆盖 100%")
+        }
+    }
+
+    func testMissingUsageWithPartialCoverageStillExplainsThatTrendIsAccumulating() throws {
+        for coverage in [0, 1_800, 3_599] {
+            var raw = rawTrend()
+            raw.removeValue(forKey: "totalUsed")
+            raw["coverageSeconds"] = coverage
+            let trend = try XCTUnwrap(QuotaUsageTrend.parse(raw))
+            let w = window(trend: trend), r = reading([w])
+            let analysis = trend.analysis(window: w, reading: r, now: now)
+            XCTAssertNil(analysis.used)
+            XCTAssertLessThan(analysis.coveragePercent, 100)
+            let view = QuotaTrendView(window: w, reading: r, now: now)
+            XCTAssertTrue(view.usageDescription(trend, analysis: analysis).hasPrefix("趋势积累中 · 覆盖 "))
+        }
+    }
+
+    func testProvidedZeroUsageRemainsARealTotalWithFullCoverage() throws {
+        var raw = rawTrend()
+        raw["totalUsed"] = 0
+        raw["coverageSeconds"] = 3_600
+        let trend = try XCTUnwrap(QuotaUsageTrend.parse(raw))
+        let w = window(trend: trend), r = reading([w])
+        let analysis = trend.analysis(window: w, reading: r, now: now)
+        XCTAssertEqual(analysis.used, 0)
+        let view = QuotaTrendView(window: w, reading: r, now: now)
+        XCTAssertEqual(view.usageDescription(trend, analysis: analysis), "近1小时已用 0 个百分点 · 覆盖 100%")
+    }
+
     private let now = Date(timeIntervalSince1970: 1_793_145_600)
     private func iso(_ date: Date) -> String { ISO8601DateFormatter().string(from: date) }
     private func rawTrend() -> [String: Any] {

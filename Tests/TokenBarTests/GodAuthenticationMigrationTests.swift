@@ -3,6 +3,46 @@ import XCTest
 @testable import TokenBar
 
 final class GodAuthenticationMigrationTests: XCTestCase {
+    @MainActor
+    func testResetDeletionFailurePreservesConfigurationAndShowsStorageErrorUntilRetry() throws {
+        let fixture = try MigrationFixture()
+        defer { fixture.remove() }
+        let file = fixture.root.appendingPathComponent("god-connection.json")
+        let connection = GodConnection(origin: MigrationFixture.origin, preferredBrowserBundleID: "test.browser",
+                                       migrationSourceIDs: [UUID()])
+        try JSONEncoder().encode(connection).write(to: file)
+        let originalFile = try Data(contentsOf: file), originalToken = fixture.tokenBytes
+        var failDeletion = true
+        var deletionAttempts: [URL] = []
+        let auth = fixture.auth(removeConnectionFile: { url in
+            deletionAttempts.append(url)
+            if failDeletion { throw CocoaError(.fileWriteNoPermission) }
+            try FileManager.default.removeItem(at: url)
+        })
+        var origin = connection.origin
+        var error: String? = "之前的错误"
+
+        GodAccountView.resetConnection(auth, origin: &origin, configurationError: &error)
+
+        XCTAssertEqual(origin, connection.origin)
+        XCTAssertEqual(auth.connection, connection)
+        XCTAssertEqual(try Data(contentsOf: file), originalFile)
+        XCTAssertEqual(fixture.tokenBytes, originalToken)
+        XCTAssertEqual(error, GodError.storage.localizedDescription)
+        XCTAssertEqual(deletionAttempts, [file])
+        XCTAssertTrue(fixture.backend.records.isEmpty)
+
+        failDeletion = false
+        GodAccountView.resetConnection(auth, origin: &origin, configurationError: &error)
+
+        XCTAssertEqual(origin, GodConnection.defaultOrigin)
+        XCTAssertNil(error)
+        XCTAssertNil(auth.connection)
+        XCTAssertNil(fixture.tokenBytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(deletionAttempts, [file, file])
+    }
+
     func testIssuerPolicyAcceptsOnlyExactCanonicalAndLegacyOrigins() throws {
         for issuer in [GodIssuerPolicy.canonical, GodIssuerPolicy.legacy] {
             var config = MigrationFixture.configuration; config.issuer = issuer
@@ -224,11 +264,12 @@ private final class MigrationFixture {
             user: GodUser(id: Self.userID, label: "Fixture user", quotaAccess: true)))
         MigrationURLProtocol.backend = backend
     }
-    @MainActor func auth() -> GodAuthentication {
+    @MainActor func auth(removeConnectionFile: @escaping (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }) -> GodAuthentication {
         let session = URLSessionConfiguration.ephemeral; session.protocolClasses = [MigrationURLProtocol.self]
         let storage = GodSessionStorage(read: { _ in guard let data = self.tokenBytes else { throw GodError.signedOut }; return data },
             write: { data, _ in if self.failWrites { throw GodError.storage }; self.tokenBytes = data }, delete: { _ in self.tokenBytes = nil })
-        let result = GodAuthentication(directory: root, http: GodHTTP(configuration: session), storage: storage)
+        let result = GodAuthentication(directory: root, http: GodHTTP(configuration: session), storage: storage,
+                                       removeConnectionFile: removeConnectionFile)
         result.openVerificationPage = { _, _ in }
         return result
     }

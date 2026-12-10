@@ -121,6 +121,7 @@ final class GodAuthentication: ObservableObject {
     private let http: GodHTTP
     private let directory: URL
     private let storage: GodSessionStorage
+    private let removeConnectionFile: (URL) throws -> Void
     private var loginTask: Task<Void, Never>?
     private var refreshTask: Task<GodToken, Error>?
     var now: () -> Date = Date.init
@@ -132,8 +133,10 @@ final class GodAuthentication: ObservableObject {
     var openVerificationPage: (URL, String?) -> Void = GodAuthentication.openInWorkspace
     static let keychainService = "wang.robby.tokenbar.god-session"
 
-    init(directory: URL, http: GodHTTP = GodHTTP(), storage: GodSessionStorage = .live) {
+    init(directory: URL, http: GodHTTP = GodHTTP(), storage: GodSessionStorage = .live,
+         removeConnectionFile: @escaping (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }) {
         self.directory = directory; self.http = http; self.storage = storage
+        self.removeConnectionFile = removeConnectionFile
         let file = directory.appendingPathComponent("god-connection.json")
         if let bytes = try? Data(contentsOf: file), bytes.count <= 8192,
            let config = try? JSONDecoder().decode(GodConnection.self, from: bytes), (try? GodHTTP.origin(config.origin)) != nil {
@@ -162,7 +165,7 @@ final class GodAuthentication: ObservableObject {
         guard !isSigningIn, user == nil else { throw GodError.denied }
         let file = directory.appendingPathComponent("god-connection.json")
         if FileManager.default.fileExists(atPath: file.path) {
-            try FileManager.default.removeItem(at: file)
+            try removeConnectionFile(file)
         }
         if let key = keychainAccount { storage.delete(key) }
         connection = nil

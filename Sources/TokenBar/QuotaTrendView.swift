@@ -67,12 +67,13 @@ struct QuotaTrendView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func usageDescription(_ trend: QuotaUsageTrend, analysis: QuotaUsageAnalysis) -> String {
+    func usageDescription(_ trend: QuotaUsageTrend, analysis: QuotaUsageAnalysis) -> String {
         let coverage = number(analysis.coveragePercent, digits: 0)
         if let used = analysis.used {
             return "\(trend.rangeLabel)已用 \(number(used)) 个百分点 · 覆盖 \(coverage)%"
         }
-        return "趋势积累中 · 覆盖 \(coverage)%"
+        let summary = analysis.coveragePercent >= 100 ? "总量未提供" : "趋势积累中"
+        return "\(summary) · 覆盖 \(coverage)%"
     }
 
     private func forecastDescription(_ forecast: QuotaForecast) -> String {
