@@ -94,9 +94,14 @@ enum MenuPresetsSync {
 
     static func decodeMenuSelection(_ choices: [SyncJSON], store: AppStore) throws -> Set<String> {
         guard choices.count <= 1_950, try JSONEncoder().encode(choices).count <= maximumBytes else { throw GodError.invalidResponse }
-        let metrics = choices.compactMap { choice -> Metric? in
-            if let raw = choice["rawID"]?.string { return .raw(raw) }
-            guard let key = choice["accountID"]?.string, let window = choice["windowID"]?.string else { return nil }
+        // Decode the whole batch before the caller replaces or persists local choices.
+        let metrics = try choices.map { choice -> Metric in
+            if let raw = choice["rawID"] {
+                guard let value = raw.string else { throw GodError.invalidResponse }
+                return .raw(value)
+            }
+            guard let key = choice["accountID"]?.string, let window = choice["windowID"]?.string,
+                  choice["kind"] == nil || choice["kind"] == .string("credits") else { throw GodError.invalidResponse }
             let suffix = choice["kind"] == .string("credits") ? "#credits" : "/" + window
             return .reference(Reference(accountKey: key, suffix: suffix))
         }

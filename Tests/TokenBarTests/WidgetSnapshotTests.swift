@@ -335,6 +335,53 @@ final class WidgetSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testProjectionDistinguishesTinyPositiveQuotasFromZeroAndRoundTrips() throws {
+        let fixture = try Fixture(); defer { fixture.remove() }
+        let store = fixture.store(); defer { store.stop() }
+        let config = account("Fixture")
+        store.accounts = [config]
+        let cases: [(percent: Double, amount: Double, percentText: String, amountText: String)] = [
+            (0, 0, "0%", "0"),
+            (-0.0, -0.0, "0%", "0"),
+            (.leastNonzeroMagnitude, .leastNonzeroMagnitude, "<0.1%", "<0.01"),
+            (0.001, 0.0001, "<0.1%", "<0.01"),
+            (0.049, 0.0049, "<0.1%", "<0.01"),
+            (0.099, 0.0099, "<0.1%", "<0.01"),
+            (0.1, 0.01, "0.1%", "0.01"),
+            (12.34, 12.346, "12.3%", "12.35")
+        ]
+        for unit in ["tokens", "requests", "messages", "credits", "USD"] {
+            for item in cases {
+                store.readings[config.id] = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+                    windows: [QuotaWindow(id: "percent", label: "比例", remainingPercent: item.percent),
+                              QuotaWindow(id: "amount", label: "余量", remainingPercent: nil, remaining: item.amount, unit: unit)],
+                    credits: item.amount)
+                let snapshot = try XCTUnwrap(store.widgetSnapshot(at: now))
+                XCTAssertEqual(snapshot.accounts[0].metrics.map(\.value), [item.percentText, item.amountText + " " + unit, item.amountText + " 点"])
+                XCTAssertEqual(snapshot.accounts[0].metrics[0].remainingPercent, item.percent, "Keep the original percentage for urgency and ranking.")
+                try snapshot.validate()
+                try TokenBarWidgetSnapshotStore.write(snapshot, directory: fixture.state)
+                XCTAssertEqual(try TokenBarWidgetSnapshotStore.read(directory: fixture.state), snapshot)
+            }
+        }
+    }
+
+    func testSnapshotValidationAcceptsOnlySupportedPrecisionMarkers() throws {
+        var snapshot = validSnapshot()
+        for value in ["<0.1%", "<0.01 点", "<0.01 tokens", "<0.01 requests", "<0.01 messages", "<0.01 credits", "<0.01 USD"] {
+            snapshot.accounts[0].metrics[0].value = value
+            XCTAssertNoThrow(try snapshot.validate(), value)
+            let decoded = try JSONDecoder().decode(TokenBarWidgetSnapshot.self, from: JSONEncoder().encode(snapshot))
+            XCTAssertEqual(decoded, snapshot)
+            XCTAssertNoThrow(try decoded.validate(), value)
+        }
+        for value in ["<0%", "<0.01%", "<0.1 点", "<1 点", "<0.01", "<0.01 张", "<0.01 secret", "<<0.1%", "<0.1%\n"] {
+            snapshot.accounts[0].metrics[0].value = value
+            XCTAssertThrowsError(try snapshot.validate(), value)
+        }
+    }
+
+    @MainActor
     func testUnicodeProviderAndUnsafeOptionalPlanDoNotBreakWholeSnapshot() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

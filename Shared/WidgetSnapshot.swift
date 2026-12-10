@@ -331,7 +331,7 @@ public extension TokenBarWidgetSnapshot {
                 guard metric.id.range(of: "\\A[a-z0-9-]{1,64}\\z", options: .regularExpression) != nil,
                       Self.safeText(metric.label, maximum: 80), metric.value.count <= 64,
                       metric.resetsAt.map(Self.validDate) ?? true,
-                      metric.value.range(of: "\\A(?:∞|不限量|—|[0-9]+(?:\\.[0-9]+)?(?:%| (?:tokens|requests|messages|credits|USD|张|点))?)\\z", options: .regularExpression) != nil,
+                      metric.value.range(of: "\\A(?:∞|不限量|—|<0\\.1%|<0\\.01 (?:tokens|requests|messages|credits|USD|点)|[0-9]+(?:\\.[0-9]+)?(?:%| (?:tokens|requests|messages|credits|USD|张|点))?)\\z", options: .regularExpression) != nil,
                       metric.remainingPercent.map({ $0.isFinite && (0...100).contains($0) }) ?? true else { throw TokenBarWidgetSnapshotError.invalidSnapshot }
             }
         }
