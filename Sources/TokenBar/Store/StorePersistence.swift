@@ -5,6 +5,7 @@ import TokenBarWidgetShared
 @MainActor
 final class StorePersistence {
     unowned let store: AppStore
+    private var accountsFileMissing = false
     init(store: AppStore) { self.store = store }
 
     func load() {
@@ -27,8 +28,9 @@ final class StorePersistence {
         let accountsFile = PersistenceFile<RecoverableAccounts>(name: "accounts.json", validate: {
             guard $0.values.count <= 1_000, Set($0.values.map(\.id)).count == $0.values.count else { throw ProviderError.invalidData }
         })
+        accountsFileMissing = false
         switch store.persistence.load(accountsFile) {
-        case .missing: store.accounts = []; store.clearIssue(.accountsUnreadable)
+        case .missing: accountsFileMissing = true; store.accounts = []; store.clearIssue(.accountsUnreadable)
         case .loaded(let value):
             store.accounts = value.values
             if value.hadInvalidEntries {
@@ -160,6 +162,7 @@ final class StorePersistence {
                 }
                 try store.persistence.save(sources.filter { !CloudQuotaSource.stableIDs.contains($0.id) } + retained, name: name)
             } else { try store.persistence.save(value, name: name, maximumBytes: name == ResetCalendarHistory.fileName ? ResetCalendarHistory.maximumStoredBytes : 2_097_152) }
+            if name == "accounts.json" { accountsFileMissing = false }
             if name == "accounts.json", let configs = value as? [AccountConfig] {
                 let signatures = Dictionary(configs.map { ($0.id, AccountEmail.sourceSignature($0)) }, uniquingKeysWith: { first, _ in first })
                 store.readingCache = store.readingCache.filter { signatures[$0.key] == $0.value.sourceSignature }
@@ -180,6 +183,8 @@ final class StorePersistence {
     func persistReadings() -> Bool {
         guard !store.isDemo else { return true }
         guard !store.accountsReadFailed, !store.readingCacheMigrationBlocked else { return false }
+        // A missing configuration is not an explicit deletion of its cached readings.
+        guard !accountsFileMissing else { return true }
         guard store.hasReadingCache || !store.readingCache.isEmpty else { return true }
         let signatures = Dictionary(store.accounts.map { ($0.id, AccountEmail.sourceSignature($0)) }, uniquingKeysWith: { first, _ in first })
         store.readingCache = store.readingCache.filter { signatures[$0.key] == $0.value.sourceSignature }
