@@ -374,7 +374,7 @@ final class ResetCalendarTests: XCTestCase {
             showFiveHour: false, identity: { $0.name }).events.count, 1)
     }
 
-    func testCurrentCycleUsesRememberedStartOnlyWhenCurrentReadingOmitsIt() {
+    func testCurrentCycleUsesRememberedStartOnlyWhenCurrentReadingOmitsIt() throws {
         let first = account(), reset = now.addingTimeInterval(3_600)
         let original = reading([QuotaWindow(id: "custom", label: "自定义周期", remainingPercent: 42,
             resetsAt: reset, startsAt: reset.addingTimeInterval(-18_000))])
@@ -382,8 +382,13 @@ final class ResetCalendarTests: XCTestCase {
         history.incorporate(account: first, previous: nil, next: original, at: now)
         var current = original
         current.windows[0].startsAt = nil
+        current.checkedAt = now.addingTimeInterval(60); current.lastSuccessAt = current.checkedAt
+        history.incorporate(account: first, previous: original, next: current, at: current.checkedAt)
+        history = try JSONDecoder().decode(ResetCalendarHistory.self, from: JSONEncoder().encode(history))
+        XCTAssertEqual(history.accounts[first.id]?.pending.count, 1)
+        XCTAssertEqual(history.accounts[first.id]?.pending.first?.startsAt, original.windows[0].startsAt)
         let result = ResetCalendarModel(accounts: [first], readings: [first.id: current], history: history,
-            now: now, showFiveHour: false, identity: { $0.name })
+            now: current.checkedAt, showFiveHour: false, identity: { $0.name })
         XCTAssertTrue(result.events.isEmpty, "The current copy must not shadow its known five-hour cycle in history.")
         current.windows[0].startsAt = reset.addingTimeInterval(-604_800)
         let declaredLonger = ResetCalendarModel(accounts: [first], readings: [first.id: current], history: history,
@@ -394,6 +399,31 @@ final class ResetCalendarTests: XCTestCase {
         let changedCycle = ResetCalendarModel(accounts: [first], readings: [first.id: current], history: history,
             now: now, showFiveHour: false, identity: { $0.name })
         XCTAssertEqual(changedCycle.events.count, 1, "A different reset instant must not borrow another cycle's declaration.")
+    }
+
+    func testElapsedPreviousReadingWithoutStartPreservesPendingCycleBeforeArchiving() throws {
+        for offset: TimeInterval in [0, 1] {
+            let first = account(), reset = now.addingTimeInterval(3_600)
+            let original = reading([QuotaWindow(id: "custom", label: "自定义周期", remainingPercent: 42,
+                resetsAt: reset, startsAt: reset.addingTimeInterval(-18_000))])
+            var history = ResetCalendarHistory()
+            history.incorporate(account: first, previous: nil, next: original, at: now)
+            var previous = original
+            previous.windows[0].startsAt = nil
+            previous.checkedAt = now.addingTimeInterval(60); previous.lastSuccessAt = previous.checkedAt
+            let after = reset.addingTimeInterval(offset)
+            let failed = AccountReading(status: .unavailable, checkedAt: after)
+            history.incorporate(account: first, previous: previous, next: failed, at: after)
+            let restored = try JSONDecoder().decode(ResetCalendarHistory.self, from: JSONEncoder().encode(history))
+            XCTAssertTrue(restored.accounts[first.id]?.pending.isEmpty == true)
+            XCTAssertEqual(restored.accounts[first.id]?.archived.count, 1)
+            XCTAssertEqual(restored.accounts[first.id]?.archived.first?.startsAt, original.windows[0].startsAt)
+            let all = ResetCalendarModel(accounts: [first], readings: [:], history: restored, now: after, identity: { $0.name })
+            XCTAssertEqual(all.events.count, 1)
+            XCTAssertTrue(all.events.allSatisfy(\.fiveHour))
+            XCTAssertTrue(ResetCalendarModel(accounts: [first], readings: [:], history: restored, now: after,
+                showFiveHour: false, identity: { $0.name }).events.isEmpty)
+        }
     }
 
     @MainActor

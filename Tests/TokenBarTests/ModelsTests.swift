@@ -170,6 +170,27 @@ final class ModelsTests: XCTestCase {
         XCTAssertNil(window.alert(at: now, resetHours: 6, resetMinimumPercent: 40))
     }
 
+    func testResetAlertIncludesEveryAllowedThresholdEvenWithoutSlowPacing() {
+        for hours in NoticePreferences.resetHourOptions {
+            for percent in stride(from: 10, through: 80, by: 10) {
+                let reset = now.addingTimeInterval(Double(hours) * 3600)
+                let window = QuotaWindow(id: "weekly", label: "每周", remainingPercent: Double(percent),
+                    resetsAt: reset, startsAt: reset.addingTimeInterval(-7 * 86400))
+                XCTAssertEqual(window.alert(at: now, resetHours: hours, resetMinimumPercent: percent), "即将重置",
+                    "Include exact boundaries: \(hours) hours, \(percent) percent.")
+            }
+        }
+        var window = QuotaWindow(id: "weekly", label: "每周", remainingPercent: 10,
+            resetsAt: now.addingTimeInterval(3600), startsAt: now.addingTimeInterval(-601_200))
+        window.remainingPercent = 9.999
+        XCTAssertNil(window.alert(at: now, resetHours: 1, resetMinimumPercent: 10))
+        window.remainingPercent = 10
+        window.resetsAt = now.addingTimeInterval(3601)
+        XCTAssertNil(window.alert(at: now, resetHours: 1, resetMinimumPercent: 10))
+        window.resetsAt = now
+        XCTAssertNil(window.alert(at: now, resetHours: 1, resetMinimumPercent: 10))
+    }
+
     func testDefaultResetAlertKeepsTwentyFourHoursAndTwentyPercent() {
         var window = QuotaWindow(id: "weekly", label: "每周", remainingPercent: 20,
             resetsAt: now.addingTimeInterval(86400), startsAt: now.addingTimeInterval(-30 * 86400))

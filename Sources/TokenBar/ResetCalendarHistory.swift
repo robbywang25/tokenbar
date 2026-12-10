@@ -177,14 +177,15 @@ struct ResetCalendarHistory: Codable, Equatable {
     private func absorb(_ reading: AccountReading, now: Date, into state: inout AccountHistory, replaceUnreportedFuture: Bool) {
         var seen = Set<QuotaResetRecord.WindowKey>()
         for window in reading.visibleWindows {
-            guard let record = QuotaResetRecord(window: window) else { continue }
+            guard var record = QuotaResetRecord(window: window) else { continue }
             seen.insert(record.windowKey)
             if record.resetsAt <= now {
+                record.startsAt = record.startsAt ?? state.pending.first(where: { $0.dedupeKey == record.dedupeKey })?.startsAt
                 upsert(&state.archived, record)
                 state.pending.removeAll { $0.windowKey == record.windowKey }
             } else {
                 // The old future date did not arrive. Do not archive it.
-                state.pending.removeAll { $0.windowKey == record.windowKey }
+                state.pending.removeAll { $0.windowKey == record.windowKey && $0.dedupeKey != record.dedupeKey }
                 upsert(&state.pending, record)
             }
         }

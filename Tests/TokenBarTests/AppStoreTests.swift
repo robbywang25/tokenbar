@@ -165,7 +165,7 @@ final class AppStoreTests: XCTestCase {
     }
 
     @MainActor
-    func testExpiryNoticesRequireFreshAuthenticatedNearResetSlowPaceWithSubstantialRemaining() throws {
+    func testExpiryNoticesRequireFreshAuthenticatedMatureLongCycleWithSubstantialRemaining() throws {
         let fixture = try StoreFixture()
         defer { fixture.remove() }
         var noticePreferences = NoticePreferences(); noticePreferences.quietEnd = noticePreferences.quietStart
@@ -182,11 +182,11 @@ final class AppStoreTests: XCTestCase {
         var little = reading; little.windows[0].remainingPercent = 19; variants.append(little)
         var unknown = reading; unknown.windows[0].remainingPercent = nil; variants.append(unknown)
         var distant = reading; distant.windows[0].resetsAt = now.addingTimeInterval(172_800); variants.append(distant)
-        var normalPace = reading
-        normalPace.windows[0].remainingPercent = 50
-        normalPace.windows[0].startsAt = now.addingTimeInterval(-86_400)
-        normalPace.windows[0].resetsAt = now.addingTimeInterval(82_800)
-        variants.append(normalPace)
+        var shortCycle = reading; shortCycle.windows[0].startsAt = now.addingTimeInterval(-14_400); variants.append(shortCycle)
+        var earlyCycle = reading
+        earlyCycle.windows[0].startsAt = now
+        earlyCycle.windows[0].resetsAt = now.addingTimeInterval(86_400)
+        variants.append(earlyCycle)
         for variant in variants {
             store.readings[account.id] = variant
             XCTAssertNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
@@ -199,6 +199,12 @@ final class AppStoreTests: XCTestCase {
         XCTAssertNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
         store.isRefreshing = false
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("notice-receipts.json").path))
+        // Explicit near-reset thresholds also apply when consumption follows the cycle pace.
+        var normalPace = reading
+        normalPace.windows[0].remainingPercent = 50
+        normalPace.windows[0].startsAt = now.addingTimeInterval(-86_400)
+        normalPace.windows[0].resetsAt = now.addingTimeInterval(82_800)
+        store.readings[account.id] = normalPace
         XCTAssertNotNil(store.storeInsights.nextNotice(at: now, only: .useBeforeReset)?.expiry)
     }
 

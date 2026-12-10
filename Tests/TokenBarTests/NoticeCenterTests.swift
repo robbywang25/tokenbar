@@ -203,6 +203,22 @@ final class NoticeCenterTests: XCTestCase {
         }
     }
 
+    func testMinimumResetThresholdDeliversAtExactlyTenPercentAndDeduplicates() throws {
+        try fixture { root, defaults in
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            var r = reading(account, percent: 9.999)
+            let center = center(root, defaults)
+            var prefs = center.preferences
+            prefs.quietStart = 0; prefs.quietEnd = 0; prefs.resetHours = 1; prefs.resetMinimumPercent = 10
+            center.updatePreferences(prefs)
+            XCTAssertNil(take(center, account: account, reading: r))
+            r.windows[0].remainingPercent = 10
+            XCTAssertEqual(take(center, account: account, reading: r)?.kind, .useBeforeReset)
+            XCTAssertEqual(center.receipts.count, 1)
+            XCTAssertNil(take(self.center(root, defaults), account: account, reading: r))
+        }
+    }
+
     func testResetLeadTimeUsesElapsedHoursAcrossTimeZonesAndDaylightSaving() throws {
         let instant = ISO8601DateFormatter().date(from: "2026-03-08T09:30:00Z")!
         // Los Angeles skips from 01:59 to 03:00 during this absolute one-hour interval.

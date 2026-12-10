@@ -125,9 +125,11 @@ struct QuotaWindow: Codable, Identifiable, Equatable {
     func alert(at now: Date, resetHours: Int = 24, resetMinimumPercent: Int = 20) -> String? {
         guard isVisibleInUI, let start = startsAt, let reset = resetsAt, reset > now, let percent = remainingPercent else { return nil }
         let duration = reset.timeIntervalSince(start), elapsed = now.timeIntervalSince(start)
-        guard duration >= 86400, elapsed >= min(86400, duration / 4), elapsed >= 0,
-              100 - percent < elapsed / duration * 100 - 10 else { return nil }
-        return reset.timeIntervalSince(now) <= Double(resetHours) * 3600 && percent >= Double(resetMinimumPercent) ? "即将重置" : "使用偏慢"
+        guard duration >= 86400, elapsed >= min(86400, duration / 4), elapsed >= 0 else { return nil }
+        if reset.timeIntervalSince(now) <= Double(resetHours) * 3600 && percent >= Double(resetMinimumPercent) {
+            return "即将重置"
+        }
+        return 100 - percent < elapsed / duration * 100 - 10 ? "使用偏慢" : nil
     }
 }
 
