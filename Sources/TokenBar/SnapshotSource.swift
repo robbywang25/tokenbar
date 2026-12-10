@@ -108,7 +108,8 @@ struct ServerTokenCatalog: Equatable, Sendable {
     static func integer(_ value: Any?) -> Int? {
         guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
               n.doubleValue.isFinite, n.doubleValue.rounded() == n.doubleValue else { return nil }
-        return n.intValue
+        // Checked bridging preserves integer boundaries and rejects overflow.
+        return n as? Int
     }
 
 }

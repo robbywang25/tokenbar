@@ -12,7 +12,7 @@ struct UsageMetricsView: View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(reading.usageMetrics ?? []) { metric in
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(metric.displayText(reading: reading, at: now))
+                    Text(metric.label + " 已用 " + presentation.value(metric.displayValue))
                         .foregroundStyle(fresh ? .primary : .secondary)
                         .help(observation ?? metric.label)
                     if expanded {

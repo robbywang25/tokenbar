@@ -334,6 +334,69 @@ final class SnapshotDiscoveryTests: XCTestCase {
         XCTAssertNotNil(restored.errorMessage)
     }
 
+    func testCatalogIntegersRequireExactIntRepresentation() throws {
+        let cases: [(String, Int?)] = [
+            (String(Int.min), Int.min), (String(Int.max), Int.max),
+            ("9223372036854775808", nil), ("-9223372036854775809", nil),
+            ("18446744073709551615", nil), ("1e30", nil), ("-1e30", nil),
+            ("1.5", nil), ("2.0", 2), ("42", 42), ("true", nil), ("\"42\"", nil)
+        ]
+        for (literal, expected) in cases {
+            let values = try XCTUnwrap(JSONSerialization.jsonObject(with: Data("[\(literal)]".utf8)) as? [Any])
+            XCTAssertEqual(ServerTokenCatalog.integer(values[0]), expected, literal)
+        }
+        XCTAssertNil(ServerTokenCatalog.integer(NSNumber(value: Double.infinity)))
+        XCTAssertNil(ServerTokenCatalog.integer(NSNumber(value: Double.nan)))
+    }
+
+    func testCatalogVersionRejectsUnrepresentableIntegers() throws {
+        for literal in [String(Int.max), "1", "9223372036854775808", "-9223372036854775809",
+                        "18446744073709551615", "1e30", "-1e30", String(Int.min), "1.5"] {
+            let data = Data("""
+                {"accounts": [], "catalog": {"schemaVersion": 1, "catalogVersion": \(literal), "entries": []}}
+                """.utf8)
+            let parsed = try SnapshotCatalog.parse(data, source: "fixture", at: Date())
+            if let expected = Int(literal), expected >= 1 {
+                XCTAssertEqual(parsed.serverCatalog?.catalogVersion, expected, literal)
+            } else {
+                XCTAssertNil(parsed.serverCatalog, literal)
+            }
+        }
+    }
+
+    func testOptionalAccountNumbersRejectOverflowAndKeepBaseLabel() throws {
+        let now = Date()
+        let account = try JSONSerialization.data(withJSONObject: row("custom-number", service: "Custom Agent", at: now))
+        let accountJSON = try XCTUnwrap(String(data: account, encoding: .utf8))
+        let cases: [(String, Int?)] = [
+            (String(Int.max), Int.max), (String(Int.min), Int.min), ("42", 42), ("2.0", 2),
+            ("9223372036854775808", nil), ("-9223372036854775809", nil),
+            ("18446744073709551615", nil), ("1e30", nil), ("-1e30", nil), ("1.5", nil)
+        ]
+        for (literal, expected) in cases {
+            // Exercise both optional-number paths through actual JSON decoding.
+            for inCatalog in [false, true] {
+                let numberedRow = String(accountJSON.dropLast()) + ",\"accountNumber\":\(literal)}"
+                let entries = inCatalog ? """
+                    [{"id":"custom-number","providerKey":"other","provider":"Custom Agent","product":"custom",
+                    "label":"Custom Agent","serviceLabel":"Custom Agent","category":"coding",
+                    "unsubscribed":false,"defaultVisible":true,"widgetPriority":"normal",
+                    "widgetEligible":true,"calendarEligible":true,"accountNumber":\(literal)}]
+                    """ : "[]"
+                let data = Data("""
+                    {"accounts":[\(inCatalog ? accountJSON : numberedRow)],
+                    "catalog":{"schemaVersion":1,"catalogVersion":1,"entries":\(entries)}}
+                    """.utf8)
+                let parsed = try SnapshotCatalog.parse(data, source: "fixture", at: now)
+                let label = expected.flatMap { $0 >= 1 ? "Custom Agent \($0)" : nil } ?? "Custom Agent"
+                XCTAssertEqual(parsed.entries.first?.serviceLabel, label, "\(literal), catalog: \(inCatalog)")
+                if inCatalog {
+                    XCTAssertEqual(parsed.serverCatalog?.entries.first?.accountNumber, expected, literal)
+                }
+            }
+        }
+    }
+
     func testCatalogMetadataAndAdditiveAccountFieldsDecodeSafely() throws {
         let now = Date()
         var antigravityRow = row("antigravity", service: "Antigravity", at: now)
