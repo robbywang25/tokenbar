@@ -62,6 +62,44 @@ final class OfficialUsagePageTests: XCTestCase {
         }
     }
 
+    func testUnknownSnapshotProductDoesNotFallBackToProviderLabel() throws {
+        for (provider, product) in [("Google", "vertex-ai"), ("OpenAI", "openai-api")] {
+            let document: [String: Any] = ["accounts": [[
+                "id": "synthetic", "status": "unsupported", "provider": provider, "product": product
+            ]]]
+            let catalog = try SnapshotCatalog.parse(object: document, source: "synthetic", at: Date())
+            let entry = try XCTUnwrap(catalog.entries.first)
+            XCTAssertEqual(entry.serviceLabel, provider)
+            XCTAssertEqual(entry.reading.product, product)
+            XCTAssertNil(OfficialUsagePage.destination(
+                for: snapshot(service: entry.serviceLabel, source: entry.id), reading: entry.reading), product)
+        }
+    }
+
+    func testUnknownProductDoesNotFallBackToSourceIDOrNativeProvider() {
+        let native = AccountConfig(provider: .codex, name: "Synthetic", method: .localFile,
+            location: "", serviceLabel: "Custom")
+        for account in [snapshot(source: "god:codex-2"), native] {
+            XCTAssertNil(OfficialUsagePage.destination(for: account, reading: reading("openai-api")))
+        }
+    }
+
+    func testEmptyProductKeepsLegacyFallbacks() {
+        let native = AccountConfig(provider: .codex, name: "Synthetic", method: .localFile,
+            location: "", serviceLabel: "Custom")
+        for account in [snapshot(source: "god:codex-2"), snapshot(service: "OpenAI"), native] {
+            XCTAssertEqual(OfficialUsagePage.destination(for: account, reading: reading(""))?.url.absoluteString,
+                "https://chatgpt.com/codex/settings/usage")
+        }
+    }
+
+    func testAntigravityCLIAliasesKeepOverrideForUnknownProduct() {
+        for service in ["Antigravity CLI", "AG CLI 2"] {
+            XCTAssertEqual(OfficialUsagePage.destination(for: snapshot(service: service), reading: reading("unknown-product"))?.url.absoluteString,
+                "https://antigravity.google/docs/cli/commands/usage/")
+        }
+    }
+
     private func snapshot(service: String? = nil, source: String = "synthetic") -> AccountConfig {
         AccountConfig(provider: .snapshot, name: "Synthetic account", method: .snapshotFile, location: "",
             sourceAccountID: source, serviceLabel: service)

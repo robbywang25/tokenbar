@@ -39,8 +39,9 @@ struct OfficialUsagePage {
         if ["antigravitycli", "agcli"].contains(service) {
             return pages.first { $0.products.contains("antigravity") }
         }
-        if let product = reading?.product?.lowercased(),
-           let page = pages.first(where: { $0.products.contains(product) }) { return page }
+        if let product = reading?.product?.lowercased(), !product.isEmpty {
+            return pages.first { $0.products.contains(product) }
+        }
         let sourceID = account.orderingSourceID.lowercased()
         if let page = pages.first(where: { page in
             page.products.contains { sourceID == $0 || sourceID.range(of: "^" + NSRegularExpression.escapedPattern(for: $0) + "-[0-9]{1,3}$", options: .regularExpression) != nil }
