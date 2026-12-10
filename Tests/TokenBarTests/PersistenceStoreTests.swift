@@ -187,6 +187,42 @@ final class PersistenceStoreTests: XCTestCase {
         XCTAssertTrue(operations.events.isEmpty)
     }
 
+    func testDirectorySyncFailureAllowsRestoringPreviouslyCachedValue() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let operations = RecordingFileOperations()
+        let store = PersistenceStore(directory: directory, fileOperations: operations)
+        let original = Record(count: 1)
+        let replacement = Record(count: 2)
+        let url = directory.appendingPathComponent(file.name)
+        XCTAssertTrue(try store.save(original, to: file))
+        let originalBytes = try Data(contentsOf: url)
+
+        operations.failure = .directorySync
+        operations.events.removeAll()
+        XCTAssertThrowsError(try store.save(replacement, to: file))
+        XCTAssertEqual(operations.events, [.fileSync, .rename, .directorySync])
+        XCTAssertEqual(try JSONDecoder().decode(Record.self, from: Data(contentsOf: url)), replacement)
+        XCTAssertEqual(store.writeCounts[file.name], 1)
+        XCTAssertEqual(store.writeBytes[file.name], originalBytes.count)
+
+        // Do not load first: retain the original value in the encoding cache.
+        operations.failure = nil
+        operations.events.removeAll()
+        XCTAssertTrue(try store.save(original, to: file))
+        XCTAssertEqual(operations.events, [.fileSync, .rename, .directorySync])
+        XCTAssertEqual(try Data(contentsOf: url), originalBytes)
+        XCTAssertEqual(store.writeCounts[file.name], 2)
+        XCTAssertEqual(store.writeBytes[file.name], originalBytes.count * 2)
+        guard case let .loaded(restored) = PersistenceStore(directory: directory).load(file) else {
+            return XCTFail("A new store must read the restored original")
+        }
+        XCTAssertEqual(restored, original)
+        operations.events.removeAll()
+        XCTAssertFalse(try store.save(original, to: file))
+        XCTAssertTrue(operations.events.isEmpty)
+    }
+
     func testRenameFailureAfterFileSyncPreservesOriginalAndAllowsRetry() throws {
         let directory = directory()
         defer { try? FileManager.default.removeItem(at: directory) }

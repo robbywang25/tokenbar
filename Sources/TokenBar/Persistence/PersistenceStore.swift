@@ -40,8 +40,31 @@ protocol PersistenceFileOperations {
 }
 
 struct LocalPersistenceFileOperations: PersistenceFileOperations {
+    private let fullSynchronize: (Int32) -> Int32
+    private let synchronizeDescriptor: (Int32) -> Int32
+
+    init(fullSynchronize: @escaping (Int32) -> Int32 = { fcntl($0, F_FULLFSYNC) },
+         synchronizeDescriptor: @escaping (Int32) -> Int32 = { fsync($0) }) {
+        self.fullSynchronize = fullSynchronize
+        self.synchronizeDescriptor = synchronizeDescriptor
+    }
+
     func synchronize(_ descriptor: Int32) throws {
-        while fsync(descriptor) != 0 {
+        // fsync alone may leave data in the device's volatile write cache on macOS.
+        while fullSynchronize(descriptor) != 0 {
+            switch errno {
+            case EINTR: continue
+            case ENOTSUP, EINVAL, ENOTTY:
+                // Some filesystems/descriptors do not support the stronger flush.
+                try synchronizeWithFsync(descriptor)
+                return
+            default: throw PersistenceError.unavailable
+            }
+        }
+    }
+
+    private func synchronizeWithFsync(_ descriptor: Int32) throws {
+        while synchronizeDescriptor(descriptor) != 0 {
             if errno == EINTR { continue }
             throw PersistenceError.unavailable
         }
