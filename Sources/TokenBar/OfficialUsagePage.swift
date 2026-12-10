@@ -44,7 +44,7 @@ struct OfficialUsagePage {
         }
         let sourceID = account.orderingSourceID.lowercased()
         if let page = pages.first(where: { page in
-            page.products.contains { sourceID == $0 || sourceID.range(of: "^" + NSRegularExpression.escapedPattern(for: $0) + "-[0-9]{1,3}$", options: .regularExpression) != nil }
+            page.products.contains { sourceID == $0 || sourceID.range(of: "^" + NSRegularExpression.escapedPattern(for: $0) + "-[0-9]+$", options: .regularExpression) != nil }
         }) { return page }
         if let page = pages.first(where: { $0.aliases.contains(service) }) { return page }
         guard account.provider != .snapshot else { return nil }
