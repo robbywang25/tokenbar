@@ -33,7 +33,7 @@ struct TokenBarWidgetView: View {
             Text("TokenBar").font(.system(size: 12, weight: .semibold, design: .rounded))
             Spacer(minLength: 0)
             Text("—").font(.system(size: 28, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
-            Text("打开 TokenBar\n接入账号")
+            Text("打开 TokenBar\n查看账号状态")
                 .font(.system(size: 12, weight: .medium)).lineSpacing(2)
             Spacer(minLength: 0)
         }
