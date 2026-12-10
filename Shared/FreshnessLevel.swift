@@ -48,6 +48,10 @@ public enum FreshnessLevel: String, Codable, Equatable, Sendable {
     }
 
     public static func observationTime(_ observedAt: Date, at now: Date, calendar: Calendar = .current) -> String {
+        // Some Foundation versions return plausible components for instants far outside any calendar's range,
+        // so bound the instant itself (same year-10000 ceiling as reset calendar history).
+        let seconds = observedAt.timeIntervalSince1970
+        guard seconds.isFinite, seconds > 0, seconds < 253_402_300_800 else { return "时间未知" }
         let parts = calendar.dateComponents([.month, .day, .hour, .minute], from: observedAt)
         guard let month = parts.month, month > 0,
               let day = parts.day, day > 0,
