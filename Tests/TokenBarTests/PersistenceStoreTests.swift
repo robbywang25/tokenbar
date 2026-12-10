@@ -99,6 +99,114 @@ final class PersistenceStoreTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [file.name])
     }
 
+    func testAtomicWriteSynchronizesFileBeforeRenameAndDirectoryAfterward() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let operations = RecordingFileOperations()
+        let store = PersistenceStore(directory: directory, fileOperations: operations)
+        let value = Record(count: 4)
+        let url = directory.appendingPathComponent(file.name)
+        operations.beforeOperation = { operation in
+            switch operation {
+            case .fileSync:
+                XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+                let temporary = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: directory.path).first)
+                let written = try JSONDecoder().decode(Record.self, from: Data(contentsOf: directory.appendingPathComponent(temporary)))
+                XCTAssertEqual(written, value)
+            case .directorySync:
+                XCTAssertEqual(try JSONDecoder().decode(Record.self, from: Data(contentsOf: url)), value)
+            case .rename: break
+            }
+        }
+        XCTAssertTrue(try store.save(value, to: file))
+        XCTAssertEqual(operations.events, [.fileSync, .rename, .directorySync])
+        XCTAssertEqual(store.writeCounts[file.name], 1)
+        XCTAssertEqual(store.writeBytes[file.name], try Data(contentsOf: url).count)
+        operations.events.removeAll()
+        XCTAssertFalse(try store.save(value, to: file))
+        XCTAssertTrue(operations.events.isEmpty, "Unchanged durable bytes must skip sync I/O")
+        let restored = PersistenceStore(directory: directory, fileOperations: operations)
+        guard case .loaded = restored.load(file) else { return XCTFail("Expected saved record") }
+        XCTAssertFalse(try restored.save(value, to: file))
+        XCTAssertTrue(operations.events.isEmpty)
+    }
+
+    func testFileSyncFailurePreservesOriginalAndCleansTemporaryFileBeforeRetry() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let operations = RecordingFileOperations()
+        let store = PersistenceStore(directory: directory, fileOperations: operations)
+        try store.save(Record(count: 1), to: file)
+        let url = directory.appendingPathComponent(file.name)
+        let original = try Data(contentsOf: url)
+        let bytes = store.writeBytes[file.name]
+        operations.events.removeAll()
+        operations.failure = .fileSync
+        XCTAssertThrowsError(try store.save(Record(count: 2), to: file)) { error in
+            guard case PersistenceError.unavailable = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        XCTAssertEqual(operations.events, [.fileSync])
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [file.name])
+        XCTAssertEqual(store.writeCounts[file.name], 1)
+        XCTAssertEqual(store.writeBytes[file.name], bytes)
+        operations.failure = nil
+        operations.events.removeAll()
+        XCTAssertTrue(try store.save(Record(count: 2), to: file))
+        XCTAssertEqual(operations.events, [.fileSync, .rename, .directorySync])
+        XCTAssertEqual(store.writeCounts[file.name], 2)
+        XCTAssertEqual(try JSONDecoder().decode(Record.self, from: Data(contentsOf: url)), Record(count: 2))
+    }
+
+    func testDirectorySyncFailureIsNotCountedAndIdenticalBytesRetryAfterLoad() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let operations = RecordingFileOperations()
+        let store = PersistenceStore(directory: directory, fileOperations: operations)
+        operations.failure = .directorySync
+        let value = Record(count: 9)
+        for _ in 0..<2 {
+            operations.events.removeAll()
+            XCTAssertThrowsError(try store.save(value, to: file)) { error in
+                guard case PersistenceError.unavailable = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+            XCTAssertEqual(operations.events, [.fileSync, .rename, .directorySync])
+            XCTAssertNil(store.writeCounts[file.name])
+            XCTAssertNil(store.writeBytes[file.name])
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [file.name])
+            guard case let .loaded(actual) = store.load(file) else { return XCTFail("Rename has already installed the file") }
+            XCTAssertEqual(actual, value)
+        }
+        operations.failure = nil
+        operations.events.removeAll()
+        XCTAssertTrue(try store.save(value, to: file))
+        XCTAssertEqual(operations.events, [.fileSync, .rename, .directorySync])
+        XCTAssertEqual(store.writeCounts[file.name], 1)
+        operations.events.removeAll()
+        XCTAssertFalse(try store.save(value, to: file))
+        XCTAssertTrue(operations.events.isEmpty)
+    }
+
+    func testRenameFailureAfterFileSyncPreservesOriginalAndAllowsRetry() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let operations = RecordingFileOperations()
+        let store = PersistenceStore(directory: directory, fileOperations: operations)
+        try store.save(Record(count: 1), to: file)
+        let original = try Data(contentsOf: directory.appendingPathComponent(file.name))
+        operations.events.removeAll()
+        operations.failure = .rename
+        XCTAssertThrowsError(try store.save(Record(count: 2), to: file))
+        XCTAssertEqual(operations.events, [.fileSync, .rename])
+        XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent(file.name)), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [file.name])
+        XCTAssertEqual(store.writeCounts[file.name], 1)
+        operations.failure = nil
+        operations.events.removeAll()
+        XCTAssertTrue(try store.save(Record(count: 2), to: file))
+        XCTAssertEqual(operations.events, [.fileSync, .rename, .directorySync])
+    }
+
     func testReadAndWriteSizeCapsPreserveOriginal() throws {
         let directory = directory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -185,5 +293,31 @@ final class PersistenceStoreTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: "trendRange.v1"), "hour")
         preferences.removeObject(forKey: "trendRange.v1")
         XCTAssertNil(preferences.object(forKey: "trendRange.v1"))
+    }
+}
+
+private final class RecordingFileOperations: PersistenceFileOperations {
+    enum Operation { case fileSync, rename, directorySync }
+    var events: [Operation] = []
+    var failure: Operation?
+    var beforeOperation: ((Operation) throws -> Void)?
+    private let local = LocalPersistenceFileOperations()
+
+    private func record(_ operation: Operation) throws {
+        events.append(operation)
+        try beforeOperation?(operation)
+        if failure == operation { throw PersistenceError.unavailable }
+    }
+
+    func synchronize(_ descriptor: Int32) throws {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw PersistenceError.unavailable }
+        try record((info.st_mode & S_IFMT) == S_IFDIR ? .directorySync : .fileSync)
+        try local.synchronize(descriptor)
+    }
+
+    func rename(_ temporary: String, to name: String, in directoryFD: Int32) throws {
+        try record(.rename)
+        try local.rename(temporary, to: name, in: directoryFD)
     }
 }
