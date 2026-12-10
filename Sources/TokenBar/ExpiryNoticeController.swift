@@ -1,6 +1,20 @@
 import AppKit
 import SwiftUI
 
+enum ExpiryNoticeLayout {
+    static func width(in visibleFrame: NSRect) -> CGFloat {
+        max(0, min(318, visibleFrame.width - 24))
+    }
+
+    static func frame(below anchor: NSRect, in visibleFrame: NSRect, measuredHeight: CGFloat) -> NSRect {
+        // Measure at the final width and keep every wrapped line, even above 148pt.
+        let size = NSSize(width: width(in: visibleFrame), height: max(72, ceil(measuredHeight)))
+        let margin = min(12, visibleFrame.width / 2)
+        let x = min(max(anchor.midX - size.width / 2, visibleFrame.minX + margin), visibleFrame.maxX - size.width - margin)
+        return NSRect(x: x, y: anchor.minY - size.height - 6, width: size.width, height: size.height)
+    }
+}
+
 /// A short, non-activating callout anchored to the status item, never Notification Center.
 /// Clicking the callout opens TokenBar instead of clicking through; clicking × dismisses it.
 @MainActor
@@ -44,15 +58,11 @@ final class ExpiryNoticeController {
 
     private func show(_ content: AnyView, below anchor: NSRect, on screen: NSScreen) {
         dismissImmediately()
-        let host = NSHostingView(rootView: content)
-        let width: CGFloat = 318
-        host.frame = NSRect(x: 0, y: 0, width: width, height: 92)
+        let width = ExpiryNoticeLayout.width(in: screen.visibleFrame)
+        let host = Self.makeHost(content, width: width)
         let measured = host.fittingSize
-        let size = NSSize(width: width, height: max(72, min(148, ceil(measured.height))))
-        host.frame = NSRect(origin: .zero, size: size)
-        let margin: CGFloat = 12
-        let x = min(max(anchor.midX - size.width / 2, screen.visibleFrame.minX + margin), screen.visibleFrame.maxX - size.width - margin)
-        let target = NSRect(x: x, y: anchor.minY - size.height - 6, width: size.width, height: size.height)
+        let target = ExpiryNoticeLayout.frame(below: anchor, in: screen.visibleFrame, measuredHeight: measured.height)
+        host.frame = NSRect(origin: .zero, size: target.size)
         let panel = NSPanel(contentRect: target.offsetBy(dx: 0, dy: 8), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .statusBar
         panel.isFloatingPanel = true
@@ -80,6 +90,12 @@ final class ExpiryNoticeController {
                 panel.animator().alphaValue = 0
             } completionHandler: { panel.orderOut(nil) }
         }
+    }
+
+    static func makeHost(_ content: AnyView, width: CGFloat) -> NSHostingView<AnyView> {
+        let host = NSHostingView(rootView: AnyView(content.frame(width: width)))
+        host.frame = NSRect(x: 0, y: 0, width: width, height: 92)
+        return host
     }
 
     func dismissImmediately() {
@@ -116,13 +132,13 @@ private struct NoticeBannerSurface<Content: View>: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
-        .frame(width: 318, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(0.08)))
     }
 }
 
-private struct ExpiryNoticeView: View {
+struct ExpiryNoticeView: View {
     let notice: ExpiryNotice
     var onOpen: () -> Void = {}
     var onDismiss: () -> Void = {}
