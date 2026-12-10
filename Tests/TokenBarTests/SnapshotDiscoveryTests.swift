@@ -216,6 +216,79 @@ final class SnapshotDiscoveryTests: XCTestCase {
     }
 
     @MainActor
+    func testDisconnectBatchSavesAccountsOnceAndCleansOnlyItsAccounts() async throws {
+        let f = try Fixture(), other = try Fixture(); defer { f.remove(); other.remove() }
+        try f.write((0..<40).map { row("slot-\($0)") })
+        try other.write([row("slot-0", email: "other@example.test")])
+        let store = f.store(); defer { store.stop() }
+        try await store.accountRegistry.connectSnapshotSource(f.connection)
+        try await store.accountRegistry.connectSnapshotSource(other.connection)
+        let retained = try XCTUnwrap(store.accounts.first { $0.snapshotSourceID == other.connection.id })
+        let removed = store.accounts.filter { $0.snapshotSourceID == f.connection.id }
+        XCTAssertEqual(removed.count, 40)
+        for metric in store.menuBarPresenter.availableMenuMetrics {
+            store.menuBarPresenter.setMenuMetric(metric, enabled: true)
+        }
+        let retainedReading = store.readingCache[retained.id]
+        let retainedHistory = store.resetCalendarHistory.accounts[retained.id]
+        XCTAssertNotNil(retainedReading)
+        XCTAssertNotNil(retainedHistory)
+        XCTAssertEqual(store.resetCalendarHistory.accounts.count, 41)
+        let writes = store.persistence.writeCounts
+        var publications = 0
+        store.onWidgetSnapshotChange = { _ in publications += 1 }
+
+        store.accountRegistry.disconnectSnapshotSource(f.connection.id)
+
+        XCTAssertEqual(store.persistence.writeCounts["accounts.json", default: 0] - writes["accounts.json", default: 0], 1)
+        XCTAssertEqual(store.persistence.writeCounts["reading-cache.json", default: 0] - writes["reading-cache.json", default: 0], 1)
+        XCTAssertEqual(store.persistence.writeCounts[ResetCalendarHistory.fileName, default: 0] - writes[ResetCalendarHistory.fileName, default: 0], 1)
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(store.accounts, [retained])
+        XCTAssertEqual(store.snapshotSources.map(\.id), [other.connection.id])
+        XCTAssertEqual(Set(store.readingCache.keys), [retained.id])
+        XCTAssertEqual(store.readingCache[retained.id], retainedReading)
+        XCTAssertEqual(Set(store.resetCalendarHistory.accounts.keys), [retained.id])
+        XCTAssertEqual(store.resetCalendarHistory.accounts[retained.id], retainedHistory)
+        XCTAssertEqual(Set(store.rememberedMenuMetrics.map(\.accountID)), [retained.id])
+        XCTAssertEqual(Set(store.menuBarPresenter.availableMenuMetrics.filter {
+            store.menuBarPresenter.menuMetricSelected($0)
+        }.map(\.accountID)), [retained.id])
+        XCTAssertEqual(store.widgetSnapshot()?.accounts.map(\.id), [retained.id])
+        let restored = f.store(); defer { restored.stop() }
+        XCTAssertEqual(restored.accounts, [retained])
+        XCTAssertEqual(Set(restored.readingCache.keys), [retained.id])
+        XCTAssertEqual(Set(restored.resetCalendarHistory.accounts.keys), [retained.id])
+        XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testDisconnectAccountSaveFailureKeepsAccountsAndCachesButStopsSource() async throws {
+        let f = try Fixture(); defer { f.remove() }
+        try f.write([row("one"), row("two")])
+        let store = f.store(); defer { store.stop() }
+        try await store.accountRegistry.connectSnapshotSource(f.connection)
+        let accounts = store.accounts, cache = store.readingCache, history = store.resetCalendarHistory
+        let writes = store.persistence.writeCounts["accounts.json", default: 0]
+        // Quarantine only the account file, leaving source persistence writable.
+        store.persistence.markUnreadable(name: "accounts.json")
+
+        store.accountRegistry.disconnectSnapshotSource(f.connection.id)
+
+        XCTAssertTrue(store.snapshotSources.isEmpty)
+        XCTAssertEqual(store.accounts, accounts)
+        XCTAssertEqual(store.readingCache, cache)
+        XCTAssertEqual(store.resetCalendarHistory, history)
+        XCTAssertEqual(store.persistence.writeCounts["accounts.json", default: 0], writes)
+        XCTAssertTrue(store.issues.contains { $0.key == .accountsWriteFailed })
+        XCTAssertFalse(store.issues.contains { $0.key == .snapshotSourcesWriteFailed })
+        let restored = f.store(); defer { restored.stop() }
+        XCTAssertTrue(restored.snapshotSources.isEmpty)
+        XCTAssertEqual(restored.accounts, accounts)
+        XCTAssertNil(restored.accountRegistry.remove(accounts[0]), "Allow manual cleanup after a fresh launch")
+    }
+
+    @MainActor
     func testOneHTTPSReadPerSourceUsesSourceCredentialForEveryChildAndSurvivesRestart() async throws {
         let f = try Fixture(); defer { f.remove(); DiscoveryURLProtocol.handler = nil }
         let data = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "collectedAt": Date().timeIntervalSince1970,
@@ -503,6 +576,84 @@ final class SnapshotDiscoveryTests: XCTestCase {
         let fullCost = median(full, iterations: 3)
         XCTAssertLessThan(fullCost, singleCost * 30,
             "1000 entries vs one entry: \(fullCost / singleCost)x; account lookups must be indexed")
+    }
+
+    @MainActor
+    func testRepeatedLargeCloudCatalogImportPreservesIdentityReadingsAndPersistence() throws {
+        let f = try Fixture(); defer { f.remove() }
+        let store = f.store(), source = SnapshotSource(connection: f.connection)
+        store.snapshotSources = [source]
+        let now = Date()
+        let rows = (0..<400).map { row("slot-\($0)", service: "Fixture", email: "fixture-\($0)@example.test", at: now) }
+        var catalog = try SnapshotCatalog.parse(object: ["schemaVersion": 1, "accounts": rows], source: "fixture", at: now)
+        try store.storeCloudSync.importCloudCatalog(catalog, sourceID: source.id)
+        XCTAssertEqual(store.accounts.count, 400)
+        let originals = store.accounts
+        store.accounts[1].enabled = false
+        let disabledReading = store.readings[originals[1].id]
+        let missingReading = store.readings[originals[2].id]
+        catalog.entries[0].serviceLabel = "Updated"
+        catalog.entries[0].displayOrder = .init(providerKey: "other", providerWeight: 900, accountWeight: 7)
+        catalog.entries[0].reading.windows[0].remaining = 25
+        catalog.entries[1].reading.windows[0].remaining = 1
+        catalog.entries.remove(at: 2)
+        // Exercise the non-idempotent path, including reading lookup after reconciliation.
+        try store.storeCloudSync.importCloudCatalog(catalog, sourceID: source.id)
+        XCTAssertEqual(store.accounts.map(\.id), originals.map(\.id))
+        XCTAssertEqual(store.accounts.map(\.name), originals.map(\.name))
+        XCTAssertEqual(store.accounts[0].serviceLabel, "Updated")
+        XCTAssertEqual(store.accounts[0].displayOrder, catalog.entries[0].displayOrder)
+        XCTAssertEqual(store.readings[originals[0].id], catalog.entries[0].reading)
+        XCTAssertFalse(store.accounts[1].enabled)
+        XCTAssertEqual(store.readings[originals[1].id], disabledReading)
+        XCTAssertEqual(store.readings[originals[2].id], missingReading)
+        let accounts = store.accounts, cache = store.readingCache, revision = store.revision
+        let writes = store.persistence.writeCounts
+        for _ in 0..<3 { try store.storeCloudSync.importCloudCatalog(catalog, sourceID: source.id) }
+        XCTAssertEqual(store.accounts, accounts)
+        XCTAssertEqual(store.readingCache, cache)
+        XCTAssertEqual(store.revision, revision)
+        XCTAssertEqual(store.persistence.writeCounts, writes)
+        let restored = f.store()
+        XCTAssertEqual(restored.accounts, accounts)
+        XCTAssertEqual(restored.readings, store.readings)
+    }
+
+    @MainActor
+    func testRepeatedCloudImportLookupScalingPerformance() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TOKENBAR_PERF"] == "1", "Opt-in performance regression")
+        let f = try Fixture(); defer { f.remove() }
+        let store = f.store(), source = SnapshotSource(connection: f.connection)
+        store.snapshotSources = [source]
+        store.accounts = (0..<1000).map { index in
+            var account = source.connection
+            account.id = UUID(); account.sourceAccountID = "slot-\(index)"
+            account.snapshotSourceID = source.id; account.serviceLabel = "Fixture"
+            return account
+        }
+        let reading = AccountReading(status: .connected, checkedAt: Date())
+        store.readings = Dictionary(uniqueKeysWithValues: store.accounts.map { ($0.id, reading) })
+        let entries = store.accounts.map {
+            SnapshotCatalog.Entry(id: $0.sourceAccountID, serviceLabel: "Fixture", reading: reading)
+        }
+        // Demo mode skips disk persistence to measure only unchanged-import lookup work.
+        // Both catalogs retain the same 1000 owned accounts, including missing rows.
+        store.isDemo = true
+        let single = SnapshotCatalog(entries: [entries.last!]), full = SnapshotCatalog(entries: entries)
+        let revision = store.revision
+        func median(_ catalog: SnapshotCatalog) throws -> Double {
+            try store.storeCloudSync.importCloudCatalog(catalog, sourceID: source.id)
+            return try (0..<5).map { _ in
+                let start = DispatchTime.now().uptimeNanoseconds
+                for _ in 0..<5 { try store.storeCloudSync.importCloudCatalog(catalog, sourceID: source.id) }
+                return Double(DispatchTime.now().uptimeNanoseconds - start) / 5
+            }.sorted()[2]
+        }
+        let singleCost = try median(single), fullCost = try median(full)
+        print("PERF cloud_import_single=\(singleCost)ns cloud_import_1000=\(fullCost)ns ratio=\(fullCost / singleCost)")
+        XCTAssertLessThan(fullCost, singleCost * 8, "Unchanged imports must index catalog IDs instead of scanning for every owned account")
+        XCTAssertEqual(store.revision, revision)
+        XCTAssertEqual(store.accounts.count, 1000)
     }
 
     private func row(_ id: String, service: String? = nil, email: String = "fixture@example.test", at now: Date = Date()) -> [String: Any] {

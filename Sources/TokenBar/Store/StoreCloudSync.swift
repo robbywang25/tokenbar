@@ -156,9 +156,11 @@ final class StoreCloudSync {
         let existing = Set(owned.map(\.sourceAccountID))
         let added = catalog.entries.filter { source.discoversAccounts && $0.shouldDiscover && !source.excludedAccountIDs.contains($0.id) }.map(\.id)
         let removed = owned.contains { source.excludedAccountIDs.contains($0.sourceAccountID) }
+        // Parsed catalogs have unique IDs; share the lookup across both import paths.
+        let entriesByID = Dictionary(catalog.entries.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         if !removed, Set(added).isSubset(of: existing), owned.allSatisfy({ account in
             guard account.enabled else { return true }
-            return catalog.entries.first(where: { $0.id == account.sourceAccountID }).map {
+            return entriesByID[account.sourceAccountID].map {
                 store.readingCache[account.id]?.reading == $0.reading && account.serviceLabel == $0.serviceLabel && account.displayOrder == $0.displayOrder
             } ?? true
         }) {
@@ -167,9 +169,8 @@ final class StoreCloudSync {
         }
         store.revision += 1
         guard store.accountRegistry.reconcileSnapshotAccounts([sourceID: catalog]) else { throw PersistenceError.unavailable }
-        let entries = Dictionary(catalog.entries.map { ($0.id, $0.reading) }, uniquingKeysWith: { _, last in last })
         for account in store.accounts where account.snapshotSourceID == sourceID && account.enabled {
-            if let reading = entries[account.sourceAccountID] {
+            if let reading = entriesByID[account.sourceAccountID]?.reading {
                 store.storePersistence.recordResetHistory(account: account, previous: store.readingCache[account.id]?.reading, next: reading)
                 store.setReading(reading, for: account)
             }

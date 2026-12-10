@@ -159,6 +159,103 @@ final class QuotaInsightsTests: XCTestCase {
         print("PERF insight_events_100x16=\(smallDuration)s insight_events_1000x16=\(largeDuration)s ratio=\(ratio)")
         XCTAssertLessThan(ratio, 25, "Ten times as many candidates must stay well below quadratic growth")
     }
+    func testDisabledAndStaleAccountsRetainOnlyTheirMatchingPreviousObservations() throws {
+        var accounts = (0..<7).map { index in
+            AccountConfig(id: UUID(uuidString: String(format: "AAAAAAAA-AAAA-AAAA-AAAA-%012d", index))!,
+                          provider: .snapshot, name: "Fixture \(index)", method: .snapshotFile, location: "/fixture.json")
+        }
+        let readings = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, reading(80, at: now)) })
+        var state = QuotaInsightState()
+        state.update(accounts: accounts, readings: readings, preferences: QuotaInsightPreferences(), now: now)
+        let original = state.previous
+        let windowKey = QuotaWindowSemantics(readings[accounts[0].id]!.windows[0])!.selectionKey
+        let originalIdentities = state.identities
+        accounts[0].enabled = false
+        accounts[1].enabled = false
+        var stale = readings
+        // The source epoch changes for one stale account; its old quota observation must go away.
+        stale[accounts[4].id]?.resetHistoryIdentity = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        stale.removeValue(forKey: accounts[5].id)
+        let prefix = accounts[0].id.uuidString
+        let retainedUnusualKeys = [prefix + "/", prefix + "/nested/window"]
+        let observation = try XCTUnwrap(original[prefix + "/" + windowKey])
+        for key in retainedUnusualKeys { state.previous[key] = observation }
+        let rejectedKeys = [prefix.lowercased() + "/weekly", prefix, prefix + "x/weekly",
+                            "/" + prefix + "/weekly", UUID().uuidString + "/weekly", "malformed"]
+        for key in rejectedKeys { state.previous[key] = observation }
+        // A matching prefix alone cannot retain a stale observation belonging to another identity.
+        let mismatchedKey = accounts[2].id.uuidString + "/other-identity"
+        state.previous[mismatchedKey] = observation
+        let removed = accounts.removeLast() // A removed account must not retain its observations.
+        state.update(accounts: accounts, readings: stale, preferences: QuotaInsightPreferences(), now: now.addingTimeInterval(300))
+        for account in accounts.prefix(4) {
+            let key = account.id.uuidString + "/" + windowKey
+            XCTAssertEqual(state.previous[key], original[key])
+            XCTAssertEqual(state.identities[account.id], originalIdentities[account.id])
+        }
+        for key in retainedUnusualKeys { XCTAssertEqual(state.previous[key], observation) }
+        for key in rejectedKeys { XCTAssertNil(state.previous[key]) }
+        XCTAssertNil(state.previous[mismatchedKey])
+        XCTAssertFalse(state.previous.keys.contains { $0.hasPrefix(removed.id.uuidString + "/") })
+        XCTAssertNil(state.previous[accounts[4].id.uuidString + "/" + windowKey])
+        XCTAssertNil(state.previous[accounts[5].id.uuidString + "/auth"])
+        XCTAssertNil(state.previous[accounts[5].id.uuidString + "/" + windowKey])
+        XCTAssertTrue(state.events.isEmpty)
+        try state.validate()
+    }
+
+    func testStaleObservationRetentionKeepsPreviousTraversalOrderAtCapacity() throws {
+        var disabled = account
+        disabled.enabled = false
+        let active = AccountConfig(provider: .snapshot, name: "Active", method: .snapshotFile, location: "/active.json")
+        let value = reading(80, at: now)
+        var state = QuotaInsightState()
+        state.update(accounts: [active], readings: [active.id: value], preferences: QuotaInsightPreferences(), now: now)
+        let observation = try XCTUnwrap(state.previous[active.id.uuidString + "/auth"])
+        state.previous = Dictionary(uniqueKeysWithValues: (0..<2046).map { (disabled.id.uuidString + "/window-\($0)", observation) })
+        let activePrefix = active.id.uuidString + "/"
+        state.previous[activePrefix + "first"] = observation
+        state.previous[activePrefix + "second"] = observation
+        let retainedKey = try XCTUnwrap(state.previous.first { $0.key.hasPrefix(activePrefix) }?.key)
+        state.update(accounts: [disabled, active], readings: [active.id: value], preferences: QuotaInsightPreferences(), now: now.addingTimeInterval(300))
+        XCTAssertEqual(state.previous.count, 2048)
+        XCTAssertEqual(state.previous[activePrefix + "auth"], observation)
+        XCTAssertEqual(state.previous[retainedKey], observation)
+        XCTAssertEqual(state.previous.keys.filter { $0.hasPrefix(activePrefix) }.count, 2)
+        try state.validate()
+    }
+
+    func testPreviousObservationUpdateScalingPerformance() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TOKENBAR_PERF"] == "1", "Opt-in performance regression")
+        let preferences = QuotaInsightPreferences()
+        func medianDuration(count: Int, disabled: Bool) -> Double {
+            var accounts = (0..<count).map { index in
+                AccountConfig(provider: .snapshot, name: "Fixture \(index)", method: .snapshotFile, location: "/fixture.json")
+            }
+            let readings = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, reading(80, at: now)) })
+            var seed = QuotaInsightState()
+            seed.update(accounts: accounts, readings: readings, preferences: preferences, now: now)
+            if disabled { for index in accounts.indices { accounts[index].enabled = false } }
+            var durations: [Double] = []
+            for _ in 0..<3 {
+                var state = seed
+                let start = ProcessInfo.processInfo.systemUptime
+                state.update(accounts: accounts, readings: readings, preferences: preferences, now: now.addingTimeInterval(300))
+                durations.append(ProcessInfo.processInfo.systemUptime - start)
+                XCTAssertEqual(state.previous.count, 2 * count)
+                XCTAssertTrue(state.events.isEmpty)
+            }
+            return durations.sorted()[1]
+        }
+        for disabled in [true, false] {
+            let small = medianDuration(count: 100, disabled: disabled)
+            let large = medianDuration(count: 1000, disabled: disabled)
+            let ratio = large / small
+            print("PERF previous_observations_disabled=\(disabled) accounts_100=\(small)s accounts_1000=\(large)s ratio=\(ratio)")
+            XCTAssertLessThan(ratio, 25, "Ten times as many accounts and observations must stay well below quadratic growth")
+        }
+    }
+
     func testResetRequiresAnElapsedPreviousDeadlineAndNewSourceObservation() {
         var state = QuotaInsightState(); let preferences = QuotaInsightPreferences()
         state.update(accounts: [account], readings: [account.id: reading(50, at: now, reset: now.addingTimeInterval(60))], preferences: preferences, now: now)
