@@ -177,14 +177,15 @@ struct ResetCalendarHistory: Codable, Equatable {
     private func absorb(_ reading: AccountReading, now: Date, into state: inout AccountHistory, replaceUnreportedFuture: Bool) {
         var seen = Set<QuotaResetRecord.WindowKey>()
         for window in reading.visibleWindows {
-            guard let record = QuotaResetRecord(window: window) else { continue }
+            guard var record = QuotaResetRecord(window: window) else { continue }
             seen.insert(record.windowKey)
             if record.resetsAt <= now {
+                record.startsAt = record.startsAt ?? state.pending.first(where: { $0.dedupeKey == record.dedupeKey })?.startsAt
                 upsert(&state.archived, record)
                 state.pending.removeAll { $0.windowKey == record.windowKey }
             } else {
                 // The old future date did not arrive. Do not archive it.
-                state.pending.removeAll { $0.windowKey == record.windowKey }
+                state.pending.removeAll { $0.windowKey == record.windowKey && $0.dedupeKey != record.dedupeKey }
                 upsert(&state.pending, record)
             }
         }
@@ -199,13 +200,22 @@ struct ResetCalendarHistory: Codable, Equatable {
     }
 
     private func upsert(_ records: inout [QuotaResetRecord], _ record: QuotaResetRecord) {
-        if let index = records.firstIndex(where: { $0.dedupeKey == record.dedupeKey }) { records[index] = record }
+        if let index = records.firstIndex(where: { $0.dedupeKey == record.dedupeKey }) {
+            var replacement = record
+            // Older sources omit cycle starts; a label update must not erase a known cycle.
+            replacement.startsAt = record.startsAt ?? records[index].startsAt
+            records[index] = replacement
+        }
         else { records.append(record) }
     }
 
     private static func normalized(_ records: [QuotaResetRecord]) -> [QuotaResetRecord] {
         var byKey: [QuotaResetRecord.DedupeKey: QuotaResetRecord] = [:]
-        for record in records where QuotaResetRecord.isStorable(record) { byKey[record.dedupeKey] = record }
+        for record in records where QuotaResetRecord.isStorable(record) {
+            var replacement = record
+            replacement.startsAt = record.startsAt ?? byKey[record.dedupeKey]?.startsAt
+            byKey[record.dedupeKey] = replacement
+        }
         return byKey.values.sorted {
             if $0.resetsAt != $1.resetsAt { return $0.resetsAt < $1.resetsAt }
             if $0.id != $1.id { return $0.id < $1.id }

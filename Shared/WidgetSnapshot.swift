@@ -61,15 +61,24 @@ public struct TokenBarWidgetSnapshot: Codable, Equatable, Sendable {
     }
 
     public func rankedAccounts(at now: Date) -> [TokenBarWidgetAccount] {
-        accounts.enumerated().filter { $0.element.isEligibleForWidget }.sorted { first, second in
-            let leftTier = first.element.rankingTier(at: now), rightTier = second.element.rankingTier(at: now)
-            if leftTier != rightTier { return leftTier < rightTier }
-            let left = first.element.rankingUrgency(at: now), right = second.element.rankingUrgency(at: now)
+        rankedAccounts(at: now, tier: { $0.rankingTier(at: $1) }, urgency: { $0.rankingUrgency(at: $1) })
+    }
+
+    // Keep score evaluation local to each ranking operation.
+    func rankedAccounts(at now: Date,
+                        tier: (TokenBarWidgetAccount, Date) -> Int,
+                        urgency: (TokenBarWidgetAccount, Date) -> QuotaUrgencyAssessment?) -> [TokenBarWidgetAccount] {
+        accounts.enumerated().filter { $0.element.isEligibleForWidget }.map { entry in
+            (offset: entry.offset, account: entry.element,
+             tier: tier(entry.element, now), urgency: urgency(entry.element, now))
+        }.sorted { first, second in
+            if first.tier != second.tier { return first.tier < second.tier }
+            let left = first.urgency, right = second.urgency
             if (left?.level.rank ?? -1) != (right?.level.rank ?? -1) { return (left?.level.rank ?? -1) > (right?.level.rank ?? -1) }
             if (left?.requiredDailyPercent ?? 0) != (right?.requiredDailyPercent ?? 0) { return (left?.requiredDailyPercent ?? 0) > (right?.requiredDailyPercent ?? 0) }
             if let left, let right, left.resetsAt != right.resetsAt { return left.resetsAt < right.resetsAt }
             return first.offset < second.offset
-        }.map(\.element)
+        }.map(\.account)
     }
 
     /// Multi-account overviews keep widget priority tiers (`pinned -> normal -> low`)

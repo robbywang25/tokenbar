@@ -250,6 +250,8 @@ final class RefreshScheduler {
             if scheduled, account.snapshotSourceID == nil, !pollIsDue(account, key: refreshSourceKey(account), at: startedAt) { return false }
             return backoff.shouldRefresh(refreshSourceKey(account), at: startedAt, bypassBackoff: bypassBackoff)
         }
+        let configsByID = RefreshResultLookup(configs, key: \.id)
+        let catalogEntriesBySource = catalogs.mapValues { RefreshResultLookup($0.entries, key: \.id) }
         await withTaskGroup(of: (UUID, AccountReading, ProviderError?).self) { group in
             for config in configs where config.snapshotSourceID == nil {
                 lastPolled[refreshSourceKey(config)] = startedAt
@@ -274,14 +276,14 @@ final class RefreshScheduler {
                 guard store.revision == currentRevision, store.profileGeneration == generation else { group.cancelAll(); continue }
                 results[id] = reading
                 fetchErrors[id] = error
-                if let config = configs.first(where: { $0.id == id }) {
+                if let config = configsByID[id] {
                     recordHealth(reading, account: config, error: error)
                 }
             }
             guard store.revision == currentRevision, store.profileGeneration == generation else { return }
             for config in configs {
                 guard let sourceID = config.snapshotSourceID else { continue }
-                if let entry = catalogs[sourceID]?.entries.first(where: { $0.id == config.sourceAccountID }) {
+                if let entry = catalogEntriesBySource[sourceID]?[config.sourceAccountID] {
                     results[config.id] = entry.reading
                 } else {
                     let error = sourceErrors[sourceID] ?? .unavailable
@@ -291,6 +293,8 @@ final class RefreshScheduler {
                         detail: catalogs[sourceID] == nil ? error.message : "来源暂未返回此账号，等待下次同步。")
                 }
             }
+            let accountPositions = RefreshResultLookup(store.accounts.enumerated(), key: { $0.element.id })
+            let enabledIDs = Set(store.accounts.lazy.filter(\.enabled).map(\.id))
             let baseline = store.readings
             var orderChanged = false
             store.now = Date()
@@ -299,7 +303,7 @@ final class RefreshScheduler {
                 .compactMap { store.readingCache[$0.id]?.reading?.identityKey })
             for config in configs {
                 let id = config.id
-                guard store.revision == currentRevision, var reading = results[id], store.accounts.contains(where: { $0.id == id && $0.enabled }) else { continue }
+                guard store.revision == currentRevision, var reading = results[id], enabledIDs.contains(id) else { continue }
                 // The second task group can suspend after catalog discovery;
                 // preserve any quarantine applied while other accounts load.
                 if let sourceID = config.snapshotSourceID, !sourceReadIsAuthorized(sourceID) { continue }
@@ -324,7 +328,7 @@ final class RefreshScheduler {
                 store.storePersistence.recordResetHistory(account: config, previous: baseline[id], next: reading)
                 store.setReading(reading, for: config)
                 if config.provider == .snapshot, let order = reading.displayOrder,
-                   let index = store.accounts.firstIndex(where: { $0.id == id }), store.accounts[index].displayOrder != order {
+                   let index = accountPositions[id]?.offset, store.accounts[index].displayOrder != order {
                     store.accounts[index].displayOrder = order
                     orderChanged = true
                 }
@@ -433,4 +437,15 @@ final class RefreshScheduler {
         poll = timer
     }
 
+}
+
+// Retain the first match if an unexpected duplicate key reaches result application.
+struct RefreshResultLookup<Key: Hashable, Value> {
+    private let valuesByKey: [Key: Value]
+
+    init<Values: Sequence>(_ values: Values, key: (Value) -> Key) where Values.Element == Value {
+        valuesByKey = Dictionary(values.map { (key($0), $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    subscript(key: Key) -> Value? { valuesByKey[key] }
 }

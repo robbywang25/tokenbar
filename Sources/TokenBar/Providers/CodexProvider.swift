@@ -31,7 +31,7 @@ struct CodexProvider: QuotaProvider {
            await client.codexCardDetails.shouldFetch(cardKey, available: available, at: client.now()),
            let details = try? await client.get("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", headers: headers(auth, token: token)),
            let detailObject = try? ProviderClient.object(details),
-           let count = ProviderClient.nonnegativeInteger(detailObject["available_count"]),
+           let count = ProviderClient.resetCardCount(detailObject["available_count"]),
            let cards = detailObject["credits"] as? [[String: Any]] {
             reading.resetCardsAvailable = count
             reading.resetCards = ProviderClient.cards(cards)

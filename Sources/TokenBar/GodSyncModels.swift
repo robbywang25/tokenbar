@@ -38,7 +38,7 @@ enum SyncJSON: Codable, Equatable, Sendable {
     }
 }
 
-struct GodSyncDocument: Codable, Equatable {
+struct GodSyncDocument: Codable, Equatable, Sendable {
     var schemaVersion = 1
     var revision = 0
     var updatedAt: String?
@@ -56,7 +56,7 @@ struct GodSyncPatch: Codable { var baseRevision: Int; var operations: [GodSyncOp
 
 /// Persisted queue of only locally changed records. A 409 rebases this queue
 /// onto the latest revision, never uploading an entire stale device snapshot.
-struct GodSyncJournal: Codable, Equatable {
+struct GodSyncJournal: Codable, Equatable, Sendable {
     var remote = GodSyncDocument()
     var baseline: [String: SyncJSON] = [:]
     var pending: [String: SyncJSON] = [:]

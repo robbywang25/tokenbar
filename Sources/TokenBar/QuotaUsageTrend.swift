@@ -160,26 +160,64 @@ struct QuotaUsageTrend: Codable, Equatable {
         var result = QuotaUsageAnalysis(status: stale ? "stale" : status, points: balancePoints,
             used: coverageSeconds > 0 ? totalUsed : nil,
             coveragePercent: min(100, coverageSeconds / to.timeIntervalSince(from) * 100), forecast: nil, pace: pace)
-        guard !stale, status == "ready", coverageSeconds >= 600,
-              let observed = observedAt, observed <= now.addingTimeInterval(ObservationClock.futureTolerance),
-              let success = reading.lastSuccessAt, abs(success.timeIntervalSince(observed)) <= 1,
-              let last = balancePoints.last, abs(last.at.timeIntervalSince(observed)) <= 1,
-              let remaining = window.remainingPercent, remaining > 0, abs(remaining - last.remaining) <= 0.01,
-              window.startsAt.map({ $0 <= now }) ?? true,
-              window.resetsAt.map({ $0 > now }) ?? true else { return result }
-        var segment: [QuotaBalancePoint] = []
-        for point in balancePoints where point.at >= now.addingTimeInterval(-1_800) {
-            if let previous = segment.last, !point.connect || point.at.timeIntervalSince(previous.at) > 180 || point.remaining > previous.remaining { segment = [] }
-            segment.append(point)
-        }
-        guard segment.count >= 5, let first = segment.first, let end = segment.last,
-              end.at.timeIntervalSince(first.at) >= 600, first.remaining - end.remaining >= 0.5 else { return result }
-        let rate = (first.remaining - end.remaining) / end.at.timeIntervalSince(first.at) * 3_600
-        let runsOut = observed.addingTimeInterval(remaining / rate * 3_600)
-        let minutes = runsOut.timeIntervalSince(now) / 60
-        guard minutes.isFinite, minutes > 0, minutes <= 7 * 24 * 60 else { return result }
-        result.forecast = QuotaForecast(minutesLeft: minutes, burnPerHour: rate, beforeReset: window.resetsAt.map { runsOut < $0 })
+        if !stale { result.forecast = preparedForecast(window: window, reading: reading)?.forecast(at: now) }
         return result
+    }
+
+    /// Prepare the final uninterrupted descent once. Clock ticks only binary-search
+    /// its first in-window point; the expanded and collapsed views share all gates.
+    func preparedForecast(window: QuotaWindow, reading: AccountReading) -> PreparedQuotaForecast? {
+        guard [.connected, .stale].contains(reading.status), status == "ready", coverageSeconds >= 600,
+              window.isVisibleInUI, !window.unlimited, window.unit == "percent",
+              let observed = observedAt, let success = reading.lastSuccessAt,
+              abs(success.timeIntervalSince(observed)) <= 1,
+              let last = balancePoints.last, abs(last.at.timeIntervalSince(observed)) <= 1,
+              let remaining = window.remainingPercent, remaining > 0,
+              abs(remaining - last.remaining) <= 0.01 else { return nil }
+        var start = 0
+        var latest = to
+        for index in balancePoints.indices {
+            let point = balancePoints[index]
+            latest = max(latest, point.at)
+            if index > 0 {
+                let previous = balancePoints[index - 1]
+                if !point.connect || point.at.timeIntervalSince(previous.at) > 180 || point.remaining > previous.remaining {
+                    start = index
+                }
+            }
+        }
+        return PreparedQuotaForecast(points: Array(balancePoints[start...]), observedAt: observed,
+            remaining: remaining, resetsAt: window.resetsAt,
+            validFrom: max(max(latest, observed).addingTimeInterval(-ObservationClock.futureTolerance),
+                window.startsAt ?? .distantPast),
+            freshUntil: min(observed, last.at).addingTimeInterval(120))
+    }
+}
+
+struct PreparedQuotaForecast {
+    let points: [QuotaBalancePoint]
+    let observedAt: Date
+    let remaining: Double
+    let resetsAt: Date?
+    let validFrom: Date
+    let freshUntil: Date
+
+    func forecast(at now: Date) -> QuotaForecast? {
+        guard now >= validFrom, now <= freshUntil, resetsAt.map({ $0 > now }) ?? true else { return nil }
+        let cutoff = now.addingTimeInterval(-1_800)
+        var low = 0, high = points.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if points[middle].at < cutoff { low = middle + 1 } else { high = middle }
+        }
+        guard points.count - low >= 5, let end = points.last else { return nil }
+        let first = points[low], span = end.at.timeIntervalSince(first.at)
+        guard span >= 600, first.remaining - end.remaining >= 0.5 else { return nil }
+        let rate = (first.remaining - end.remaining) / span * 3_600
+        let runsOut = observedAt.addingTimeInterval(remaining / rate * 3_600)
+        let minutes = runsOut.timeIntervalSince(now) / 60
+        guard minutes.isFinite, minutes > 0, minutes <= 7 * 24 * 60 else { return nil }
+        return QuotaForecast(minutesLeft: minutes, burnPerHour: rate, beforeReset: resetsAt.map { runsOut < $0 })
     }
 }
 

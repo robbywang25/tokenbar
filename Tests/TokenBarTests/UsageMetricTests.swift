@@ -5,11 +5,11 @@ import XCTest
 final class UsageMetricTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_793_145_600)
     private func stamp(_ offset: TimeInterval = 0) -> String { ISO8601DateFormatter().string(from: now.addingTimeInterval(offset)) }
-    private func metric() -> [String: Any] {
-        ["id": "project-requests", "label": "项目请求", "value": 42, "unit": "requests", "startsAt": stamp(-86400), "endsAt": stamp(), "observedAt": stamp()]
+    private func metric(id: String = "project-requests") -> [String: Any] {
+        ["id": id, "label": "项目请求", "value": 42, "unit": "requests", "startsAt": stamp(-86400), "endsAt": stamp(), "observedAt": stamp()]
     }
-    private func parse(_ metrics: [Any]) throws -> AccountReading {
-        let document: [String: Any] = ["status": "connected", "product": "gemini-api", "checkedAt": stamp(), "lastSuccessAt": stamp(), "sourceCollectedAt": stamp(), "windows": [], "usageMetrics": metrics]
+    private func parse(_ metrics: [Any], windows: [[String: Any]] = []) throws -> AccountReading {
+        let document: [String: Any] = ["status": "connected", "product": "gemini-api", "checkedAt": stamp(), "lastSuccessAt": stamp(), "sourceCollectedAt": stamp(), "windows": windows, "usageMetrics": metrics]
         return try ProviderClient.parseSnapshot(JSONSerialization.data(withJSONObject: document), at: now)
     }
     func testUsageOnlySuccessHasNoInventedQuotaAndStalesByMetricObservation() throws {
@@ -35,5 +35,36 @@ final class UsageMetricTests: XCTestCase {
         XCTAssertThrowsError(try parse([wrong]))
         XCTAssertThrowsError(try parse([metric(), metric()]))
         XCTAssertThrowsError(try parse([]))
+    }
+
+    func testCredentialShapedLabelsAreHiddenWithoutDroppingTheMetric() throws {
+        for label in ["Bearer synthetic-token", "bEaReR synthetic-token", "eyJhbGciOiJIUzI1NiJ9.payload",
+                      "sk-abcdefghijklmnop1234", "SK-ABCDEFGHIJKLMNOP1234", "项目 bearer abc123"] {
+            var unsafe = metric(); unsafe["label"] = label
+            let metrics = try XCTUnwrap(UsageMetric.parse([unsafe, metric(id: "other")], checkedAt: now, lastSuccessAt: now), label)
+            XCTAssertEqual(metrics.map(\.label), [UsageMetric.redactedLabel, "项目请求"], label)
+            XCTAssertEqual(metrics.first?.value, 42, label)
+            let reading = try parse([unsafe])
+            XCTAssertEqual(reading.usageMetrics?.first?.label, UsageMetric.redactedLabel, label)
+            XCTAssertEqual(reading.status, .connected, label)
+        }
+    }
+
+    func testOrdinaryLabelsThatContainCredentialWordsStayVisible() throws {
+        for label in ["Task-1", "Ask-Gemini", "Disk-IO", "Risk-score", "Secret Manager", "KeyJob", "SurveyJob",
+                      "EYJ team", "sk-short", "Bearer"] {
+            var valid = metric(); valid["label"] = label
+            XCTAssertEqual(try parse([valid]).usageMetrics?.first?.label, label, label)
+        }
+    }
+
+    func testLegitimateChineseAndCustomMetricLabelsRemainUnchanged() throws {
+        for label in ["项目请求", "过去 24 小时 · 输入/输出（测试）", "项目：请求数 #1", "API requests (daily)"] {
+            var valid = metric(); valid["label"] = label
+            let reading = try parse([valid])
+            XCTAssertEqual(reading.usageMetrics?.first?.label, label)
+            XCTAssertEqual(reading.usageMetrics?.first?.value, 42)
+            XCTAssertTrue(reading.isFresh(at: now))
+        }
     }
 }

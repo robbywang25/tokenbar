@@ -1,10 +1,73 @@
 import Foundation
 import XCTest
-import TokenBarWidgetShared
+@testable import TokenBarWidgetShared
 @testable import TokenBar
 
 final class WidgetRankingGraceTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_791_763_200)
+
+    func testRankingEvaluatesEachEligibleAccountOncePerCallIncludingSingletons() {
+        let rows = (0..<12).map { account(observed: now, percent: Double($0 + 1) * 5) }
+        var hidden = account(observed: now, percent: 100)
+        hidden.widgetPriority = .hidden
+        var unsubscribed = hidden
+        unsubscribed.id = UUID()
+        unsubscribed.widgetPriority = .normal
+        unsubscribed.unsubscribed = true
+        for input in [rows + [hidden, unsubscribed], [rows[0]], []] {
+            let snapshot = TokenBarWidgetSnapshot(generatedAt: now, accounts: input)
+            for date in [now, now.addingTimeInterval(120), now.addingTimeInterval(3_600)] {
+                var tierCalls: [UUID: Int] = [:], urgencyCalls: [UUID: Int] = [:]
+                let ranked = snapshot.rankedAccounts(at: date, tier: { row, instant in
+                    XCTAssertEqual(instant, date)
+                    tierCalls[row.id, default: 0] += 1
+                    return row.rankingTier(at: instant)
+                }, urgency: { row, instant in
+                    XCTAssertEqual(instant, date)
+                    urgencyCalls[row.id, default: 0] += 1
+                    return row.rankingUrgency(at: instant)
+                })
+                let expectedCalls = Dictionary(uniqueKeysWithValues: input.filter(\.isEligibleForWidget).map { ($0.id, 1) })
+                XCTAssertEqual(tierCalls, expectedCalls)
+                XCTAssertEqual(urgencyCalls, expectedCalls)
+                XCTAssertEqual(ranked, snapshot.rankedAccounts(at: date))
+                XCTAssertEqual(snapshot.accounts, input)
+            }
+        }
+    }
+
+    func testRankingPreservesTierSeverityDailyRateResetAndStableTies() {
+        let urgent = account(observed: now, percent: 80)
+        var tied = urgent
+        tied.id = UUID()
+        var earlier = account(observed: now, percent: 60)
+        earlier.urgencyWindow = QuotaUrgencyWindow(label: "每周", remainingPercent: 60,
+            startsAt: now.addingTimeInterval(-5.5 * 86_400), resetsAt: now.addingTimeInterval(1.5 * 86_400))
+        var earlierTie = earlier
+        earlierTie.id = UUID()
+        var priority = account(observed: now, percent: 75)
+        priority.urgencyWindow = QuotaUrgencyWindow(label: "短周期", remainingPercent: 75,
+            startsAt: now.addingTimeInterval(-8 * 3_600), resetsAt: now.addingTimeInterval(6 * 3_600))
+        let normal = account(observed: now, percent: 5)
+        let zero = account(observed: now, percent: 0)
+        let expired = account(observed: now.addingTimeInterval(-3_600), percent: 100)
+        let unknown = TokenBarWidgetAccount(id: UUID(), email: nil, provider: "Unknown", plan: nil,
+            status: .unavailable, observedAt: nil, freshUntil: nil, metrics: [])
+        var unknownTie = unknown
+        unknownTie.id = UUID()
+        let input = [expired, unknown, priority, unknownTie, normal, urgent, earlierTie, zero, earlier, tied]
+        let snapshot = TokenBarWidgetSnapshot(generatedAt: now, accounts: input)
+        XCTAssertEqual(priority.rankingUrgency(at: now)?.level, .priority)
+        XCTAssertGreaterThan(priority.rankingUrgency(at: now)!.requiredDailyPercent,
+                             urgent.rankingUrgency(at: now)!.requiredDailyPercent)
+        for date in [now, now.addingTimeInterval(120), now.addingTimeInterval(3_599)] {
+            XCTAssertEqual(snapshot.rankedAccounts(at: date).map(\.id),
+                [earlierTie, earlier, urgent, tied, priority, normal, zero, unknown, unknownTie, expired].map(\.id))
+        }
+        XCTAssertEqual(snapshot.rankedAccounts(at: now.addingTimeInterval(3_600)).map(\.id),
+            [unknown, unknownTie, expired, priority, normal, urgent, earlierTie, zero, earlier, tied].map(\.id))
+        XCTAssertEqual(snapshot.accounts, input)
+    }
 
     @MainActor
     func testCursorUsesOnlyCaseInsensitiveAPIWithoutFallingBackToAutoOrChangingColumns() throws {

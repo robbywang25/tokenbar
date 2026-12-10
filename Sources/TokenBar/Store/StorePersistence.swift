@@ -11,6 +11,9 @@ final class StorePersistence {
         defer { store.publishWidgetSnapshot() }
         store.calendarTimeZoneID = store.defaults.string(forKey: "resetCalendarTimeZone.v1") ?? "local"
         store.calendarCodingOnly = store.defaults.bool(forKey: "resetCalendarCodingOnly.v1")
+        store.calendarShowFiveHour = store.defaults.object(forKey: "resetCalendarShowFiveHour.v1") == nil
+            || store.defaults.bool(forKey: "resetCalendarShowFiveHour.v1")
+        store.calendarHideExpired = store.defaults.bool(forKey: "resetCalendarHideExpired.v1")
         let sourcesFile = PersistenceFile<[SnapshotSource]>(name: "snapshot-sources.json", validate: {
             guard $0.count <= 30, Set($0.map(\.id)).count == $0.count else { throw ProviderError.invalidData }
         })

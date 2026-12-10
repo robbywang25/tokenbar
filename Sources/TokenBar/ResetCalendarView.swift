@@ -9,12 +9,16 @@ struct ResetCalendarView: View {
         timeZoneID == "local" ? .autoupdatingCurrent : TimeZone(identifier: timeZoneID) ?? .autoupdatingCurrent
     }
     private var calendar: Calendar { ResetCalendarDates.calendar(timeZone: timeZone) }
-    private var model: ResetCalendarModel { store.calendarModel(codingOnly: store.calendarCodingOnly) }
+    private var model: ResetCalendarModel {
+        store.calendarModel(codingOnly: store.calendarCodingOnly,
+                            showFiveHour: store.calendarShowFiveHour, hideExpired: store.calendarHideExpired)
+    }
 
     var body: some View {
         let model = model
         let monthEvents = model.events(inMonth: selectedDate, calendar: calendar)
-        let eventsByDay = Dictionary(grouping: model.events) { calendar.startOfDay(for: $0.resetsAt) }
+        let days = ResetCalendarDates.monthDays(containing: selectedDate, calendar: calendar)
+        let eventsByDay = model.eventsByDay(inGrid: days, calendar: calendar)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(monthTitle(selectedDate)).font(.headline)
@@ -34,6 +38,11 @@ struct ResetCalendarView: View {
                     set: { store.setCalendarCodingOnly($0) }
                 ))
                 Menu {
+                    Toggle("5 小时重置", isOn: Binding(
+                        get: { store.calendarShowFiveHour }, set: { store.setCalendarShowFiveHour($0) }))
+                    Toggle("隐藏已过期", isOn: Binding(
+                        get: { store.calendarHideExpired }, set: { store.setCalendarHideExpired($0) }))
+                    Divider()
                     Picker("日历时区", selection: Binding(get: { store.calendarTimeZoneID }, set: { store.setCalendarTimeZone($0) })) {
                         ForEach(ResetTimeZoneCatalog.options) { option in
                             Text(option.title).tag(option.id)
@@ -45,7 +54,7 @@ struct ResetCalendarView: View {
                         .font(.caption)
                 }
                 .menuStyle(.borderlessButton).fixedSize()
-                .help(timeZone.identifier).accessibilityLabel("日历时区")
+                .help(timeZone.identifier).accessibilityLabel("日历筛选与时区")
             }
             Grid(horizontalSpacing: 4, verticalSpacing: 4) {
                 GridRow {
@@ -53,7 +62,6 @@ struct ResetCalendarView: View {
                         Text(day).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
                     }
                 }.accessibilityHidden(true)
-                let days = ResetCalendarDates.monthDays(containing: selectedDate, calendar: calendar)
                 ForEach(0..<6, id: \.self) { week in
                     GridRow(alignment: .top) {
                         ForEach(Array(days.dropFirst(week * 7).prefix(7)), id: \.self) { day in

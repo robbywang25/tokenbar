@@ -36,7 +36,8 @@ struct RefreshBackoff {
         var delay = min(600, 20 * pow(2, Double(failures - 1)))
         if status == .needsAuth || status == .awaitingClientRefresh { delay = 600 }
         if case .rateLimited(let retryAfter) = error, let retryAfter, retryAfter.isFinite {
-            delay = max(delay, max(0, retryAfter))
+            // Also bound directives supplied without the HTTP header parser.
+            delay = max(delay, min(86_400, max(0, retryAfter)))
         }
         entries[key] = Entry(failures: failures, retryAt: date.addingTimeInterval(delay))
         generation &+= 1

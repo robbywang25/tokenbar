@@ -122,12 +122,14 @@ struct QuotaWindow: Codable, Identifiable, Equatable {
         if let remaining { return remaining.formatted(.number.precision(.fractionLength(0...2))) + " " + unit }
         return "未提供"
     }
-    func alert(at now: Date) -> String? {
+    func alert(at now: Date, resetHours: Int = 24, resetMinimumPercent: Int = 20) -> String? {
         guard isVisibleInUI, let start = startsAt, let reset = resetsAt, reset > now, let percent = remainingPercent else { return nil }
         let duration = reset.timeIntervalSince(start), elapsed = now.timeIntervalSince(start)
-        guard duration >= 86400, elapsed >= min(86400, duration / 4), elapsed >= 0,
-              100 - percent < elapsed / duration * 100 - 10 else { return nil }
-        return reset.timeIntervalSince(now) <= 86400 && percent >= 20 ? "即将重置" : "使用偏慢"
+        guard duration >= 86400, elapsed >= min(86400, duration / 4), elapsed >= 0 else { return nil }
+        if reset.timeIntervalSince(now) <= Double(resetHours) * 3600 && percent >= Double(resetMinimumPercent) {
+            return "即将重置"
+        }
+        return 100 - percent < elapsed / duration * 100 - 10 ? "使用偏慢" : nil
     }
 }
 
@@ -138,6 +140,8 @@ struct QuotaResetRecord: Codable, Equatable {
     var group: String
     var model: String? = nil
     var resetsAt: Date
+    // Optional for older reset-history files; retain a declared cycle for calendar filtering.
+    var startsAt: Date? = nil
 
     var windowKey: WindowKey { WindowKey(id: id, group: group, model: model) }
     var dedupeKey: DedupeKey { DedupeKey(id: id, group: group, model: model, resetsAt: resetsAt) }
@@ -165,6 +169,9 @@ struct QuotaResetRecord: Codable, Equatable {
         if let model = record.model {
             guard (1...256).contains(model.count), model.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
         }
+        if let startsAt = record.startsAt {
+            guard ResetCalendarInstant.isValid(startsAt), startsAt < record.resetsAt else { return false }
+        }
         return true
     }
 }
@@ -172,7 +179,8 @@ struct QuotaResetRecord: Codable, Equatable {
 extension QuotaResetRecord {
     init?(window: QuotaWindow) {
         guard let resetsAt = window.resetsAt else { return nil }
-        self.init(id: window.id, label: window.label, group: window.group, model: window.model, resetsAt: resetsAt)
+        self.init(id: window.id, label: window.label, group: window.group, model: window.model, resetsAt: resetsAt,
+                  startsAt: window.startsAt.flatMap { ResetCalendarInstant.isValid($0) && $0 < resetsAt ? $0 : nil })
         guard Self.isStorable(self) else { return nil }
     }
 }
@@ -206,9 +214,9 @@ enum CodexUsageStage: String, Codable {
     var title: String {
         switch self {
         case .plan: return "套餐可用"
-        case .points: return "预计使用点数"
-        case .reserve: return "套餐和点数均不可用"
-        case .exhausted: return "无可用额度"
+        case .points: return "预计使用 Points"
+        case .reserve: return "套餐和 Points 均不可用"
+        case .exhausted: return "无可用路径"
         case .unconfirmed: return "使用路径待确认"
         }
     }

@@ -28,6 +28,91 @@ final class QuotaInsightsTests: XCTestCase {
         state = saved; update(8, 60)
         XCTAssertEqual(state.events.count, 2)
     }
+
+    private func multiWindowFixture(accountCount: Int, at date: Date) -> ([AccountConfig], [UUID: AccountReading]) {
+        let accounts = (0..<accountCount).map { index in
+            AccountConfig(provider: .snapshot, name: "Fixture \(index)", method: .snapshotFile,
+                          location: "/fixture-\(index).json")
+        }
+        let windows = (0..<16).map { index in
+            QuotaWindow(id: "window-\(index)", label: "窗口 \(index)", remainingPercent: 5,
+                        resetsAt: date.addingTimeInterval(3600))
+        }
+        let readings = Dictionary(uniqueKeysWithValues: accounts.map { account in
+            (account.id, AccountReading(status: .connected, checkedAt: date, lastSuccessAt: date, windows: windows))
+        })
+        return (accounts, readings)
+    }
+
+    func testMultiAccountWindowEventsDeduplicateAndKeepLatestHundred() throws {
+        let (accounts, readings) = multiWindowFixture(accountCount: 10, at: now)
+        let preferences = QuotaInsightPreferences()
+        var state = QuotaInsightState()
+        // Repeated accounts also exercise duplicate candidates within one update.
+        state.update(accounts: accounts + accounts, readings: readings, preferences: preferences, now: now)
+        XCTAssertEqual(state.events.count, 100)
+        XCTAssertEqual(Set(state.events.map(\.id)).count, 100)
+        let expectedSlots = accounts.flatMap { account in
+            (0..<16).map { "\(account.id)/window-\($0)" }
+        }.suffix(100)
+        XCTAssertEqual(state.events.map { "\($0.accountID)/\($0.windowID!)" }, Array(expectedSlots))
+        let firstEvents = state.events
+        state.notified = Set(firstEvents.map(\.id))
+        // Existing IDs must seed the local set even when the threshold latch has been cleared.
+        state.seen.removeAll()
+        state.update(accounts: Array(accounts.suffix(1)), readings: readings, preferences: preferences, now: now)
+        let retained = firstEvents.filter { $0.accountID == accounts.last!.id }
+        XCTAssertEqual(state.events, retained)
+        XCTAssertEqual(state.notified, Set(retained.map(\.id)))
+
+        let later = now.addingTimeInterval(10)
+        state.seen.removeAll()
+        state.update(accounts: accounts + accounts, readings: readings, preferences: preferences, now: later)
+        XCTAssertEqual(state.events.count, 100)
+        XCTAssertEqual(Set(state.events.map(\.id)).count, 100)
+        XCTAssertTrue(state.events.allSatisfy { $0.createdAt == later && $0.threshold == 10 })
+        XCTAssertEqual(state.events.map { "\($0.accountID)/\($0.windowID!)" }, Array(expectedSlots))
+        XCTAssertTrue(state.notified.isEmpty)
+        try state.validate()
+    }
+
+    func testRearmedDuplicateWindowDoesNotEmitTwiceInOneUpdate() throws {
+        var low = reading(5, at: now)
+        let high = reading(80, at: now)
+        // A high duplicate clears the threshold latch before the same low candidate recurs.
+        // The ID set must include events appended earlier in this update.
+        low.windows = low.windows + high.windows + low.windows
+        var state = QuotaInsightState()
+        state.update(accounts: [account], readings: [account.id: low], preferences: QuotaInsightPreferences(), now: now)
+        XCTAssertEqual(state.events.count, 1)
+        XCTAssertEqual(state.events.first?.threshold, 10)
+        try state.validate()
+    }
+
+    func testEventUpdateScalingPerformance() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TOKENBAR_PERF"] == "1", "Opt-in performance regression")
+        let small = multiWindowFixture(accountCount: 100, at: now)
+        let large = multiWindowFixture(accountCount: 1000, at: now)
+        let preferences = QuotaInsightPreferences()
+        func medianDuration(_ fixture: ([AccountConfig], [UUID: AccountReading])) -> Double {
+            var durations: [Double] = []
+            for _ in 0..<3 {
+                var state = QuotaInsightState()
+                let start = ProcessInfo.processInfo.systemUptime
+                state.update(accounts: fixture.0, readings: fixture.1, preferences: preferences, now: now)
+                durations.append(ProcessInfo.processInfo.systemUptime - start)
+                XCTAssertEqual(state.events.count, 100)
+                XCTAssertEqual(Set(state.events.map(\.id)).count, 100)
+            }
+            return durations.sorted()[1]
+        }
+        // Compare scaling on this machine instead of imposing a fixed wall-clock budget.
+        let smallDuration = medianDuration(small)
+        let largeDuration = medianDuration(large)
+        let ratio = largeDuration / smallDuration
+        print("PERF insight_events_100x16=\(smallDuration)s insight_events_1000x16=\(largeDuration)s ratio=\(ratio)")
+        XCTAssertLessThan(ratio, 25, "Ten times as many candidates must stay well below quadratic growth")
+    }
     func testResetRequiresAnElapsedPreviousDeadlineAndNewSourceObservation() {
         var state = QuotaInsightState(); let preferences = QuotaInsightPreferences()
         state.update(accounts: [account], readings: [account.id: reading(50, at: now, reset: now.addingTimeInterval(60))], preferences: preferences, now: now)

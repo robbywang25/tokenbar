@@ -36,4 +36,10 @@ for name in arguments.dropFirst(2) {
 }
 let source = "// Generated from Resources/BrandLogos; edit the SVG sources.\n" +
     "enum BrandLogoPaths {\n    static let data: [String: String] = [\n" + entries.joined(separator: ",\n") + "\n    ]\n    static let viewBoxes: [String: [Double]] = [\n" + viewBoxes.joined(separator: ",\n") + "\n    ]\n}\n"
-try source.write(toFile: arguments[1], atomically: true, encoding: .utf8)
+let output = URL(fileURLWithPath: arguments[1])
+let data = Data(source.utf8)
+// Avoid Foundation's item-replacement directory lookup, which can stall on mounts.
+// Leave identical output untouched so subsequent builds do not recompile it.
+if (try? Data(contentsOf: output)) != data {
+    try data.write(to: output)
+}

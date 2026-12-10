@@ -24,8 +24,12 @@ final class AppStore: ObservableObject {
         didSet { readingsStateGeneration &+= 1 }
     }
     @Published var readingCache: [UUID: ReadingCache] = [:] {
-        didSet { readingsStateGeneration &+= 1 }
+        didSet {
+            readingsStateGeneration &+= 1
+            dashboardForecastCache.invalidate(previous: oldValue, current: readingCache)
+        }
     }
+    let dashboardForecastCache = DashboardForecastCache()
     private var readingsStateGeneration = 0
     private var cachedReadings: (stateGen: Int, backoffGen: Int, nowKey: TimeInterval, values: [UUID: AccountReading])?
     var readings: [UUID: AccountReading] {
@@ -52,12 +56,16 @@ final class AppStore: ObservableObject {
         set {
             let byID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             var updated = readingCache
-            for id in updated.keys { updated[id]?.reading = nil }
+            for id in updated.keys where newValue[id] == nil && updated[id]?.reading != nil {
+                updated[id]?.reading = nil
+            }
             for (id, reading) in newValue {
                 guard let account = byID[id] else { continue }
                 let signature = AccountEmail.sourceSignature(account)
                 if updated[id]?.sourceSignature != signature { updated[id] = ReadingCache(sourceSignature: signature) }
-                updated[id]?.reading = reading
+                // A bulk assignment compares each account once, preserving the
+                // revisions (and prepared forecasts) of unchanged readings.
+                if updated[id]?.reading != reading { updated[id]?.reading = reading }
             }
             readingCache = updated
         }
@@ -94,6 +102,8 @@ final class AppStore: ObservableObject {
     var insightsPrimed = false
     @Published var calendarTimeZoneID = "local"
     @Published var calendarCodingOnly = false
+    @Published var calendarShowFiveHour = true
+    @Published var calendarHideExpired = false
     // nil preserves the initial one-metric default; [] is an explicit opt-out.
     @Published var menuQuotaSelection: Set<String>?
     @Published var menuPresets: [MenuPreset] = []
@@ -281,9 +291,12 @@ final class AppStore: ObservableObject {
         dashboardAccountList.groups.flatMap(\.accounts)
     }
 
-    func calendarModel(at date: Date? = nil, codingOnly: Bool = false) -> ResetCalendarModel {
+    // Analysis also uses this projection; view filters are opt-in at the calendar UI.
+    func calendarModel(at date: Date? = nil, codingOnly: Bool = false,
+                       showFiveHour: Bool = true, hideExpired: Bool = false) -> ResetCalendarModel {
         ResetCalendarModel(accounts: accountRegistry.enabledAccounts, readings: readings, history: isDemo ? ResetCalendarHistory() : resetCalendarHistory,
-                           now: date ?? now, codingOnly: codingOnly, identity: accountRegistry.accountIdentityLabel)
+                           now: date ?? now, codingOnly: codingOnly, showFiveHour: showFiveHour, hideExpired: hideExpired,
+                           identity: accountRegistry.accountIdentityLabel)
     }
 
     static func exactCredits(_ value: Double) -> String {
@@ -332,6 +345,18 @@ final class AppStore: ObservableObject {
         guard enabled != calendarCodingOnly else { return }
         calendarCodingOnly = enabled
         if !isDemo { defaults.set(enabled, forKey: "resetCalendarCodingOnly.v1") }
+    }
+
+    func setCalendarShowFiveHour(_ enabled: Bool) {
+        guard enabled != calendarShowFiveHour else { return }
+        calendarShowFiveHour = enabled
+        if !isDemo { defaults.set(enabled, forKey: "resetCalendarShowFiveHour.v1") }
+    }
+
+    func setCalendarHideExpired(_ enabled: Bool) {
+        guard enabled != calendarHideExpired else { return }
+        calendarHideExpired = enabled
+        if !isDemo { defaults.set(enabled, forKey: "resetCalendarHideExpired.v1") }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {

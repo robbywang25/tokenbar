@@ -71,6 +71,36 @@ final class BrandLogoTests: XCTestCase {
         }
     }
 
+    func testPathCommandAndElementLimitsIncludeImplicitRepetitions() throws {
+        for command in ["h1", " 1 0"] {
+            let boundary = "M0 0" + String(repeating: command, count: 4_095)
+            var count = 0
+            try SVGPathParser.parse(boundary).applyWithBlock { _ in count += 1 }
+            XCTAssertEqual(count, 4_096)
+            XCTAssertThrowsError(try SVGPathParser.parse(boundary + command)) {
+                guard case SVGPathParser.ParseError.invalidPath = $0 else { return XCTFail("Expected invalidPath, got \($0)") }
+            }
+        }
+    }
+
+    func testArcExpansionCountsEachGeneratedElement() throws {
+        // Each large arc expands to four cubic elements; the move and lines fill the budget.
+        let boundary = "M0 0" + String(repeating: "a1 1 0 1 1 1 0", count: 1_023) + "h1h1h1"
+        var count = 0
+        try SVGPathParser.parse(boundary).applyWithBlock { _ in count += 1 }
+        XCTAssertEqual(count, 4_096)
+        XCTAssertThrowsError(try SVGPathParser.parse(boundary + "h1"))
+        XCTAssertThrowsError(try SVGPathParser.parse(boundary + "a1 1 0 1 1 1 0"))
+    }
+
+    func testCommandLimitIncludesArcsThatGenerateNoElementsAndCloseCommands() throws {
+        for command in ["a1 1 0 0 1 0 0", "z"] {
+            let boundary = "M0 0" + String(repeating: command, count: 4_095)
+            XCTAssertNoThrow(try SVGPathParser.parse(boundary))
+            XCTAssertThrowsError(try SVGPathParser.parse(boundary + command))
+        }
+    }
+
     @MainActor
     func testLogoImagesUseTemplateTintAndFontCapHeight() throws {
         let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)

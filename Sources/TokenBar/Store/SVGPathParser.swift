@@ -4,8 +4,13 @@ import Foundation
 /// SVG path data only; XML and styling remain outside the geometry parser.
 struct SVGPathParser {
     enum ParseError: Error { case invalidPath }
+    // The largest bundled logo has 159 elements. Keep ample headroom while bounding synchronous work.
+    private static let maximumCommands = 4_096
+    private static let maximumElements = 4_096
     private let bytes: [UInt8]
     private var index = 0
+    private var commandCount = 0
+    private var elementCount = 0
     private var point = CGPoint.zero
     private var start = CGPoint.zero
     private var cubicControl: CGPoint?
@@ -24,12 +29,16 @@ struct SVGPathParser {
         var command: UInt8?
         var first = true
         while skipSeparators() {
+            guard commandCount < Self.maximumCommands else { throw ParseError.invalidPath }
+            commandCount += 1
             if isLetter(bytes[index]) { command = bytes[index]; index += 1 }
             guard let activeCommand = command else { throw ParseError.invalidPath }
             let upper = activeCommand & ~32
             let relative = activeCommand >= 97
             if first && upper != 77 { throw ParseError.invalidPath }
             first = false
+            // Arcs reserve their expanded cubic elements separately; implicit repetitions count too.
+            if upper != 65 { try reserveElements(1) }
             if upper == 90 {
                 path.closeSubpath(); point = start; cubicControl = nil; quadControl = nil
                 // Close has no implicit numeric repetitions.
@@ -68,7 +77,7 @@ struct SVGPathParser {
             case 65:
                 let rx = try number(), ry = try number(), rotation = try number()
                 let large = try flag(), sweep = try flag(), end = try coordinate(relative)
-                addArc(rx: rx, ry: ry, rotation: rotation, large: large, sweep: sweep, end: end)
+                try addArc(rx: rx, ry: ry, rotation: rotation, large: large, sweep: sweep, end: end)
                 point = end
             default: throw ParseError.invalidPath
             }
@@ -78,6 +87,11 @@ struct SVGPathParser {
         }
         guard !first else { throw ParseError.invalidPath }
         return path.copy()!
+    }
+
+    private mutating func reserveElements(_ count: Int) throws {
+        guard count <= Self.maximumElements - elementCount else { throw ParseError.invalidPath }
+        elementCount += count
     }
 
     private func reflected(_ control: CGPoint) -> CGPoint {
@@ -125,20 +139,20 @@ struct SVGPathParser {
         let value = bytes[index] == 49; index += 1; return value
     }
 
-    private func addArc(rx rawRX: CGFloat, ry rawRY: CGFloat, rotation: CGFloat, large: Bool, sweep: Bool, end: CGPoint) {
+    private mutating func addArc(rx rawRX: CGFloat, ry rawRY: CGFloat, rotation: CGFloat, large: Bool, sweep: Bool, end: CGPoint) throws {
         guard end != point else { return }
         var rx = abs(rawRX), ry = abs(rawRY)
-        guard rx > 0, ry > 0 else { path.addLine(to: end); return }
+        guard rx > 0, ry > 0 else { try reserveElements(1); path.addLine(to: end); return }
         let phi = rotation.truncatingRemainder(dividingBy: 360) * .pi / 180
         let c = cos(phi), s = sin(phi)
         let dx = (point.x - end.x) / 2, dy = (point.y - end.y) / 2
         let x = c * dx + s * dy, y = -s * dx + c * dy
         let scale = x * x / (rx * rx) + y * y / (ry * ry)
-        guard scale.isFinite else { path.addLine(to: end); return }
+        guard scale.isFinite else { try reserveElements(1); path.addLine(to: end); return }
         if scale > 1 { rx *= sqrt(scale); ry *= sqrt(scale) }
         let numerator = max(0, rx * rx * ry * ry - rx * rx * y * y - ry * ry * x * x)
         let denominator = rx * rx * y * y + ry * ry * x * x
-        guard denominator > 0, denominator.isFinite else { path.addLine(to: end); return }
+        guard denominator > 0, denominator.isFinite else { try reserveElements(1); path.addLine(to: end); return }
         let coefficient = (large == sweep ? -1.0 : 1.0) * sqrt(numerator / denominator)
         let cx = coefficient * rx * y / ry, cy = -coefficient * ry * x / rx
         let center = CGPoint(x: c * cx - s * cy + (point.x + end.x) / 2,
@@ -148,6 +162,7 @@ struct SVGPathParser {
         if sweep && delta < 0 { delta += 2 * .pi }
         if !sweep && delta > 0 { delta -= 2 * .pi }
         let count = max(1, Int(ceil(abs(delta) / (.pi / 2))))
+        try reserveElements(count)
         let step = delta / CGFloat(count)
         func position(_ angle: CGFloat) -> CGPoint {
             CGPoint(x: center.x + c * rx * cos(angle) - s * ry * sin(angle),

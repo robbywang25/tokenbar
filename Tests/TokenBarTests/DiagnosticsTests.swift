@@ -141,6 +141,46 @@ final class DiagnosticsTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedWidgetWritesAccumulateInReportWithoutReloadingAndRecoverOnRetry() async throws {
+        try await withAsyncStore { store, _ in
+            @MainActor func report() -> String {
+                Diagnostics.shared.report(persistence: store.persistence, polling: store.refreshScheduler.diagnosticsPollingState)
+            }
+            func writeFailures(in report: String) -> Int? {
+                report.split(whereSeparator: \.isWhitespace)
+                    .first { $0.hasPrefix("write_failures=") }
+                    .flatMap { Int($0.dropFirst("write_failures=".count)) }
+            }
+            let initial = Diagnostics.shared.snapshot
+            let initialFailures = initial.widgetWriteFailures
+            XCTAssertEqual(writeFailures(in: report()), initialFailures)
+            XCTAssertEqual(Diagnostics().snapshot.widgetWriteFailures, 0, "Failure counts must remain process-local.")
+            var fail = true, reloads = 0
+            let publisher = WidgetSnapshotPublisher(write: { _ in
+                if fail { throw NSError(domain: "private-widget-path-secret", code: 1) }
+            }, reload: { reloads += 1 }, notificationCenter: NotificationCenter())
+            let snapshot = TokenBarWidgetSnapshot(generatedAt: Date(), accounts: [])
+            for offset in 1...2 {
+                publisher.submit(snapshot)
+                await publisher.flush()
+                XCTAssertEqual(Diagnostics.shared.snapshot.widgetWriteFailures, initialFailures + offset)
+                XCTAssertEqual(writeFailures(in: report()), initialFailures + offset)
+                XCTAssertEqual(reloads, 0)
+                XCTAssertEqual(Diagnostics.shared.snapshot.widgetReloads, initial.widgetReloads)
+                XCTAssertEqual(Diagnostics.shared.snapshot.widgetDeferred, initial.widgetDeferred)
+                XCTAssertFalse(report().contains("private-widget-path-secret"))
+            }
+            fail = false
+            publisher.submit(snapshot)
+            await publisher.flush()
+            publisher.submit(snapshot)
+            await publisher.flush()
+            XCTAssertEqual(reloads, 1, "A failed write must remain retryable; the successful retry can be deduplicated.")
+            XCTAssertEqual(writeFailures(in: report()), initialFailures + 2)
+        }
+    }
+
+    @MainActor
     func testWidgetCountsActualReloadsAndDeferralsButNeverFailedOrDeduplicatedWrites() async {
         var fail = true, reloads = 0
         let deferredReload = expectation(description: "deferred reload actually fires")

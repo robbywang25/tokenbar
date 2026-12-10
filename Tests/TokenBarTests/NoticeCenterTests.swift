@@ -28,6 +28,100 @@ final class NoticeCenterTests: XCTestCase {
             insightPreferences: QuotaInsightPreferences(), now: at ?? now, timeZone: utc, identity: { _ in "测试账号" })
     }
 
+    func testLargeQueuePreservesPriorityPreferencesReceiptsAndFirstEnabledDuplicate() throws {
+        try fixture { root, defaults in
+            var accounts = (0..<997).map { i in
+                AccountConfig(provider: .codex, name: "Filler \(i)", method: .localFile, location: "/fixture/\(i)")
+            }
+            let target = AccountConfig(provider: .codex, name: "First enabled", method: .localFile, location: "/fixture/target")
+            var disabled = target; disabled.enabled = false; disabled.name = "Disabled duplicate"
+            var duplicate = target; duplicate.name = "Later enabled"
+            accounts.insert(disabled, at: 0)
+            accounts.append(target); accounts.append(duplicate)
+            var low = reading(target, percent: 5)
+            var hourly = low.windows[0]; hourly.id = "hourly"
+            hourly.resetsAt = now.addingTimeInterval(1800)
+            low.windows.append(hourly)
+            var state = QuotaInsightState()
+            state.update(accounts: [target], readings: [target.id: low], preferences: QuotaInsightPreferences(), now: now)
+            let lowEvent = try XCTUnwrap(state.events.first)
+            var reset = lowEvent; reset.kind = .reset; reset.id = "reset"
+            var earlier = lowEvent; earlier.id = "earlier"; earlier.windowID = "hourly"
+            earlier.deadline = hourly.resetsAt
+            var login = lowEvent; login.kind = .authentication; login.id = "login"
+            login.deadline = now.addingTimeInterval(-1)
+            var missing = lowEvent; missing.accountID = UUID(); missing.id = "missing"
+            var inactive = lowEvent; inactive.accountID = accounts[1].id; inactive.id = "disabled"
+            accounts[1].enabled = false
+            var inactiveReading = reading(accounts[1], percent: 5)
+            inactiveReading.status = .needsAuth
+            let readings = [target.id: low, accounts[1].id: inactiveReading, missing.accountID: low]
+            state.events = [missing, inactive, login, reset, lowEvent, earlier]
+            let center = center(root, defaults)
+            center.updatePreferences(NoticePreferences(useBeforeReset: false, lowBalance: true, newCycle: false,
+                quietStart: 0, quietEnd: 0))
+            func deliver(_ kind: NoticeKind? = nil, using center: NoticeCenter) -> MenuBarNotice? {
+                center.takeNext(accounts: accounts, readings: readings, insightState: state,
+                    insightPreferences: QuotaInsightPreferences(), now: now, timeZone: utc,
+                    only: kind, identity: { $0.name })
+            }
+            XCTAssertNil(deliver(.newCycle, using: center))
+            XCTAssertTrue(center.receipts.isEmpty)
+            let first = try XCTUnwrap(deliver(using: center))
+            XCTAssertEqual(first.kind, .lowBalance)
+            XCTAssertTrue(first.title.hasPrefix("First enabled ·"))
+            XCTAssertEqual(first.message, earlier.message(windowLabel: hourly.label))
+            XCTAssertEqual(deliver(using: center)?.message, lowEvent.message(windowLabel: low.windows[0].label))
+            XCTAssertNil(deliver(using: center))
+            var prefs = center.preferences; prefs.newCycle = true
+            center.updatePreferences(prefs)
+            XCTAssertEqual(deliver(using: center)?.kind, .newCycle)
+            XCTAssertNil(deliver(using: center))
+            XCTAssertEqual(center.receipts.count, 3)
+            let restored = self.center(root, defaults)
+            XCTAssertNil(deliver(using: restored))
+            // A new center permits both kinds: equal deadlines retain event order.
+            let fresh = self.center(root.appendingPathComponent("fresh"), defaults)
+            XCTAssertEqual(deliver(using: fresh)?.message, earlier.message(windowLabel: hourly.label))
+            XCTAssertEqual(deliver(using: fresh)?.kind, .newCycle)
+            XCTAssertEqual(deliver(using: fresh)?.kind, .lowBalance)
+            XCTAssertNil(deliver(using: fresh))
+        }
+    }
+
+    func testManyPendingEventsDoNotRescanLargeAccountList() throws {
+        try fixture { root, defaults in
+            let accounts = (0..<1000).map { i in
+                AccountConfig(provider: .codex, name: "Fixture \(i)", method: .localFile, location: "/fixture/\(i)")
+            }
+            let center = center(root, defaults)
+            center.updatePreferences(NoticePreferences(useBeforeReset: false, lowBalance: true, quietStart: 0, quietEnd: 0))
+            let event = QuotaInsightEvent(id: "pending", accountID: accounts.last!.id, identity: "fixture",
+                kind: .low, createdAt: now)
+            var single = QuotaInsightState(); single.events = [event]
+            var full = single
+            full.events = (0..<100).map { i in var next = event; next.id = "pending-\(i)"; return next }
+            // Missing readings leave all events pending and isolate account lookup
+            // from candidate formatting, receipt hashing and disk writes.
+            func scan(_ state: QuotaInsightState) -> MenuBarNotice? {
+                center.takeNext(accounts: accounts, readings: [:], insightState: state,
+                    insightPreferences: QuotaInsightPreferences(), now: now, timeZone: utc, identity: { $0.name })
+            }
+            XCTAssertNil(scan(single)); XCTAssertNil(scan(full))
+            func median(_ state: QuotaInsightState) -> Double {
+                (0..<5).map { _ in
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    for _ in 0..<20 { _ = scan(state) }
+                    return Double(DispatchTime.now().uptimeNanoseconds - start) / 20
+                }.sorted()[2]
+            }
+            let singleCost = median(single), fullCost = median(full)
+            XCTAssertLessThan(fullCost, singleCost * 12,
+                "100 events vs one event: \(fullCost / singleCost)x; enabled accounts must be indexed")
+            XCTAssertTrue(center.receipts.isEmpty)
+        }
+    }
+
     func testEveryInsightNoticeMatchesSharedFormatterByteForByte() throws {
         for kind: QuotaInsightEvent.Kind in [.low, .reset, .expiry, .authentication] {
             for label in ["每周 · 模型", ""] {
@@ -56,14 +150,15 @@ final class NoticeCenterTests: XCTestCase {
         }
     }
 
-    func testSharedInsightFormatterPreservesLegacyBytesForAllKindsAndMissingValues() {
+    func testSharedInsightFormatterHandlesAllKindsAndMissingValues() {
         var event = QuotaInsightEvent(id: "fixture", accountID: UUID(), identity: "fixture", kind: .low, createdAt: now)
         for label in ["额度", "每周 · 模型", ""] {
             for (remaining, threshold) in [(nil, nil), (0.0, 10), (12.34, 20), (100.0, 20)] as [(Double?, Int?)] {
                 event.remaining = remaining; event.threshold = threshold
                 let value = remaining?.formatted(.number.precision(.fractionLength(0...1))) ?? "—"
-                let expected = label + "剩余 " + value + "%（低于 " + String(threshold ?? 0) + "%）"
+                let expected = label + "剩余 " + value + "%（低于 " + (threshold.map { String($0) } ?? "—") + "%）"
                 XCTAssertEqual(Array(event.message(windowLabel: label).utf8), Array(expected.utf8))
+                XCTAssertFalse(event.message(windowLabel: label).contains("低于 0%"))
             }
             event.kind = .reset
             XCTAssertEqual(Array(event.message(windowLabel: label).utf8), Array((label + "已确认进入新周期").utf8))
@@ -127,9 +222,121 @@ final class NoticeCenterTests: XCTestCase {
             XCTAssertTrue(migrated.preferences.resetCardExpiry && migrated.preferences.needsLogin)
             XCTAssertEqual(migrated.preferences.quietStart, 13)
             XCTAssertEqual(migrated.preferences.quietEnd, 15)
+            XCTAssertEqual(migrated.preferences.resetHours, 24)
+            XCTAssertEqual(migrated.preferences.resetMinimumPercent, 20)
             var preferences = migrated.preferences; preferences.needsLogin = false; preferences.enabled = false
             migrated.updatePreferences(preferences)
             XCTAssertEqual(center(root, defaults).preferences, preferences)
+        }
+    }
+
+    func testExistingUnifiedPreferencesGainDefaultThresholdsWithoutChangingSwitches() throws {
+        try fixture { root, defaults in
+            let previous = Data(#"{"enabled":false,"useBeforeReset":false,"lowBalance":true,"newCycle":true,"resetCardExpiry":false,"needsLogin":true,"quietStart":9,"quietEnd":17}"#.utf8)
+            defaults.set(previous, forKey: NoticeCenter.preferencesKey)
+            let migrated = center(root, defaults)
+            let expected = NoticePreferences(enabled: false, useBeforeReset: false, lowBalance: true, newCycle: true,
+                resetCardExpiry: false, needsLogin: true, quietStart: 9, quietEnd: 17)
+            XCTAssertEqual(migrated.preferences, expected)
+            migrated.updatePreferences(migrated.preferences)
+            XCTAssertEqual(center(root, defaults).preferences, expected)
+        }
+    }
+
+    func testInvalidResetThresholdPreferencesFallBackToDefaults() throws {
+        try fixture { root, defaults in
+            let center = center(root, defaults)
+            for hours in [Int.min, -1, 0, 3, 25, Int.max] {
+                var prefs = center.preferences; prefs.resetHours = hours
+                center.updatePreferences(prefs)
+                XCTAssertEqual(center.preferences.resetHours, 24)
+            }
+            for percent in [Int.min, -1, 0, 9, 15, 81, 100, Int.max] {
+                var prefs = center.preferences; prefs.resetMinimumPercent = percent
+                center.updatePreferences(prefs)
+                XCTAssertEqual(center.preferences.resetMinimumPercent, 20)
+            }
+            for hours in NoticePreferences.resetHourOptions {
+                for percent in stride(from: 10, through: 80, by: 10) {
+                    var prefs = center.preferences; prefs.resetHours = hours; prefs.resetMinimumPercent = percent
+                    center.updatePreferences(prefs)
+                    XCTAssertEqual(self.center(root, defaults).preferences, prefs)
+                }
+            }
+        }
+    }
+
+    func testResetThresholdChangesPersistWithoutReplayingAnAlreadyDeliveredCycle() throws {
+        try fixture { root, defaults in
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            var r = reading(account, percent: 40)
+            let reset = now.addingTimeInterval(6 * 3600)
+            r.windows[0].resetsAt = reset
+            r.windows[0].startsAt = reset.addingTimeInterval(-7 * 86400)
+            let center = center(root, defaults)
+            var prefs = center.preferences
+            prefs.quietEnd = prefs.quietStart; prefs.resetHours = 2; prefs.resetMinimumPercent = 40
+            center.updatePreferences(prefs)
+            XCTAssertNil(take(center, account: account, reading: r))
+            prefs.resetHours = 6; prefs.resetMinimumPercent = 50
+            center.updatePreferences(prefs)
+            XCTAssertNil(take(center, account: account, reading: r))
+            prefs.resetMinimumPercent = 40; center.updatePreferences(prefs)
+            XCTAssertEqual(take(center, account: account, reading: r)?.kind, .useBeforeReset)
+            prefs.resetHours = 24; prefs.resetMinimumPercent = 10
+            center.updatePreferences(prefs)
+            XCTAssertNil(take(center, account: account, reading: r))
+            let restored = self.center(root, defaults)
+            XCTAssertEqual(restored.preferences, prefs)
+            XCTAssertNil(take(restored, account: account, reading: r))
+            let next = now.addingTimeInterval(7 * 86400)
+            r.checkedAt = next; r.lastSuccessAt = next
+            r.windows[0].startsAt = reset; r.windows[0].resetsAt = reset.addingTimeInterval(7 * 86400)
+            XCTAssertEqual(take(restored, account: account, reading: r, at: next)?.kind, .useBeforeReset)
+            XCTAssertNil(take(restored, account: account, reading: r, at: next))
+            XCTAssertEqual(restored.receipts.count, 2)
+        }
+    }
+
+    func testMinimumResetThresholdDeliversAtExactlyTenPercentAndDeduplicates() throws {
+        try fixture { root, defaults in
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            var r = reading(account, percent: 9.999)
+            let center = center(root, defaults)
+            var prefs = center.preferences
+            prefs.quietStart = 0; prefs.quietEnd = 0; prefs.resetHours = 1; prefs.resetMinimumPercent = 10
+            center.updatePreferences(prefs)
+            XCTAssertNil(take(center, account: account, reading: r))
+            r.windows[0].remainingPercent = 10
+            XCTAssertEqual(take(center, account: account, reading: r)?.kind, .useBeforeReset)
+            XCTAssertEqual(center.receipts.count, 1)
+            XCTAssertNil(take(self.center(root, defaults), account: account, reading: r))
+        }
+    }
+
+    func testResetLeadTimeUsesElapsedHoursAcrossTimeZonesAndDaylightSaving() throws {
+        let instant = ISO8601DateFormatter().date(from: "2026-03-08T09:30:00Z")!
+        // Los Angeles skips from 01:59 to 03:00 during this absolute one-hour interval.
+        for zoneID in ["UTC", "Asia/Singapore", "America/Los_Angeles"] {
+            try fixture { root, defaults in
+                let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+                var r = reading(account, percent: 80)
+                r.checkedAt = instant; r.lastSuccessAt = instant
+                r.windows[0].startsAt = instant.addingTimeInterval(-7 * 86400)
+                r.windows[0].resetsAt = instant.addingTimeInterval(3601)
+                let center = center(root, defaults)
+                var prefs = center.preferences
+                prefs.quietStart = 0; prefs.quietEnd = 0; prefs.resetHours = 1; prefs.resetMinimumPercent = 80
+                center.updatePreferences(prefs)
+                func deliver() -> MenuBarNotice? {
+                    center.takeNext(accounts: [account], readings: [account.id: r], insightState: QuotaInsightState(),
+                        insightPreferences: QuotaInsightPreferences(), now: instant, timeZone: TimeZone(identifier: zoneID)!,
+                        identity: { _ in "测试账号" })
+                }
+                XCTAssertNil(deliver(), zoneID)
+                r.windows[0].resetsAt = instant.addingTimeInterval(3600)
+                XCTAssertEqual(deliver()?.kind, .useBeforeReset, zoneID)
+            }
         }
     }
 
@@ -287,6 +494,7 @@ final class NoticeCenterTests: XCTestCase {
                 var notices = NoticePreferences()
                 notices.enabled = false; notices.useBeforeReset = false; notices.lowBalance = true
                 notices.newCycle = true; notices.needsLogin = true; notices.quietStart = 9; notices.quietEnd = 11
+                notices.resetHours = 2; notices.resetMinimumPercent = 70
                 source.storeInsights.updateNoticePreferences(notices)
                 var local = target.insightPreferences; local.codingOnly = true; local.filter = .favorites
                 target.storeInsights.updateInsightPreferences(local)

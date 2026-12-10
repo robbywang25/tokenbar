@@ -63,6 +63,7 @@ final class Diagnostics: @unchecked Sendable {
         let collections: [Collection]
         let collectionCount: Int
         let widgetReloads: Int
+        let widgetWriteFailures: Int
         let widgetDeferred: Int
         let widgetMaxDelay: TimeInterval
     }
@@ -72,6 +73,7 @@ final class Diagnostics: @unchecked Sendable {
     private var nextIndex = 0
     private var collectionCount = 0
     private var widgetReloads = 0
+    private var widgetWriteFailures = 0
     private var widgetDeferred = 0
     private var widgetMaxDelay: TimeInterval = 0
 
@@ -79,7 +81,7 @@ final class Diagnostics: @unchecked Sendable {
         lock.withLock {
             let ordered = Array(collections[nextIndex...] + collections[..<nextIndex])
             return Snapshot(collections: ordered, collectionCount: collectionCount,
-                widgetReloads: widgetReloads, widgetDeferred: widgetDeferred, widgetMaxDelay: widgetMaxDelay)
+                widgetReloads: widgetReloads, widgetWriteFailures: widgetWriteFailures, widgetDeferred: widgetDeferred, widgetMaxDelay: widgetMaxDelay)
         }
     }
 
@@ -105,6 +107,12 @@ final class Diagnostics: @unchecked Sendable {
         }
     }
 
+    func recordWidgetWriteFailure() {
+        lock.withLock {
+            widgetWriteFailures += 1
+        }
+    }
+
     func recordWidgetDeferral() {
         lock.withLock {
             widgetDeferred += 1
@@ -117,7 +125,7 @@ final class Diagnostics: @unchecked Sendable {
         var lines = ["TokenBar 脱敏诊断（仅本次进程内存）",
             "poll interval_s=\(polling.interval) next_poll_s=\(polling.nextPollIn.map { String(max(0, $0)) } ?? "none") active=\(polling.active) sleeping=\(polling.sleeping)",
             "visibility panel=\(polling.panelVisible) window=\(polling.windowVisible)",
-            "widget reloads=\(state.widgetReloads) deferred=\(state.widgetDeferred) max_delay_s=\(state.widgetMaxDelay)",
+            "widget reloads=\(state.widgetReloads) write_failures=\(state.widgetWriteFailures) deferred=\(state.widgetDeferred) max_delay_s=\(state.widgetMaxDelay)",
             "collections total=\(state.collectionCount) retained=\(state.collections.count) limit=\(Self.collectionLimit)"]
         for entry in state.collections {
             lines.append("source=\(entry.source.rawValue) method=\(entry.method?.rawValue ?? "god") duration_ms=\(String(format: "%.1f", entry.durationMS)) status=\(entry.status.rawValue) error=\(entry.error.rawValue)")

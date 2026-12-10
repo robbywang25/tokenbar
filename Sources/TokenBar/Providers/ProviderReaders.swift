@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 import CoreFoundation
 import Darwin
+import TokenBarWidgetShared
 
 extension ProviderClient {
     static func validatedURL(_ location: String) throws -> URL {
@@ -68,6 +69,10 @@ extension ProviderClient {
     static func nonnegativeInteger(_ value: Any?) -> Int? {
         guard let value = number(value), value >= 0, value < Double(Int.max), value.rounded() == value else { return nil }
         return Int(value)
+    }
+    static func resetCardCount(_ value: Any?) -> Int? {
+        guard let count = nonnegativeInteger(value), count <= TokenBarWidgetConstants.maximumResetCards else { return nil }
+        return count
     }
     static func secret(_ value: Any?) -> String? {
         guard let value = value as? String, !value.isEmpty, value.utf8.count <= 128 * 1_024,
@@ -140,11 +145,15 @@ extension ProviderClient {
         guard let value = raw as? [String: Any] else { return }
         if boolean(value["unlimited"]) == true { reading.unlimitedCredits = true; return }
         let rawAmount = value["remaining"] ?? value["balance"]
-        let amount = number(rawAmount) ?? (rawAmount as? String).flatMap { $0.range(of: "^\\d+(?:\\.\\d+)?$", options: .regularExpression) == nil ? nil : Double($0) }
+        let amount = number(rawAmount) ?? (rawAmount as? String).flatMap {
+            guard $0.utf8.prefix(65).count <= 64,
+                  $0.range(of: "^\\d+(?:\\.\\d+)?$", options: .regularExpression) != nil else { return nil }
+            return Double($0)
+        }
         if let amount, amount.isFinite, amount >= 0, amount <= 9_007_199_254_740_991 { reading.credits = amount }
     }
     static func applyResetCards(_ raw: Any?, to reading: inout AccountReading) {
-        guard let value = raw as? [String: Any], let count = nonnegativeInteger(value["available"] ?? value["available_count"]) else { return }
+        guard let value = raw as? [String: Any], let count = resetCardCount(value["available"] ?? value["available_count"]) else { return }
         reading.resetCardsAvailable = count
         if let values = value["cards"] as? [[String: Any]] { reading.resetCards = cards(values) }
     }
@@ -295,11 +304,16 @@ final class BoundedHTTPReader: NSObject, PooledHTTPTaskHandler, @unchecked Senda
 
     static func retryAfter(_ response: HTTPURLResponse, now: Date = Date()) -> TimeInterval? {
         guard let raw = response.value(forHTTPHeaderField: "Retry-After"), raw.utf8.count <= 128 else { return nil }
-        if let seconds = TimeInterval(raw), seconds.isFinite, seconds >= 0 { return seconds }
+        // HTTP delay-seconds is ASCII digits only; cap upstream advice at one day.
+        if !raw.isEmpty, raw.utf8.allSatisfy({ (48...57).contains($0) }), let seconds = TimeInterval(raw) {
+            return min(seconds, 86_400)
+        }
+        guard raw.utf8.count == 29 else { return nil }
         ProviderClient.retryAfterLock.lock()
         let parsed = ProviderClient.retryAfterFormatter.date(from: raw)
+        let date = parsed.flatMap { ProviderClient.retryAfterFormatter.string(from: $0) == raw ? $0 : nil }
         ProviderClient.retryAfterLock.unlock()
-        return parsed.map { max(0, $0.timeIntervalSince(now)) }
+        return date.map { min(86_400, max(0, $0.timeIntervalSince(now))) }
     }
 
     private func cancel() {

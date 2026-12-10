@@ -244,8 +244,10 @@ extension SnapshotCatalog {
                   entry.reading.product == candidate.reading.product,
                   entry.reading.email == candidate.reading.email,
                   entry.reading.lastSuccessAt == candidate.reading.lastSuccessAt else { return result }
+            let windowsByID = Dictionary(candidate.reading.windows.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first })
             result.reading.windows = result.reading.windows.map { window in
-                guard let match = candidate.reading.windows.first(where: { $0.id == window.id }),
+                guard let match = windowsByID[window.id],
                       match.group == window.group, match.model == window.model, match.unit == window.unit,
                       match.label == window.label, match.startsAt == window.startsAt, match.resetsAt == window.resetsAt,
                       match.remainingPercent == window.remainingPercent, match.unlimited == window.unlimited,

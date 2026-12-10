@@ -692,6 +692,13 @@ private struct ProfileDashboardView: View {
                     }
                 } else {
                     compactSummary(account: account, reading: reading, fresh: fresh)
+                    if let forecast = store.dashboardForecastCache.forecast(accountID: account.id, reading: reading, now: store.now) {
+                        Text(forecast.text)
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .lineLimit(1).help(forecast.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel(forecast.accessibilityLabel)
+                    }
                     ForEach(ClaudeResetDeadline.rows(account: account, reading: reading)) { deadline in
                         let presentation = AccountReadingPresentation(reading: reading, at: store.now)
                         HStack(alignment: .firstTextBaseline) {
@@ -717,6 +724,7 @@ private struct ProfileDashboardView: View {
                 if expanded { accountDetails(account, reading: reading, fresh: fresh) }
             } else if expanded {
                 sourceDetails(account)
+                officialUsageLink(account, reading: nil)
                 removeButton(account)
             }
         }
@@ -848,7 +856,10 @@ private struct ProfileDashboardView: View {
     }
 
     private func accountAlert(_ reading: AccountReading) -> String? {
-        let alerts = reading.visibleWindows.compactMap { $0.alert(at: store.now) }
+        let alerts = reading.visibleWindows.compactMap {
+            $0.alert(at: store.now, resetHours: store.noticePreferences.resetHours,
+                     resetMinimumPercent: store.noticePreferences.resetMinimumPercent)
+        }
         return alerts.contains("即将重置") ? "即将重置" : alerts.first
     }
 
@@ -889,7 +900,8 @@ private struct ProfileDashboardView: View {
                     }
                 }
                 Spacer(minLength: 4)
-                if fresh, let alert = window.alert(at: store.now) {
+                if fresh, let alert = window.alert(at: store.now, resetHours: store.noticePreferences.resetHours,
+                                                  resetMinimumPercent: store.noticePreferences.resetMinimumPercent) {
                     alertLabel(alert)
                 }
                 Text(presentation.value(window.displayValue))
@@ -967,6 +979,7 @@ private struct ProfileDashboardView: View {
                     .accessibilityLabel("邮箱，" + email)
             }
             sourceDetails(account)
+            officialUsageLink(account, reading: reading)
             if fresh, !reading.detail.isEmpty {
                 Text(reading.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -989,6 +1002,17 @@ private struct ProfileDashboardView: View {
                 Spacer()
                 removeButton(account)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func officialUsageLink(_ account: AccountConfig, reading: AccountReading?) -> some View {
+        if let page = OfficialUsagePage.destination(for: account, reading: reading) {
+            Link(destination: page.url) {
+                Label("官方用量页", systemImage: "arrow.up.right.square")
+            }
+            .font(.caption)
+            .accessibilityLabel(page.accessibilityLabel)
         }
     }
 
@@ -1175,6 +1199,19 @@ private struct ProfileDashboardView: View {
                 .font(.system(size: 12, weight: .semibold))
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("临近重置且仍有余量", isOn: noticeBinding(\.useBeforeReset))
+                HStack {
+                    Text("重置前提醒").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("重置前提醒", selection: noticeBinding(\.resetHours)) {
+                        ForEach(NoticePreferences.resetHourOptions, id: \.self) { Text("\($0) 小时").tag($0) }
+                    }
+                    .labelsHidden().frame(width: 100)
+                }
+                .disabled(!store.noticePreferences.useBeforeReset)
+                Stepper("剩余至少 \(store.noticePreferences.resetMinimumPercent)%", value: noticeBinding(\.resetMinimumPercent),
+                        in: NoticePreferences.resetMinimumPercentRange, step: 10)
+                    .font(.caption)
+                    .disabled(!store.noticePreferences.useBeforeReset)
                 Toggle("余量不足", isOn: noticeBinding(\.lowBalance))
                 HStack(spacing: 8) {
                     Text("低余量阈值（%）").font(.caption).foregroundStyle(.secondary)
@@ -1267,7 +1304,10 @@ private struct ProfileDashboardView: View {
     }
 
     private var menuQuotaSettings: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let metrics = store.menuBarPresenter.availableMenuMetrics
+        let groups = MenuQuotaSettingsGroup.groups(accounts: store.orderedAccounts, metrics: metrics)
+        let selectedCount = metrics.filter { store.menuBarPresenter.menuMetricSelected($0) }.count
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("菜单栏显示").font(.system(size: 12, weight: .semibold))
                 Spacer()
@@ -1279,7 +1319,7 @@ private struct ProfileDashboardView: View {
                             .buttonStyle(.link).font(.system(size: 10))
                     }
                 }
-                Text("已选 \(selectedMenuQuotaCount) 项")
+                Text("已选 \(selectedCount) 项")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             Toggle("显示 Agent 图标", isOn: Binding(
@@ -1288,41 +1328,33 @@ private struct ProfileDashboardView: View {
             ))
             .toggleStyle(.switch).controlSize(.small)
             .help("关闭后仅显示数值。")
-            if store.menuBarPresenter.availableMenuMetrics.isEmpty {
+            if metrics.isEmpty {
                 Text("暂无可显示的额度")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                ForEach(store.orderedAccounts.filter(\.enabled)) { account in
-                    let metrics = store.menuBarPresenter.availableMenuMetrics.filter { $0.accountID == account.id }
-                    if !metrics.isEmpty {
-                        VStack(alignment: .leading, spacing: 7) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(store.accountRegistry.accountIdentityLabel(account))
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .lineLimit(2).truncationMode(.middle)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .help(store.accountRegistry.accountIdentityHelp(account))
-                                Text(account.displayService).font(.system(size: 10)).foregroundStyle(.secondary)
-                            }
-                            ForEach(metrics) { metric in
-                                Toggle(metric.windowLabel, isOn: Binding(
-                                    get: { store.menuBarPresenter.menuMetricSelected(metric) },
-                                    set: { store.menuBarPresenter.setMenuMetric(metric, enabled: $0) }
-                                ))
-                                .font(.system(size: 11)).toggleStyle(.switch).controlSize(.mini)
-                                .accessibilityLabel("\(store.accountRegistry.accountIdentityLabel(account)) · \(account.displayService) · \(metric.windowLabel)，在菜单栏显示")
-                            }
+                ForEach(groups) { group in
+                    let account = group.account
+                    VStack(alignment: .leading, spacing: 7) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(store.accountRegistry.accountIdentityLabel(account))
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(2).truncationMode(.middle)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .help(store.accountRegistry.accountIdentityHelp(account))
+                            Text(account.displayService).font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        ForEach(group.metrics) { metric in
+                            Toggle(metric.windowLabel, isOn: Binding(
+                                get: { store.menuBarPresenter.menuMetricSelected(metric) },
+                                set: { store.menuBarPresenter.setMenuMetric(metric, enabled: $0) }
+                            ))
+                            .font(.system(size: 11)).toggleStyle(.switch).controlSize(.mini)
+                            .accessibilityLabel("\(store.accountRegistry.accountIdentityLabel(account)) · \(account.displayService) · \(metric.windowLabel)，在菜单栏显示")
                         }
                     }
                 }
             }
         }
-    }
-
-    private var selectedMenuQuotaCount: Int {
-        store.menuBarPresenter.availableMenuMetrics.filter {
-            store.menuBarPresenter.menuMetricSelected($0)
-        }.count
     }
 
     private var footer: some View {

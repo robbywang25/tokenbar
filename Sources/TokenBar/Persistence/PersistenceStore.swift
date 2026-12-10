@@ -33,18 +33,65 @@ private struct PersistenceEnvelope<Value: Encodable>: Encodable {
 
 extension PersistenceEnvelope: Decodable where Value: Decodable {}
 
+/// Only the durability boundary is injectable; descriptor creation and validation stay in the store.
+protocol PersistenceFileOperations {
+    func synchronize(_ descriptor: Int32) throws
+    func rename(_ temporary: String, to name: String, in directoryFD: Int32) throws
+}
+
+struct LocalPersistenceFileOperations: PersistenceFileOperations {
+    private let fullSynchronize: (Int32) -> Int32
+    private let synchronizeDescriptor: (Int32) -> Int32
+
+    init(fullSynchronize: @escaping (Int32) -> Int32 = { fcntl($0, F_FULLFSYNC) },
+         synchronizeDescriptor: @escaping (Int32) -> Int32 = { fsync($0) }) {
+        self.fullSynchronize = fullSynchronize
+        self.synchronizeDescriptor = synchronizeDescriptor
+    }
+
+    func synchronize(_ descriptor: Int32) throws {
+        // fsync alone may leave data in the device's volatile write cache on macOS.
+        while fullSynchronize(descriptor) != 0 {
+            switch errno {
+            case EINTR: continue
+            case ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL, ENOTTY:
+                // Some filesystems/descriptors do not support the stronger flush.
+                try synchronizeWithFsync(descriptor)
+                return
+            default: throw PersistenceError.unavailable
+            }
+        }
+    }
+
+    private func synchronizeWithFsync(_ descriptor: Int32) throws {
+        while synchronizeDescriptor(descriptor) != 0 {
+            if errno == EINTR { continue }
+            throw PersistenceError.unavailable
+        }
+    }
+
+    func rename(_ temporary: String, to name: String, in directoryFD: Int32) throws {
+        guard renameat(directoryFD, temporary, directoryFD, name) == 0 else { throw PersistenceError.unavailable }
+    }
+}
+
 /// A failed read stays quarantined until a new store is created at relaunch.
 final class PersistenceStore {
     let directory: URL
+    private let fileOperations: any PersistenceFileOperations
     private(set) var writeCounts: [String: Int] = [:]
     private(set) var writeBytes: [String: Int] = [:]
     private var unreadable: Set<String> = []
     private var lastBytes: [String: Data] = [:]
     private var lastValues: [String: (value: any Equatable, schema: Int?)] = [:]
+    private var pendingDirectorySync: Set<String> = []
     private var readingEncoders: [String: ReadingCacheEncoder] = [:]
     var trendEncodeCount: Int { readingEncoders.values.reduce(0) { $0 + $1.trendEncodeCount } }
 
-    init(directory: URL) { self.directory = directory }
+    init(directory: URL, fileOperations: any PersistenceFileOperations = LocalPersistenceFileOperations()) {
+        self.directory = directory
+        self.fileOperations = fileOperations
+    }
 
     func markUnreadable(name: String) { unreadable.insert(name) }
 
@@ -127,7 +174,7 @@ final class PersistenceStore {
             do { existing = try readData(name, maximumBytes: maximumBytes, directoryFD: directoryFD) }
             catch InternalError.missing { existing = nil }
             catch { unreadable.insert(name); throw PersistenceError.unreadable }
-            if existing == data {
+            if existing == data, !pendingDirectorySync.contains(name) {
                 remember(value, data: data, name: name, schemaVersion: schemaVersion)
                 return false
             }
@@ -149,10 +196,16 @@ final class PersistenceStore {
                     offset += written
                 }
             }
+            try fileOperations.synchronize(fd)
             let closeResult = close(fd)
             fileOpen = false
             guard closeResult == 0 else { throw PersistenceError.unavailable }
-            guard renameat(directoryFD, temporary, directoryFD, name) == 0 else { throw PersistenceError.unavailable }
+            try fileOperations.rename(temporary, to: name, in: directoryFD)
+            // A failed directory sync leaves the new bytes visible but not confirmed durable.
+            // Even a subsequent load must not let an identical save skip the retry.
+            pendingDirectorySync.insert(name)
+            try fileOperations.synchronize(directoryFD)
+            pendingDirectorySync.remove(name)
             remember(value, data: data, name: name, schemaVersion: schemaVersion)
             writeCounts[name, default: 0] += 1
             writeBytes[name, default: 0] += data.count

@@ -32,13 +32,17 @@ struct ProviderClient {
         }
     }
 
-    func fetch(_ config: AccountConfig, range: QuotaHistoryRange = .hour) async throws -> AccountReading {
+    func fetch(_ config: AccountConfig, range: QuotaHistoryRange = .hour,
+               makeProvider: (ProviderKind, ProviderClient) -> any QuotaProvider = { kind, client in
+                   switch kind {
+                   case .codex: return CodexProvider(client: client)
+                   case .claude: return ClaudeProvider(client: client)
+                   case .grok: return GrokProvider(client: client)
+                   case .snapshot: return SnapshotProvider(client: client)
+                   }
+               }) async throws -> AccountReading {
         _ = try config.connection
-        let providers: [ProviderKind: any QuotaProvider] = [
-            CodexProvider.kind: CodexProvider(client: self), ClaudeProvider.kind: ClaudeProvider(client: self),
-            GrokProvider.kind: GrokProvider(client: self), SnapshotProvider.kind: SnapshotProvider(client: self)
-        ]
-        guard let provider = providers[config.provider] else { throw ProviderError.invalidConfiguration }
+        let provider = makeProvider(config.provider, self)
         return try await provider.fetch(config, range: range)
     }
 

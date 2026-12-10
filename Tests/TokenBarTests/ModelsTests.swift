@@ -152,6 +152,70 @@ final class ModelsTests: XCTestCase {
         XCTAssertNil(window.alert(at: now))
     }
 
+    func testConfigurableResetAlertIncludesExactTimeAndRemainingBoundaries() {
+        var window = QuotaWindow(id: "weekly", label: "每周", remainingPercent: 40,
+            resetsAt: now.addingTimeInterval(6 * 3600), startsAt: now.addingTimeInterval(-7 * 86400))
+        XCTAssertEqual(window.alert(at: now, resetHours: 6, resetMinimumPercent: 40), "即将重置")
+        window.resetsAt = now.addingTimeInterval(6 * 3600 + 1)
+        XCTAssertEqual(window.alert(at: now, resetHours: 6, resetMinimumPercent: 40), "使用偏慢")
+        window.resetsAt = now.addingTimeInterval(6 * 3600)
+        window.remainingPercent = 39.999
+        XCTAssertEqual(window.alert(at: now, resetHours: 6, resetMinimumPercent: 40), "使用偏慢")
+        window.remainingPercent = nil
+        XCTAssertNil(window.alert(at: now, resetHours: 6, resetMinimumPercent: 40))
+        window.remainingPercent = 40
+        window.resetsAt = now
+        XCTAssertNil(window.alert(at: now, resetHours: 6, resetMinimumPercent: 40))
+        window.resetsAt = now.addingTimeInterval(-1)
+        XCTAssertNil(window.alert(at: now, resetHours: 6, resetMinimumPercent: 40))
+    }
+
+    func testResetAlertIncludesEveryAllowedThresholdEvenWithoutSlowPacing() {
+        for hours in NoticePreferences.resetHourOptions {
+            for percent in stride(from: 10, through: 80, by: 10) {
+                let reset = now.addingTimeInterval(Double(hours) * 3600)
+                let window = QuotaWindow(id: "weekly", label: "每周", remainingPercent: Double(percent),
+                    resetsAt: reset, startsAt: reset.addingTimeInterval(-7 * 86400))
+                XCTAssertEqual(window.alert(at: now, resetHours: hours, resetMinimumPercent: percent), "即将重置",
+                    "Include exact boundaries: \(hours) hours, \(percent) percent.")
+            }
+        }
+        var window = QuotaWindow(id: "weekly", label: "每周", remainingPercent: 10,
+            resetsAt: now.addingTimeInterval(3600), startsAt: now.addingTimeInterval(-601_200))
+        window.remainingPercent = 9.999
+        XCTAssertNil(window.alert(at: now, resetHours: 1, resetMinimumPercent: 10))
+        window.remainingPercent = 10
+        window.resetsAt = now.addingTimeInterval(3601)
+        XCTAssertNil(window.alert(at: now, resetHours: 1, resetMinimumPercent: 10))
+        window.resetsAt = now
+        XCTAssertNil(window.alert(at: now, resetHours: 1, resetMinimumPercent: 10))
+    }
+
+    func testDefaultResetAlertKeepsTwentyFourHoursAndTwentyPercent() {
+        var window = QuotaWindow(id: "weekly", label: "每周", remainingPercent: 20,
+            resetsAt: now.addingTimeInterval(86400), startsAt: now.addingTimeInterval(-30 * 86400))
+        XCTAssertEqual(window.alert(at: now), "即将重置")
+        window.resetsAt = now.addingTimeInterval(86401)
+        XCTAssertEqual(window.alert(at: now), "使用偏慢")
+        window.resetsAt = now.addingTimeInterval(86400)
+        window.remainingPercent = 19.999
+        XCTAssertEqual(window.alert(at: now), "使用偏慢")
+    }
+
+    func testResetHistoryWithoutCycleStartStillDecodesAndInvalidStartDoesNotLoseReset() throws {
+        let legacy = Data(#"{"id":"custom","label":"额度","group":"default","resetsAt":800000000}"#.utf8)
+        let record = try JSONDecoder().decode(QuotaResetRecord.self, from: legacy)
+        XCTAssertNil(record.startsAt)
+        XCTAssertTrue(QuotaResetRecord.isStorable(record))
+        var window = QuotaWindow(id: "custom", label: "额度", remainingPercent: 40,
+            resetsAt: now.addingTimeInterval(3600), startsAt: now.addingTimeInterval(-14400))
+        XCTAssertEqual(QuotaResetRecord(window: window)?.startsAt, window.startsAt)
+        window.startsAt = window.resetsAt
+        let invalidStart = try XCTUnwrap(QuotaResetRecord(window: window))
+        XCTAssertNil(invalidStart.startsAt)
+        XCTAssertEqual(invalidStart.resetsAt, window.resetsAt)
+    }
+
     @MainActor func testDemoDoesNotWriteAccountsOrCache() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = "TokenBarModelsTests." + UUID().uuidString
