@@ -12,6 +12,38 @@ final class UsageMetricTests: XCTestCase {
         let document: [String: Any] = ["status": "connected", "product": "gemini-api", "checkedAt": stamp(), "lastSuccessAt": stamp(), "sourceCollectedAt": stamp(), "windows": windows, "usageMetrics": metrics]
         return try ProviderClient.parseSnapshot(JSONSerialization.data(withJSONObject: document), at: now)
     }
+
+    func testObservationIsComputedOnceBeforeMetricRowsAndReusedInBothDisplayPaths() throws {
+        // This performance contract concerns SwiftUI closure placement. A text
+        // assertion catches repeated formatting without adding production counters.
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("Sources/TokenBar/UsageMetricsView.swift"))
+        let rows = try XCTUnwrap(source.range(of: "ForEach("))
+        let beforeRows = source[..<rows.lowerBound]
+        let metricRows = source[rows.lowerBound...]
+        XCTAssertEqual(source.components(separatedBy: "presentation.observation()").count - 1, 1)
+        XCTAssertTrue(beforeRows.contains("let observation = presentation.observation()"))
+        XCTAssertFalse(metricRows.contains("presentation.observation()"))
+        XCTAssertTrue(metricRows.contains(".help(observation ?? metric.label)"))
+        XCTAssertTrue(metricRows.contains("else if let observation {"))
+    }
+
+    func testObservationReusePreservesFreshStaleCrossDayAndUnobservedText() throws {
+        let reading = try parse([metric(), metric(id: "other")])
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        XCTAssertNil(AccountReadingPresentation(reading: reading, at: now).observation(calendar: calendar))
+        let time = String(format: "%02d:%02d", calendar.component(.hour, from: now), calendar.component(.minute, from: now))
+        XCTAssertEqual(AccountReadingPresentation(reading: reading, at: now.addingTimeInterval(121)).observation(calendar: calendar),
+                       "上次 " + time)
+        let date = "\(calendar.component(.month, from: now))/\(calendar.component(.day, from: now)) "
+        XCTAssertEqual(AccountReadingPresentation(reading: reading, at: now.addingTimeInterval(86_400)).observation(calendar: calendar),
+                       "上次 " + date + time)
+        let unobserved = AccountReading(status: .unavailable, checkedAt: now, lastSuccessAt: nil, windows: [])
+        XCTAssertNil(AccountReadingPresentation(reading: unobserved, at: now).observation(calendar: calendar))
+    }
+
     func testUsageOnlySuccessHasNoInventedQuotaAndStalesByMetricObservation() throws {
         let r = try parse([metric()])
         XCTAssertTrue(r.isFresh(at: now)); XCTAssertTrue(r.windows.isEmpty); XCTAssertNil(r.credits)
