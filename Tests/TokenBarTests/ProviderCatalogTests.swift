@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import TokenBarWidgetShared
+@testable import TokenBarWidgetShared
 
 final class ProviderCatalogTests: XCTestCase {
     func testPackageResourceIncludesPresentationDefaults() {
@@ -81,6 +81,37 @@ final class ProviderCatalogTests: XCTestCase {
             let loaded = try ProviderCatalog.load(bundle: bundle, executableURL: nil)
             XCTAssertEqual(loaded.providerWeights, ProviderCatalog.shared.providerWeights)
         }
+    }
+
+    func testFallbackStopsAfter256DirectEntriesIncludingNonmatchingEntries() {
+        var visits = 0
+        let entries = AnyIterator<URL> {
+            visits += 1
+            guard visits <= 300 else { return nil }
+            let name = visits == 256 || visits == 257 ? "Synthetic\(visits)_TokenBarWidgetShared.bundle" : "unrelated-\(visits)"
+            return URL(fileURLWithPath: "/tmp").appendingPathComponent(name)
+        }
+        let candidates = ProviderCatalog.fallbackResourceURLs(entries: entries)
+        XCTAssertEqual(visits, 256)
+        XCTAssertEqual(candidates, [URL(fileURLWithPath: "/tmp/Synthetic256_TokenBarWidgetShared.bundle/providers.json")])
+    }
+
+    func testFallbackFindsResourceBundleWithoutDescendingIntoOtherDirectories() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let resourceBundle = directory.appendingPathComponent("Renamed_TokenBarWidgetShared.bundle")
+        let nestedBundle = directory.appendingPathComponent("unrelated/Nested_TokenBarWidgetShared.bundle")
+        for bundle in [resourceBundle, nestedBundle] {
+            try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        }
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Shared/providers.json")
+        let resource = resourceBundle.appendingPathComponent("providers.json")
+        try FileManager.default.copyItem(at: source, to: resource)
+        let candidates = ProviderCatalog.fallbackResourceURLs(in: directory)
+        XCTAssertTrue(candidates.contains(resource))
+        XCTAssertFalse(candidates.contains { $0.path.contains("Nested_") })
+        let loaded = try ProviderCatalog.decode(Data(contentsOf: XCTUnwrap(candidates.first { $0 == resource })))
+        XCTAssertEqual(loaded.providerWeights, ProviderCatalog.shared.providerWeights)
     }
 
     func testRejectsOversizeAndUnsupportedCatalog() throws {
