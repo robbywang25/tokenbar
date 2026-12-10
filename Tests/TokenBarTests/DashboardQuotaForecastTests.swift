@@ -150,4 +150,122 @@ final class DashboardQuotaForecastTests: XCTestCase {
         XCTAssertNotNil(cache.forecast(accountID: id, reading: current.reading!, now: now))
         XCTAssertEqual(cache.analysisCount, 5)
     }
+
+    @MainActor
+    func testCachedNegativeForecastRecoversAcrossEveryFutureTimeGate() throws {
+        for gate in ["observed", "to", "point", "start"] {
+            let cache = DashboardForecastCache(), id = UUID()
+            var value = reading()
+            var readyAt = now.addingTimeInterval(1)
+            switch gate {
+            case "observed":
+                value.lastSuccessAt = now.addingTimeInterval(59.5)
+                value.windows[0].usageTrend?.observedAt = now.addingTimeInterval(60.2)
+                value.windows[0].usageTrend?.balancePoints[5].at = now.addingTimeInterval(60.2)
+                value.windows[0].usageTrend?.to = now.addingTimeInterval(60.2)
+            case "to":
+                value.windows[0].usageTrend?.to = now.addingTimeInterval(120)
+                readyAt = now.addingTimeInterval(60)
+            case "point":
+                value.lastSuccessAt = now.addingTimeInterval(59.5)
+                value.windows[0].usageTrend?.observedAt = now.addingTimeInterval(59.5)
+                value.windows[0].usageTrend?.to = now.addingTimeInterval(60.2)
+                value.windows[0].usageTrend?.balancePoints[5].at = now.addingTimeInterval(60.2)
+            default:
+                value.windows[0].startsAt = readyAt
+            }
+            if gate == "observed" || gate == "point" {
+                let points = value.windows[0].usageTrend!.balancePoints
+                value.windows[0].usageTrend?.balancePoints = points.enumerated().map {
+                    QuotaBalancePoint(at: now.addingTimeInterval(Double($0.offset - 5) * 120 + 60.2),
+                        remaining: $0.element.remaining, connect: $0.element.connect)
+                }
+            }
+            let window = value.windows[0], trend = try XCTUnwrap(window.usageTrend)
+            XCTAssertTrue(value.isFresh(at: now), gate)
+            XCTAssertNil(trend.analysis(window: window, reading: value, now: now).forecast, gate)
+            XCTAssertNil(cache.forecast(accountID: id, reading: value, now: now), gate)
+            XCTAssertNotNil(trend.analysis(window: window, reading: value, now: readyAt).forecast, gate)
+            XCTAssertNotNil(cache.forecast(accountID: id, reading: value, now: readyAt), gate)
+            XCTAssertEqual(cache.analysisCount, 1, "Clock gates must not rescan history: \(gate)")
+        }
+    }
+
+    @MainActor
+    func testCachedForecastTracksSlidingWindowAtExactBoundary() throws {
+        let cache = DashboardForecastCache(), id = UUID()
+        var value = reading()
+        value.windows[0].remainingPercent = 1
+        value.windows[0].usageTrend?.balancePoints = stride(from: -1800.0, through: 0, by: 120).enumerated().map {
+            QuotaBalancePoint(at: now.addingTimeInterval($0.element), remaining: $0.offset == 0 ? 1.5 : 1, connect: $0.offset > 0)
+        }
+        let window = value.windows[0], trend = try XCTUnwrap(window.usageTrend)
+        XCTAssertNotNil(cache.forecast(accountID: id, reading: value, now: now))
+        XCTAssertNotNil(trend.analysis(window: window, reading: value, now: now).forecast)
+        let later = now.addingTimeInterval(0.001)
+        XCTAssertNil(trend.analysis(window: window, reading: value, now: later).forecast)
+        XCTAssertNil(cache.forecast(accountID: id, reading: value, now: later))
+        XCTAssertEqual(cache.analysisCount, 1)
+
+        // Sliding out a high-burn start can also change a forecast that remains valid.
+        var slower = value
+        slower.windows[0].usageTrend?.balancePoints[0].remaining = 2
+        slower.windows[0].usageTrend?.balancePoints[1].remaining = 1.5
+        let secondCache = DashboardForecastCache()
+        XCTAssertEqual(secondCache.forecast(accountID: id, reading: slower, now: now)?.text,
+            "按最近速度约 30 分钟后用完")
+        XCTAssertEqual(secondCache.forecast(accountID: id, reading: slower, now: later)?.text,
+            "按最近速度约 56 分钟后用完")
+        XCTAssertEqual(secondCache.analysisCount, 1)
+    }
+
+    func testReadingRevisionDoesNotChangePersistenceOrValueEquality() throws {
+        let original = ReadingCache(sourceSignature: "synthetic", reading: reading())
+        var sameValue = original
+        sameValue.reading = original.reading
+        XCTAssertNotEqual(sameValue.readingRevision, original.readingRevision)
+        XCTAssertEqual(sameValue, original)
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        XCTAssertEqual(try encoder.encode(sameValue), try encoder.encode(original))
+        let decoded = try JSONDecoder().decode(ReadingCache.self, from: encoder.encode(original))
+        XCTAssertEqual(decoded, original)
+        XCTAssertNotEqual(decoded.readingRevision, original.readingRevision)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(original)) as? [String: Any])
+        XCTAssertNil(object["readingRevision"])
+    }
+
+    @MainActor
+    func testSameNamedWindowsIncludeModelInTextAndAccessibility() throws {
+        var value = reading()
+        value.windows[0].group = "additional"; value.windows[0].model = "Model A"
+        var other = value.windows[0]; other.id = "other"; other.model = "Model B"
+        other.resetsAt = now.addingTimeInterval(60)
+        value.windows.append(other)
+        let result = try XCTUnwrap(forecast(value))
+        XCTAssertEqual(result.text, "附加 · 每周 · Model A：按最近速度约 3 小时后用完")
+        XCTAssertEqual(result.accessibilityLabel, "附加 · 每周 · Model A，按最近速度约 3 小时后用完，预计早于下次重置")
+    }
+
+    func testMinuteRoundingUsesHoursAtRoundedSixty() {
+        for minutes in [59.5, 59.9, 60.0] {
+            XCTAssertEqual(DashboardQuotaForecast(windowTitle: "每周", minutesLeft: minutes, multipleWindows: false).text,
+                "按最近速度约 1 小时后用完")
+        }
+        XCTAssertEqual(DashboardQuotaForecast(windowTitle: "每周", minutesLeft: 59.49, multipleWindows: false).text,
+            "按最近速度约 59 分钟后用完")
+    }
+
+    @MainActor
+    func testMetadataWritesPreserveForecastEvenWhenUnrelatedValueIsNaN() {
+        let cache = DashboardForecastCache(), id = UUID()
+        var value = reading(); value.credits = .nan
+        let previous = ReadingCache(sourceSignature: "synthetic", reading: value)
+        XCTAssertNotNil(cache.forecast(accountID: id, reading: value, now: now))
+        var current = previous
+        let account = AccountConfig(provider: .snapshot, name: "Synthetic", method: .snapshotFile, location: "/synthetic.json")
+        current.menu = MenuReadingCache(account: account, reading: value)
+        cache.invalidate(previous: [id: previous], current: [id: current])
+        XCTAssertNotNil(cache.forecast(accountID: id, reading: value, now: now))
+        XCTAssertEqual(cache.analysisCount, 1, "Metadata writes must not compare or invalidate the unchanged reading")
+    }
 }

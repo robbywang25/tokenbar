@@ -56,12 +56,16 @@ final class AppStore: ObservableObject {
         set {
             let byID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             var updated = readingCache
-            for id in updated.keys { updated[id]?.reading = nil }
+            for id in updated.keys where newValue[id] == nil && updated[id]?.reading != nil {
+                updated[id]?.reading = nil
+            }
             for (id, reading) in newValue {
                 guard let account = byID[id] else { continue }
                 let signature = AccountEmail.sourceSignature(account)
                 if updated[id]?.sourceSignature != signature { updated[id] = ReadingCache(sourceSignature: signature) }
-                updated[id]?.reading = reading
+                // A bulk assignment compares each account once, preserving the
+                // revisions (and prepared forecasts) of unchanged readings.
+                if updated[id]?.reading != reading { updated[id]?.reading = reading }
             }
             readingCache = updated
         }

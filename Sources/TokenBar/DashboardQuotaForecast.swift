@@ -6,7 +6,7 @@ struct DashboardQuotaForecast: Equatable {
 
     init(windowTitle: String, minutesLeft: Double, multipleWindows: Bool) {
         let duration: String
-        if minutesLeft < 60 {
+        if minutesLeft.rounded() < 60 {
             duration = "\(max(1, minutesLeft.rounded()).formatted(.number.precision(.fractionLength(0)))) 分钟"
         } else {
             let hours = max(0.1, (minutesLeft / 60 * 10).rounded() / 10)
@@ -19,13 +19,12 @@ struct DashboardQuotaForecast: Equatable {
 }
 
 /// Analyze each new account reading once. Rendering and clock ticks only check
-/// freshness and age the cached estimate; they never walk historical points.
+/// freshness and locate the current 30-minute segment; they never walk historical points.
 @MainActor
 final class DashboardForecastCache {
     private struct Candidate {
         let windowTitle: String
-        let runsOutAt: Date
-        let freshUntil: Date
+        let projection: PreparedQuotaForecast
     }
     private struct Entry {
         let analyzedAt: Date
@@ -36,11 +35,11 @@ final class DashboardForecastCache {
     private(set) var analysisCount = 0
 
     func invalidate(previous: [UUID: ReadingCache], current: [UUID: ReadingCache]) {
-        // Compare only on writes, never from a SwiftUI body. Also invalidate a
-        // changed source even when it happens to return the same timestamps.
+        // Revisions change on reading writes, including same-timestamp corrections.
+        // Menu/email writes retain the revision and never deep-compare history.
         for id in Array(entries.keys) {
             if previous[id]?.sourceSignature != current[id]?.sourceSignature ||
-                previous[id]?.reading != current[id]?.reading {
+                previous[id]?.readingRevision != current[id]?.readingRevision {
                 entries.removeValue(forKey: id)
             }
         }
@@ -56,20 +55,20 @@ final class DashboardForecastCache {
             let candidates = windows.compactMap { window -> Candidate? in
                 guard let trend = window.usageTrend else { return nil }
                 analysisCount += 1
-                let analysis = trend.analysis(window: window, reading: reading, now: now)
-                guard analysis.status == "ready", let forecast = analysis.forecast,
-                      forecast.beforeReset == true, forecast.burnPerHour.isFinite, forecast.burnPerHour > 0,
-                      forecast.minutesLeft.isFinite, forecast.minutesLeft > 0,
-                      let observed = trend.observedAt, let last = trend.balancePoints.last else { return nil }
-                return Candidate(windowTitle: window.title, runsOutAt: now.addingTimeInterval(forecast.minutesLeft * 60),
-                    freshUntil: min(observed, last.at).addingTimeInterval(120))
+                guard let projection = trend.preparedForecast(window: window, reading: reading) else { return nil }
+                let title = window.title + (window.model.map { " · " + $0 } ?? "")
+                return Candidate(windowTitle: title, projection: projection)
             }
             entry = Entry(analyzedAt: now, multipleWindows: windows.count > 1, candidates: candidates)
             entries[accountID] = entry
         }
-        guard let first = entry.candidates.filter({ now <= $0.freshUntil && $0.runsOutAt > now })
-            .min(by: { $0.runsOutAt < $1.runsOutAt }) else { return nil }
-        return DashboardQuotaForecast(windowTitle: first.windowTitle,
-            minutesLeft: first.runsOutAt.timeIntervalSince(now) / 60, multipleWindows: entry.multipleWindows)
+        let forecasts = entry.candidates.compactMap { candidate -> (String, QuotaForecast)? in
+            guard let forecast = candidate.projection.forecast(at: now), forecast.beforeReset == true,
+                  forecast.burnPerHour.isFinite, forecast.burnPerHour > 0 else { return nil }
+            return (candidate.windowTitle, forecast)
+        }
+        guard let first = forecasts.min(by: { $0.1.minutesLeft < $1.1.minutesLeft }) else { return nil }
+        return DashboardQuotaForecast(windowTitle: first.0,
+            minutesLeft: first.1.minutesLeft, multipleWindows: entry.multipleWindows)
     }
 }
