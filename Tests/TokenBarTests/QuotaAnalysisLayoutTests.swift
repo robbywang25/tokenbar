@@ -5,6 +5,113 @@ import XCTest
 
 final class QuotaAnalysisLayoutTests: XCTestCase {
     @MainActor
+    func testEachBodyBuildsRowsAndCalendarOnceForThousandAccounts() throws {
+        try withLargeAnalysisStore { store, selection in
+            var builds: [QuotaAnalysisProjectionStep: Int] = [:]
+            let view = QuotaAnalysisView(store: store, initialSelection: selection,
+                projectionDidBuild: { builds[$0, default: 0] += 1 })
+            _ = view.body
+            XCTAssertEqual(builds[.rows], 1, "Pickers, comparison and recap must share this render's rows.")
+            XCTAssertEqual(builds[.calendar], 1, "Both plotted accounts must share this render's calendar events.")
+            builds = [:]
+            store.readings.removeValue(forKey: store.accounts[0].id)
+            _ = view.body
+            XCTAssertEqual(builds[.rows], 1, "A new body must rebuild from the current store rather than reuse stale rows.")
+        }
+    }
+
+    @MainActor
+    func testThousandAccountProjectionPreservesSelectionComparisonAndObservedMarkers() throws {
+        try withLargeAnalysisStore { store, selection in
+            let account = store.accounts[0]
+            let reading = try XCTUnwrap(store.readings[account.id])
+            let archivedReset = store.now.addingTimeInterval(-900)
+            store.resetCalendarHistory.mergeSynced([
+                QuotaResetRecord(id: "weekly", label: "weekly", group: "default", resetsAt: archivedReset)
+            ], account: account, reading: reading, at: store.now)
+            let projection = QuotaAnalysisProjection(store: store, selection: selection)
+            let legacyRows = store.orderedAccounts.filter(\.enabled).flatMap { account -> [QuotaAnalysisRow] in
+                guard let reading = store.readings[account.id] else { return [] }
+                return reading.visibleWindows.compactMap { window in
+                    QuotaAnalysisRow(account: account, reading: reading, window: window,
+                        accountLabel: store.accountRegistry.accountIdentityLabel(account),
+                        product: store.quotaProduct(for: account, reading: reading),
+                        verifiedEmail: store.accountRegistry.accountEmail(account))
+                }
+            }
+            XCTAssertEqual(projection.rows.count, 3_000)
+            XCTAssertEqual(projection.rows.map(\.id), legacyRows.map(\.id))
+            XCTAssertEqual(projection.rows.map(\.accountLabel), legacyRows.map(\.accountLabel))
+            XCTAssertEqual(projection.rows.map(\.verifiedEmail), legacyRows.map(\.verifiedEmail))
+            XCTAssertEqual(projection.selected?.id, selection.selected(in: legacyRows)?.id)
+            XCTAssertEqual(projection.windowChoices.map { $0.window.id }, ["session", "weekly", "monthly"])
+            let selected = try XCTUnwrap(projection.selected)
+            let legacyCandidates = legacyRows.filter { selected.isComparable(to: $0) }
+            XCTAssertEqual(projection.comparisonCandidates.count, 999)
+            XCTAssertEqual(projection.comparisonCandidates.map(\.id), legacyCandidates.map(\.id))
+            XCTAssertEqual(projection.comparison?.account.id, store.accounts[1].id)
+            XCTAssertEqual(projection.events, store.calendarModel(at: store.now).events)
+            XCTAssertEqual(selected.resetMarkers(in: projection.events, from: store.now.addingTimeInterval(-3_600),
+                to: store.now, now: store.now), [archivedReset, store.now.addingTimeInterval(-300)])
+            XCTAssertEqual(projection.comparison?.resetMarkers(in: projection.events,
+                from: store.now.addingTimeInterval(-3_600), to: store.now, now: store.now), [store.now.addingTimeInterval(-300)])
+
+            // A new render must honor changed readings, account switches and archive identity guards.
+            store.readings[account.id]?.identityKey = "replacement-identity"
+            store.accounts[1].enabled = false
+            let updated = QuotaAnalysisProjection(store: store, selection: selection)
+            XCTAssertEqual(updated.rows.count, 2_997)
+            XCTAssertNil(updated.comparison)
+            XCTAssertEqual(updated.selected?.resetMarkers(in: updated.events,
+                from: store.now.addingTimeInterval(-3_600), to: store.now, now: store.now), [store.now.addingTimeInterval(-300)])
+            XCTAssertEqual(projection.rows.count, 3_000, "The previous render remains an immutable value snapshot.")
+        }
+    }
+
+    @MainActor
+    func testMeasureThousandAccountAnalysisBody() throws {
+        try withLargeAnalysisStore { store, selection in
+            let view = QuotaAnalysisView(store: store, initialSelection: selection)
+            measure { _ = view.body }
+        }
+    }
+
+    @MainActor
+    private func withLargeAnalysisStore(_ action: (AppStore, QuotaAnalysisSelection) throws -> Void) throws {
+        let suite = "TokenBar.LargeQuotaAnalysis." + UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { preferences.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        let store = AppStore(directory: directory, startTimers: false, defaults: preferences)
+        defer { store.stop() }
+        let now = Date(timeIntervalSince1970: 1_793_155_200)
+        store.now = now
+        let trend = QuotaUsageTrend(status: "ready", from: now.addingTimeInterval(-3_600), to: now, bucketSeconds: 300,
+            balancePoints: [QuotaBalancePoint(at: now.addingTimeInterval(-600), remaining: 80, connect: false),
+                            QuotaBalancePoint(at: now, remaining: 75, connect: true)],
+            totalUsed: 5, coverageSeconds: 600, observedAt: now)
+        let windows = ["session", "weekly", "monthly"].map { id in
+            QuotaWindow(id: id, label: id, remainingPercent: 75, resetsAt: now.addingTimeInterval(3_600),
+                startsAt: now.addingTimeInterval(-3_600), usageTrend: trend)
+        }
+        store.accounts = (0..<1_000).map { index in
+            AccountConfig(provider: .codex, name: "Synthetic \(index)", method: .localFile,
+                location: directory.appendingPathComponent("unused-\(index)").path)
+        }
+        for (index, account) in store.accounts.enumerated() {
+            let reset = QuotaResetRecord(id: "weekly", label: "weekly", group: "default", resetsAt: now.addingTimeInterval(-300))
+            store.readings[account.id] = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+                windows: windows, email: "account-\(index)@example.test", identityKey: account.id.uuidString,
+                resetHistory: [reset])
+        }
+        let selection = QuotaAnalysisSelection(accountID: store.accounts[0].id.uuidString,
+            windowKey: try XCTUnwrap(QuotaWindowSemantics(windows[1])).selectionKey,
+            comparisonID: store.accounts[1].id.uuidString)
+        try action(store, selection)
+    }
+
+    @MainActor
     func testExportPresentationKeepsHostAcrossRefreshAndRestoresOrdinaryDismissal() async throws {
         let suite = "TokenBar.QuotaExportPolicy." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

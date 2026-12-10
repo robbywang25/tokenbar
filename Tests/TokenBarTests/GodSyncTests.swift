@@ -3,6 +3,142 @@ import XCTest
 @testable import TokenBar
 
 final class GodSyncTests: XCTestCase {
+    @MainActor
+    func testJournalLoadingRunsOffMainAndAllowsMainActorWork() async throws {
+        let backend = SyncBackend(); SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture(); defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let heartbeat = expectation(description: "main actor ran during journal loading")
+        let workspace = fixture.workspace { file in
+            XCTAssertFalse(Thread.isMainThread, "file validation, reading and decoding must run off the main thread")
+            let gate = DispatchSemaphore(value: 0)
+            Task { @MainActor in heartbeat.fulfill(); gate.signal() }
+            XCTAssertEqual(gate.wait(timeout: .now() + 1), .success, "main actor must remain responsive while loading")
+            return GodSyncJournalLoader.load(file)
+        }
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        await fulfillment(of: [heartbeat], timeout: 3)
+        XCTAssertTrue(workspace.authentication.hasSession)
+        XCTAssertFalse(workspace.store.accounts.isEmpty)
+    }
+
+    func testJournalFileLoaderReadsSyntheticJournalAndPreservesFailedFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("sync-journal.json")
+        let missing = GodSyncJournalLoader.load(file)
+        XCTAssertEqual(missing.journal, GodSyncJournal()); XCTAssertFalse(missing.existed); XCTAssertFalse(missing.failed)
+        let journal = GodSyncJournal(remote: GodSyncDocument(revision: 12, records: [
+            "p:refreshSeconds": preference("refreshSeconds", .number(15))]),
+            pending: ["p:calendarTimeZone": preference("calendarTimeZone", .string("UTC"))], initialized: true)
+        let bytes = try JSONEncoder().encode(journal)
+        try bytes.write(to: file)
+        let loaded = GodSyncJournalLoader.load(file)
+        XCTAssertEqual(loaded.journal, journal); XCTAssertTrue(loaded.existed); XCTAssertFalse(loaded.failed)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        for invalid in [Data("{broken".utf8), try JSONEncoder().encode(GodSyncJournal(remote: GodSyncDocument(schemaVersion: 99)))] {
+            try invalid.write(to: file)
+            let failed = GodSyncJournalLoader.load(file)
+            XCTAssertTrue(failed.failed); XCTAssertEqual(failed.journal, GodSyncJournal())
+            XCTAssertEqual(try Data(contentsOf: file), invalid, "failed loads preserve the original journal")
+        }
+        // A sparse file exercises the real 64 MiB boundary without a large allocation.
+        let largeFile = directory.appendingPathComponent("oversize.json")
+        XCTAssertTrue(FileManager.default.createFile(atPath: largeFile.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: largeFile)
+        try handle.truncate(atOffset: UInt64(GodSyncJournalLoader.maximumBytes + 1)); try handle.close()
+        XCTAssertTrue(GodSyncJournalLoader.load(largeFile).failed)
+        XCTAssertEqual(try largeFile.resourceValues(forKeys: [.fileSizeKey]).fileSize, GodSyncJournalLoader.maximumBytes + 1)
+        try bytes.write(to: file)
+        let link = directory.appendingPathComponent("link.json")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        XCTAssertTrue(GodSyncJournalLoader.load(link).failed)
+        XCTAssertTrue(GodSyncJournalLoader.load(directory).failed)
+    }
+
+    @MainActor
+    func testCorruptJournalActivationPreservesFileAndDisablesJournalWrites() async throws {
+        let backend = SyncBackend(); SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture(); defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let profile = fixture.profileDirectory()
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let file = profile.appendingPathComponent("sync-journal.json"), original = Data("{broken".utf8)
+        try original.write(to: file)
+        let workspace = fixture.workspace(); defer { workspace.stop() }
+        await workspace.authentication.restore()
+        XCTAssertEqual(workspace.store.directory.path, profile.path)
+        XCTAssertEqual(workspace.syncMessage, "本机同步记录未能读取，原文件已保留。")
+        workspace.setSyncSwitches(false)
+        await workspace.synchronize()
+        XCTAssertTrue(workspace.syncSwitches)
+        XCTAssertEqual(workspace.journalWriteCount, 0)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+
+    @MainActor
+    func testLogoutDuringJournalLoadCannotRestoreOldProfile() async throws {
+        let backend = SyncBackend(); SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture(); defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let started = expectation(description: "journal load started"), gate = DispatchSemaphore(value: 0)
+        let workspace = fixture.workspace { file in
+            started.fulfill()
+            XCTAssertEqual(gate.wait(timeout: .now() + 5), .success)
+            return GodSyncJournalLoader.load(file)
+        }
+        defer { gate.signal(); workspace.stop() }
+        let restore = Task { await workspace.authentication.restore() }
+        await fulfillment(of: [started], timeout: 3)
+        workspace.authentication.signOut()
+        gate.signal(); await restore.value
+        XCTAssertNil(workspace.authentication.user)
+        XCTAssertEqual(workspace.store.directory, fixture.root)
+        XCTAssertTrue(workspace.store.accounts.isEmpty)
+        XCTAssertNil(workspace.syncMessage); XCTAssertNil(workspace.lastSynced)
+        XCTAssertEqual(workspace.journalWriteCount, 0)
+    }
+
+    @MainActor
+    func testOldJournalResultCannotOverwriteNewProfile() async throws {
+        let backend = SyncBackend(); SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture(); defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let oldDirectory = fixture.profileDirectory()
+        try FileManager.default.createDirectory(at: oldDirectory, withIntermediateDirectories: true)
+        let oldFile = oldDirectory.appendingPathComponent("sync-journal.json"), corrupt = Data("{broken".utf8)
+        try corrupt.write(to: oldFile)
+        let started = expectation(description: "old journal load started"), gate = DispatchSemaphore(value: 0)
+        let workspace = fixture.workspace { file in
+            if file == oldFile {
+                started.fulfill()
+                XCTAssertEqual(gate.wait(timeout: .now() + 5), .success)
+            }
+            return GodSyncJournalLoader.load(file)
+        }
+        defer { gate.signal(); workspace.stop() }
+        let oldRestore = Task { await workspace.authentication.restore() }
+        await fulfillment(of: [started], timeout: 3)
+        workspace.authentication.signOut()
+        let token = GodToken(accessToken: "synthetic-access-" + SyncFixture.otherID,
+            refreshToken: "synthetic-refresh-" + SyncFixture.otherID, expiresAt: Date().addingTimeInterval(300),
+            configuration: SyncFixture.configuration, user: GodUser(id: SyncFixture.otherID, label: "Fixture user", quotaAccess: false))
+        fixture.tokenBytes = try JSONEncoder().encode(token)
+        await workspace.authentication.restore()
+        let newDirectory = workspace.store.directory
+        XCTAssertNotEqual(newDirectory.path, fixture.root.path); XCTAssertNotEqual(newDirectory.path, oldDirectory.path)
+        XCTAssertEqual(workspace.authentication.user?.id, SyncFixture.otherID)
+        let writes = workspace.journalWriteCount
+        gate.signal(); await oldRestore.value
+        XCTAssertEqual(workspace.store.directory, newDirectory)
+        XCTAssertEqual(workspace.journalWriteCount, writes)
+        XCTAssertNil(workspace.syncMessage, "an obsolete corrupt journal must not poison the new profile")
+        XCTAssertEqual(try Data(contentsOf: oldFile), corrupt)
+        await workspace.synchronize()
+        XCTAssertNil(workspace.syncMessage)
+        // The fixture owns both synthetic preference domains used by this test.
+        let suite = "wang.robby.tokenbar.god." + GodAuthentication.digest(newDirectory.path)
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+    }
+
     func testDeviceGrantAndConfigurationRejectForeignOriginsAndUnexpectedAuthority() throws {
         let config = SyncFixture.configuration
         try config.validate(origin: SyncFixture.origin)
@@ -583,11 +719,15 @@ private final class SyncFixture {
                                        write: { data, _ in self.tokenBytes = data }, delete: { _ in self.tokenBytes = nil })
         return GodAuthentication(directory: root, http: GodHTTP(configuration: session), storage: storage)
     }
-    @MainActor func workspace() -> GodWorkspace {
+    @MainActor func workspace(journalLoader: @escaping @Sendable (URL) -> GodSyncJournalLoad = { GodSyncJournalLoader.load($0) }) -> GodWorkspace {
         let session = URLSessionConfiguration.ephemeral; session.protocolClasses = [SyncURLProtocol.self]
         let storage = GodSessionStorage(read: { _ in guard let data = self.tokenBytes else { throw GodError.signedOut }; return data },
                                        write: { data, _ in self.tokenBytes = data }, delete: { _ in self.tokenBytes = nil })
-        return GodWorkspace(directory: root, defaults: UserDefaults(suiteName: suite)!, http: GodHTTP(configuration: session), storage: storage, startTimers: false)
+        return GodWorkspace(directory: root, defaults: UserDefaults(suiteName: suite)!, http: GodHTTP(configuration: session), storage: storage, startTimers: false, journalLoader: journalLoader)
+    }
+    func profileDirectory() -> URL {
+        let hash = GodAuthentication.digest(Self.configuration.apiURL + "\n" + userID)
+        return root.appendingPathComponent("GodProfiles").appendingPathComponent(hash)
     }
     func remove() {
         UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)

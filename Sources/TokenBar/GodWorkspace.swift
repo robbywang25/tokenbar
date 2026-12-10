@@ -18,6 +18,7 @@ final class GodWorkspace: ObservableObject {
     private let base: URL
     private let localDefaults: UserDefaults
     private let startTimers: Bool
+    private let journalLoader: @Sendable (URL) -> GodSyncJournalLoad
     private var profile: URL?
     private var epoch = 0
     private var applying = false
@@ -38,9 +39,10 @@ final class GodWorkspace: ObservableObject {
     private static let godID = CloudQuotaSource.godID
     private static let sharedID = CloudQuotaSource.sharedID
 
-    init(directory: URL? = nil, defaults: UserDefaults = .standard, http: GodHTTP = GodHTTP(), storage: GodSessionStorage = .live, startTimers: Bool = true) {
+    init(directory: URL? = nil, defaults: UserDefaults = .standard, http: GodHTTP = GodHTTP(), storage: GodSessionStorage = .live, startTimers: Bool = true,
+         journalLoader: @escaping @Sendable (URL) -> GodSyncJournalLoad = { GodSyncJournalLoader.load($0) }) {
         base = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("TokenBar")
-        localDefaults = defaults; self.startTimers = startTimers
+        localDefaults = defaults; self.startTimers = startTimers; self.journalLoader = journalLoader
         store = AppStore(directory: base, startTimers: startTimers, defaults: defaults)
         authentication = GodAuthentication(directory: base, http: http, storage: storage)
         authentication.onSignIn = { [weak self] user, config in try await self?.activate(user, configuration: config) }
@@ -71,19 +73,18 @@ final class GodWorkspace: ObservableObject {
             defaults.set(blocked.sorted(), forKey: "blockedQuotaSourceIDs.v1")
         }
         let stateFile = directory.appendingPathComponent("sync-journal.json")
-        journalReadFailed = false
-        do {
-            if FileManager.default.fileExists(atPath: stateFile.path) {
-                let properties = try stateFile.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
-                guard properties.isRegularFile == true, properties.isSymbolicLink != true, (properties.fileSize ?? Int.max) <= 64 * 1024 * 1024 else { throw GodError.storage }
-                journal = try JSONDecoder().decode(GodSyncJournal.self, from: Data(contentsOf: stateFile))
-                try journal.remote.validate()
-            } else { journal = GodSyncJournal() }
-        } catch { journal = GodSyncJournal(); journalReadFailed = true }
-        persistedJournal = journalReadFailed ? nil : (FileManager.default.fileExists(atPath: stateFile.path) ? journal : nil)
-        syncFailures = 0; syncRetryAt = nil
+        // Invalidate old work before suspension. Only value data crosses the
+        // detached task boundary; no workspace or AppStore state is captured.
         stopSyncSchedule()
         editTask?.cancel(); editTask = nil
+        let loader = journalLoader
+        let loaded = await Task.detached(priority: .userInitiated) { loader(stateFile) }.value
+        try Task.checkCancellation()
+        guard epoch == run, authentication.user == user, authentication.hasSession else { return }
+        journal = loaded.journal
+        journalReadFailed = loaded.failed
+        persistedJournal = loaded.existed && !loaded.failed ? loaded.journal : nil
+        syncFailures = 0; syncRetryAt = nil
         profile = directory; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
         isSyncing = false; applying = false; lastSynced = nil; syncMessage = nil
         if journalReadFailed { syncMessage = "本机同步记录未能读取，原文件已保留。" }
@@ -278,7 +279,7 @@ final class GodWorkspace: ObservableObject {
     }
 
     func setSyncSwitches(_ enabled: Bool) {
-        guard profile != nil, !journalReadFailed else { return }
+        guard profile != nil, !preparing, !journalReadFailed else { return }
         syncSwitches = enabled; store.preferences.set(enabled, forKey: "syncSwitches.v1")
         journal.discardSwitchEdits()
         do {
