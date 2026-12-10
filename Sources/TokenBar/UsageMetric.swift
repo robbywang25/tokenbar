@@ -45,6 +45,7 @@ struct UsageMetric: Codable, Equatable, Identifiable {
             guard let id = row["id"] as? String, id.range(of: "\\A[A-Za-z0-9_-]{1,64}\\z", options: .regularExpression) != nil,
                   ids.insert(id).inserted, let label = row["label"] as? String, (1...64).contains(label.count),
                   label.rangeOfCharacter(from: .controlCharacters) == nil,
+                  label.range(of: "bearer|secret|eyJ|sk-", options: [.caseInsensitive, .regularExpression]) == nil,
                   let value = ProviderClient.number(row["value"]), value >= 0, value <= 9_007_199_254_740_991, value.rounded() == value,
                   let unit = row["unit"] as? String, ["requests", "tokens"].contains(unit),
                   let start = QuotaUsageTrend.instant(row["startsAt"]), let end = QuotaUsageTrend.instant(row["endsAt"]),

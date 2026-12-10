@@ -78,6 +78,118 @@ final class HistoryRangeTests: XCTestCase {
         }
     }
 
+    private func syntheticCatalog(accounts: Int, windows: Int, range: QuotaHistoryRange) -> SnapshotCatalog {
+        SnapshotCatalog(entries: (0..<accounts).map { account in
+            let quotas = (0..<windows).map { index in
+                QuotaWindow(id: "window-\(index)", label: "窗口 \(index)", remainingPercent: 75,
+                    resetsAt: now.addingTimeInterval(3600), startsAt: now.addingTimeInterval(-3600),
+                    usageTrend: QuotaUsageTrend(status: "ready", from: now.addingTimeInterval(-range.duration),
+                        to: now, bucketSeconds: range == .hour ? 300 : 3600, balancePoints: [],
+                        totalUsed: Double(account * windows + index), coverageSeconds: 120, observedAt: now))
+            }
+            var reading = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+                windows: quotas, credits: Double(account), email: "account-\(account)@example.test")
+            reading.resetHistoryIdentity = epoch
+            reading.product = "codex"
+            reading.sourceCollectedAt = now
+            return SnapshotCatalog.Entry(id: "account-\(account)", serviceLabel: "合成账号", reading: reading)
+        })
+    }
+
+    func testLargeRangeMergeKeepsAccountAndExactWindowBoundaries() {
+        let base = syntheticCatalog(accounts: 16, windows: 64, range: .hour)
+        var history = syntheticCatalog(accounts: 16, windows: 64, range: .day)
+        var expected = base
+        for account in history.entries.indices {
+            switch account % 8 {
+            case 1: history.entries[account].reading.resetHistoryIdentity = "different-epoch"
+            case 2: history.entries[account].reading.product = "another-product"
+            case 3: history.entries[account].reading.email = "another@example.test"
+            case 4: history.entries[account].reading.lastSuccessAt = now.addingTimeInterval(1)
+            case 5: history.entries[account].id = "unrelated-\(account)"
+            case 6: history.entries[account].reading.resetHistoryIdentity = nil
+            default: break
+            }
+            for index in history.entries[account].reading.windows.indices {
+                switch index % 12 {
+                case 1: history.entries[account].reading.windows[index].id = "missing-\(index)"
+                case 2: history.entries[account].reading.windows[index].group = "additional"
+                case 3: history.entries[account].reading.windows[index].model = "other-model"
+                case 4: history.entries[account].reading.windows[index].unit = "requests"
+                case 5: history.entries[account].reading.windows[index].label = "另一窗口"
+                case 6: history.entries[account].reading.windows[index].startsAt = now
+                case 7: history.entries[account].reading.windows[index].resetsAt = now
+                case 8: history.entries[account].reading.windows[index].remainingPercent = 74
+                case 9: history.entries[account].reading.windows[index].unlimited = true
+                case 10: history.entries[account].reading.windows[index].usageTrend?.from = now.addingTimeInterval(-3600)
+                case 11: history.entries[account].reading.windows[index].usageTrend = nil
+                default:
+                    if account % 8 == 0 || account % 8 == 7 {
+                        expected.entries[account].reading.windows[index].usageTrend = history.entries[account].reading.windows[index].usageTrend
+                    }
+                }
+            }
+            history.entries[account].reading.windows.reverse()
+        }
+        history.entries.reverse()
+        let merged = base.mergingHistory(history, range: .day)
+        XCTAssertEqual(merged.entries.map(\.id), base.entries.map(\.id))
+        XCTAssertEqual(merged.entries.map(\.reading), expected.entries.map(\.reading),
+            "Only histories with the same account observation and exact window definition may replace base trends")
+    }
+
+    func testRangeMergeKeepsFirstDuplicateWindowEvenWhenItCannotMerge() {
+        let base = syntheticCatalog(accounts: 1, windows: 2, range: .hour)
+        var history = syntheticCatalog(accounts: 1, windows: 2, range: .day)
+        let first = history.entries[0].reading.windows[0]
+        var duplicate = first
+        duplicate.usageTrend?.totalUsed = 999
+        history.entries[0].reading.windows.insert(duplicate, at: 1)
+        XCTAssertEqual(base.mergingHistory(history, range: .day).entries[0].reading.windows[0].usageTrend, first.usageTrend)
+        history.entries[0].reading.windows[0].label = "不匹配"
+        let merged = base.mergingHistory(history, range: .day)
+        XCTAssertEqual(merged.entries[0].reading.windows[0], base.entries[0].reading.windows[0],
+            "An incompatible first duplicate must not fall through to a later matching duplicate")
+        XCTAssertEqual(merged.entries[0].reading.windows[1], history.entries[0].reading.windows[2])
+    }
+
+    func testRangeMergeWindowLookupScaling() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TOKENBAR_HISTORY_PERF"] == "1",
+            "Opt-in history lookup scaling regression")
+        // Missing IDs force the old first(where:) lookup to inspect every candidate.
+        // Normalize by window count so the assertion measures lookup scaling rather than machine speed.
+        func fixture(_ count: Int) -> (SnapshotCatalog, SnapshotCatalog) {
+            let base = syntheticCatalog(accounts: 1000, windows: count, range: .hour)
+            var other = syntheticCatalog(accounts: 1000, windows: count, range: .day)
+            for account in other.entries.indices {
+                for index in other.entries[account].reading.windows.indices {
+                    other.entries[account].reading.windows[index].id = "absent-\(index)"
+                }
+            }
+            return (base, other)
+        }
+        let small = fixture(8), large = fixture(64)
+        func elapsed(_ fixture: (SnapshotCatalog, SnapshotCatalog)) -> Double {
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = fixture.0.mergingHistory(fixture.1, range: .day)
+            let duration = ProcessInfo.processInfo.systemUptime - start
+            XCTAssertEqual(result.entries.count, 1000)
+            XCTAssertEqual(result.entries[999].reading.windows.last?.usageTrend?.range, .hour)
+            return duration
+        }
+        _ = elapsed(small); _ = elapsed(large)
+        var smallSamples: [Double] = [], largeSamples: [Double] = []
+        for _ in 0..<7 {
+            smallSamples.append(elapsed(small))
+            largeSamples.append(elapsed(large))
+        }
+        let smallMedian = smallSamples.sorted()[3], largeMedian = largeSamples.sorted()[3]
+        let perWindowRatio = largeMedian / smallMedian / 8
+        print("HISTORY_PERF accounts=1000 smallWindows=8 largeWindows=64 samples=7 smallMedianMs=\(smallMedian * 1000) largeMedianMs=\(largeMedian * 1000) perWindowRatio=\(perWindowRatio)")
+        XCTAssertLessThan(perWindowRatio, 3,
+            "Increasing candidate windows eightfold must not make each lookup scale linearly")
+    }
+
     @MainActor
     func testSingleAccountSnapshotLoadsRangesWithoutBecomingADiscoverySubscription() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

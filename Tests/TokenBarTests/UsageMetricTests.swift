@@ -8,8 +8,8 @@ final class UsageMetricTests: XCTestCase {
     private func metric() -> [String: Any] {
         ["id": "project-requests", "label": "项目请求", "value": 42, "unit": "requests", "startsAt": stamp(-86400), "endsAt": stamp(), "observedAt": stamp()]
     }
-    private func parse(_ metrics: [Any]) throws -> AccountReading {
-        let document: [String: Any] = ["status": "connected", "product": "gemini-api", "checkedAt": stamp(), "lastSuccessAt": stamp(), "sourceCollectedAt": stamp(), "windows": [], "usageMetrics": metrics]
+    private func parse(_ metrics: [Any], windows: [[String: Any]] = []) throws -> AccountReading {
+        let document: [String: Any] = ["status": "connected", "product": "gemini-api", "checkedAt": stamp(), "lastSuccessAt": stamp(), "sourceCollectedAt": stamp(), "windows": windows, "usageMetrics": metrics]
         return try ProviderClient.parseSnapshot(JSONSerialization.data(withJSONObject: document), at: now)
     }
     func testUsageOnlySuccessHasNoInventedQuotaAndStalesByMetricObservation() throws {
@@ -35,5 +35,32 @@ final class UsageMetricTests: XCTestCase {
         XCTAssertThrowsError(try parse([wrong]))
         XCTAssertThrowsError(try parse([metric(), metric()]))
         XCTAssertThrowsError(try parse([]))
+    }
+
+    func testCredentialStyleLabelsAreRejectedWithoutDiscardingValidQuota() throws {
+        let windows: [[String: Any]] = [["id": "weekly", "label": "每周", "remainingPercent": 75]]
+        for label in ["Bearer synthetic-token", "bEaReR synthetic-token", "eyJsynthetic.payload", "EYJSYNTHETIC",
+                      "sk-synthetic-key", "SK-SYNTHETIC", "项目 secret synthetic", "项目 bearer synthetic"] {
+            var unsafe = metric(); unsafe["label"] = label
+            XCTAssertNil(UsageMetric.parse([unsafe], checkedAt: now, lastSuccessAt: now), label)
+            XCTAssertThrowsError(try parse([unsafe]), label)
+            let reading = try parse([unsafe], windows: windows)
+            XCTAssertNil(reading.usageMetrics, label)
+            XCTAssertEqual(reading.windows.map(\.remainingPercent), [75], label)
+            XCTAssertEqual(reading.windows.map(\.id), ["weekly"], label)
+            XCTAssertEqual(reading.status, .connected, label)
+            XCTAssertEqual(reading.lastSuccessAt, now, label)
+            XCTAssertTrue(reading.isFresh(at: now), label)
+        }
+    }
+
+    func testLegitimateChineseAndCustomMetricLabelsRemainUnchanged() throws {
+        for label in ["项目请求", "过去 24 小时 · 输入/输出（测试）", "项目：请求数 #1", "API requests (daily)"] {
+            var valid = metric(); valid["label"] = label
+            let reading = try parse([valid])
+            XCTAssertEqual(reading.usageMetrics?.first?.label, label)
+            XCTAssertEqual(reading.usageMetrics?.first?.value, 42)
+            XCTAssertTrue(reading.isFresh(at: now))
+        }
     }
 }
