@@ -106,21 +106,47 @@ public struct ProviderCatalog: Decodable, Sendable {
                 candidates.append(Bundle(url: resourceBundle)?.url(forResource: "providers", withExtension: "json"))
                 candidates.append(resourceBundle.appendingPathComponent("providers.json"))
             }
-            if bundle === Bundle.main,
-               let entries = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-                for entry in entries where entry.lastPathComponent.hasSuffix("_TokenBarWidgetShared.bundle") {
-                    candidates.append(Bundle(url: entry)?.url(forResource: "providers", withExtension: "json"))
-                    candidates.append(entry.appendingPathComponent("providers.json"))
-                }
+        }
+        // Try every explicit resource path before scanning any directory.
+        if let catalog = try loadFirstResource(candidates) { return catalog }
+        if bundle === Bundle.main {
+            for case let directory? in directories {
+                if let catalog = try loadFirstResource(fallbackResourceURLs(in: directory)) { return catalog }
             }
         }
+        throw CatalogError.invalidResource
+    }
+
+    private static func loadFirstResource(_ candidates: [URL?]) throws -> ProviderCatalog? {
         for case let url? in candidates {
             guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
             defer { try? handle.close() }
             let data = try handle.read(upToCount: 256 * 1_024 + 1) ?? Data()
             return try decode(data)
         }
-        throw CatalogError.invalidResource
+        return nil
+    }
+
+    static func fallbackResourceURLs(in directory: URL) -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: directory, includingPropertiesForKeys: nil,
+            options: [.skipsSubdirectoryDescendants, .skipsPackageDescendants]
+        ) else { return [] }
+        return fallbackResourceURLs(entries: AnyIterator { enumerator.nextObject() as? URL })
+    }
+
+    static func fallbackResourceURLs(entries: AnyIterator<URL>) -> [URL] {
+        var candidates: [URL] = []
+        // Count all direct children, including unrelated entries, and never request a 257th.
+        for _ in 0..<256 {
+            guard let entry = entries.next() else { break }
+            guard entry.lastPathComponent.hasSuffix("_TokenBarWidgetShared.bundle") else { continue }
+            candidates.append(contentsOf: [
+                Bundle(url: entry)?.url(forResource: "providers", withExtension: "json"),
+                entry.appendingPathComponent("providers.json")
+            ].compactMap { $0 })
+        }
+        return candidates
     }
 
     public func providerKey(product: String? = nil, provider: String? = nil, sourceID: String = "") -> String {

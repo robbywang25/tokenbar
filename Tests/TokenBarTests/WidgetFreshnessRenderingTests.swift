@@ -54,6 +54,32 @@ final class WidgetFreshnessRenderingTests: XCTestCase {
                        "上次 " + formatter.string(from: observed))
     }
 
+    func testWidgetResetTimeKeepsCompleteDateFormats() {
+        let parts = DateComponents(year: 2027, month: 1, day: 2, hour: 3, minute: 4)
+        XCTAssertEqual(WidgetResetTime.displayText(components: parts, currentYear: 2027), "1/2 03:04")
+        XCTAssertEqual(WidgetResetTime.displayText(components: parts, currentYear: 2026), "2027/1/2 03:04")
+        XCTAssertEqual(WidgetResetTime.displayText(components: parts, currentYear: nil), "2027/1/2 03:04")
+        XCTAssertEqual(WidgetResetTime.accessibilityText(components: parts, timeZoneName: "UTC"), "2027年1月2日 03:04 UTC")
+        let midnight = DateComponents(year: 2026, month: 12, day: 31, hour: 0, minute: 0)
+        XCTAssertEqual(WidgetResetTime.displayText(components: midnight, currentYear: 2026), "12/31 00:00")
+    }
+
+    func testWidgetResetTimeRejectsEachMissingComponent() {
+        let complete = DateComponents(year: 2027, month: 1, day: 2, hour: 3, minute: 4)
+        for component in [Calendar.Component.year, .month, .day, .hour, .minute] {
+            var incomplete = complete
+            incomplete.setValue(nil, for: component)
+            for currentYear: Int? in [2027, 2026, nil] {
+                let text = WidgetResetTime.displayText(components: incomplete, currentYear: currentYear)
+                XCTAssertEqual(text, "—", "Missing \(component)")
+                XCTAssertEqual(FreshnessLevel.stale.formattedValue(text, observedAt: observed), "—")
+            }
+            XCTAssertNil(WidgetResetTime.accessibilityText(components: incomplete, timeZoneName: "UTC"), "Missing \(component)")
+        }
+        XCTAssertEqual(WidgetResetTime.displayText(components: DateComponents(), currentYear: 2026), "—")
+        XCTAssertNil(WidgetResetTime.accessibilityText(components: DateComponents(), timeZoneName: "UTC"))
+    }
+
     private func row() -> TokenBarWidgetAccount {
         .init(id: UUID(), email: "fixture@example.com", provider: "Codex", plan: nil, status: .connected,
               observedAt: observed, freshUntil: observed.addingTimeInterval(120), metrics: [metric])
