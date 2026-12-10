@@ -134,7 +134,7 @@ extension ProviderClient {
     }
     static func label(_ id: String, seconds: Double? = nil) -> String {
         if seconds == 18_000 { return "5 小时" }; if seconds == 604_800 { return "每周" }; if seconds == 86_400 { return "每日" }
-        return ["five_hour": "5 小时", "seven_day": "每周", "weekly": "每周", "daily": "每日", "seven_day_opus": "Opus 每周", "seven_day_sonnet": "Sonnet 每周", "seven_day_oauth_apps": "OAuth 应用每周", "credits": "可用点数"][id] ?? "额度窗口"
+        return ["five_hour": "5 小时", "seven_day": "每周", "weekly": "每周", "monthly": "每月", "daily": "每日", "seven_day_opus": "Opus 每周", "seven_day_sonnet": "Sonnet 每周", "seven_day_oauth_apps": "OAuth 应用每周", "credits": "可用点数"][id] ?? "额度窗口"
     }
     static func applyCredits(_ raw: Any?, to reading: inout AccountReading) {
         guard let value = raw as? [String: Any] else { return }
@@ -378,8 +378,14 @@ final class GrokBillingReader: @unchecked Sendable {
     private var buffer = Data()
     private var bytes = 0
     private var initialized = false
+    private var usingLegacyBilling = false
     private var rejectedServerRequests = 0
     private var cancelled = false
+    /// Grok CLI 2.x answers `_x.ai/account/usage` in a few seconds; 1.x only
+    /// knows `_x.ai/billing`, which has taken over 20 s on a healthy login.
+    static let timeout: TimeInterval = 45
+    static let usageMethod = "_x.ai/account/usage"
+    static let legacyBillingMethod = "_x.ai/billing"
 
     func read(executable: String) async throws -> Data {
         try await withTaskCancellationHandler {
@@ -399,7 +405,7 @@ final class GrokBillingReader: @unchecked Sendable {
                     try process.run()
                     let version = ProviderClient.appVersion()
                     send(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientCapabilities": [:], "clientInfo": ["name": "TokenBar", "version": version]]])
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 20) { [weak self] in self?.finish(.failure(ProviderError.unavailable)) }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + Self.timeout) { [weak self] in self?.finish(.failure(ProviderError.unavailable)) }
                 } catch { finish(.failure(ProviderError.unavailable)) }
                 lock.unlock()
             }
@@ -436,12 +442,24 @@ final class GrokBillingReader: @unchecked Sendable {
             } else if message["id"] as? Int == 1 && !initialized {
                 guard message["error"] == nil else { finish(.failure(ProviderError.unavailable)); return }
                 initialized = true
-                send(["jsonrpc": "2.0", "id": 2, "method": "_x.ai/billing", "params": ["action": "get"]])
-            } else if message["id"] as? Int == 2 && initialized {
-                guard message["error"] == nil, let result = message["result"] as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: result) else { finish(.failure(ProviderError.unavailable)); return }
-                finish(.success(data)); return
+                send(["jsonrpc": "2.0", "id": 2, "method": Self.usageMethod, "params": [String: Any]()])
+            } else if message["id"] as? Int == 2 && initialized && !usingLegacyBilling {
+                // Only a CLI that does not know the usage method may fall back;
+                // any other error from the current method is a real failure.
+                if (message["error"] as? [String: Any])?["code"] as? Int == -32601 {
+                    usingLegacyBilling = true
+                    send(["jsonrpc": "2.0", "id": 3, "method": Self.legacyBillingMethod, "params": ["action": "get"]])
+                    continue
+                }
+                finishWithResult(message); return
+            } else if message["id"] as? Int == 3 && usingLegacyBilling {
+                finishWithResult(message); return
             }
         }
+    }
+    private func finishWithResult(_ message: [String: Any]) {
+        guard message["error"] == nil, let result = message["result"] as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: result) else { finish(.failure(ProviderError.unavailable)); return }
+        finish(.success(data))
     }
     private func finish(_ result: Result<Data, Error>) {
         lock.lock()

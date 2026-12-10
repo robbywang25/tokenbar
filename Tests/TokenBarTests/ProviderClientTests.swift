@@ -128,6 +128,61 @@ final class ProviderClientTests: XCTestCase {
         XCTAssertEqual(reading.windows[0].resetsAt?.timeIntervalSince(reading.windows[0].startsAt!), 604_800)
     }
 
+    func testGrokAccountUsageReadsPlanWindow() throws {
+        let reset = Date(timeIntervalSince1970: 1_797_001_658.742)
+        let data = try json(["kind": "planUsage", "plan": "Ultra", "period": "weekly", "usedPercent": 17.934831663507538, "resetsAtMs": 1_797_001_658_742, "onDemand": ["mode": "unlimited", "usedCents": 0], "partialFailure": NSNull()])
+        let reading = try ProviderClient.parseGrok(data, at: now)
+        XCTAssertEqual(reading.status, .connected)
+        XCTAssertEqual(reading.windows.count, 1)
+        XCTAssertEqual(reading.windows[0].id, "weekly")
+        XCTAssertEqual(reading.windows[0].label, "每周")
+        XCTAssertEqual(reading.windows[0].remainingPercent!, 82.065168336492462, accuracy: 1e-9)
+        XCTAssertEqual(reading.windows[0].resetsAt!.timeIntervalSince1970, reset.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertEqual(reading.windows[0].resetsAt?.timeIntervalSince(reading.windows[0].startsAt!), 604_800)
+
+        let monthly = try ProviderClient.parseGrok(try json(["kind": "planUsage", "period": "monthly", "usedPercent": 40, "resetsAtMs": 1_799_000_000_000]), at: now)
+        XCTAssertEqual(monthly.windows[0].label, "每月")
+        XCTAssertEqual(monthly.windows[0].remainingPercent, 60)
+        XCTAssertNotNil(monthly.windows[0].startsAt)
+    }
+
+    func testGrokAccountUsageWithoutPersonalPlanIsNotAQuota() throws {
+        for kind in ["managedByTeam", "apiKey", "modelEndpoint"] {
+            XCTAssertThrowsError(try ProviderClient.parseGrok(try json(["kind": kind]), at: now)) { XCTAssertEqual($0 as? ProviderError, .unsupported, kind) }
+        }
+        XCTAssertThrowsError(try ProviderClient.parseGrok(try json(["kind": "noBillingData"]), at: now)) { XCTAssertEqual($0 as? ProviderError, .invalidData) }
+        XCTAssertThrowsError(try ProviderClient.parseGrok(try json(["kind": "planUsage", "period": "weekly", "usedPercent": 140, "resetsAtMs": 1_797_001_658_742]), at: now))
+    }
+
+    func testGrokACPReadsAccountUsageFromCurrentCLI() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("tokenbar-acp-usage-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("fixture-cli")
+        let trace = directory.appendingPathComponent("trace.jsonl")
+        // Local fake of Grok CLI 2.x; it never reads a credential or reaches a network.
+        let script = """
+        #!/bin/sh
+        IFS= read -r first
+        printf '%s\\n' "$first" > '\(trace.path)'
+        printf '%s\\n' '{"jsonrpc":"2.0","method":"_x.ai/settings/update","params":{"dock_enabled":true}}'
+        printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+        IFS= read -r second
+        printf '%s\\n' "$second" >> '\(trace.path)'
+        printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"kind":"planUsage","plan":"Ultra","period":"weekly","usedPercent":25,"resetsAtMs":1797001658742,"onDemand":{"mode":"unlimited","usedCents":0},"partialFailure":null}}'
+        while IFS= read -r ignored; do :; done
+        """
+        try Data(script.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let config = AccountConfig(provider: .grok, name: "Fixture", method: .grokCLI, location: executable.path)
+        let reading = try await mockClient().fetch(config)
+        XCTAssertEqual(reading.windows.first?.remainingPercent, 75)
+        XCTAssertEqual(reading.windows.first?.label, "每周")
+        XCTAssertEqual(reading.identityKey, "grok:default-login")
+        let messages = try String(contentsOf: trace).split(separator: "\n").map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any] }
+        XCTAssertEqual(messages.map { $0["method"] as? String }, ["initialize", "_x.ai/account/usage"], "A CLI that knows the usage method is never asked for legacy billing.")
+    }
+
     func testSnapshotNeverFreshensOldSourceTimestamp() throws {
         let old = now.addingTimeInterval(-3_600)
         let data = try snapshot(observed: old)
@@ -431,7 +486,7 @@ final class ProviderClientTests: XCTestCase {
         XCTAssertEqual(requestCount, 1)
     }
 
-    func testGrokACPOnlyInitializesAndReadsBillingAndRejectsServerExecution() async throws {
+    func testGrokACPFallsBackToLegacyBillingAndRejectsServerExecution() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("tokenbar-acp-fixture-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -448,7 +503,10 @@ final class ProviderClientTests: XCTestCase {
         printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
         IFS= read -r second
         printf '%s\\n' "$second" >> '\(trace.path)'
-        printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":20}}}'
+        printf '%s\\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}'
+        IFS= read -r third
+        printf '%s\\n' "$third" >> '\(trace.path)'
+        printf '%s\\n' '{"jsonrpc":"2.0","id":3,"result":{"config":{"creditUsagePercent":20}}}'
         while IFS= read -r ignored; do :; done
         """
         try Data(script.utf8).write(to: executable)
@@ -457,12 +515,13 @@ final class ProviderClientTests: XCTestCase {
         let reading = try await mockClient().fetch(config)
         XCTAssertEqual(reading.windows.first?.remainingPercent, 80)
         let messages = try String(contentsOf: trace).split(separator: "\n").map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any] }
-        XCTAssertEqual(messages.count, 3)
+        XCTAssertEqual(messages.count, 4)
         XCTAssertEqual(messages[0]["method"] as? String, "initialize")
         XCTAssertEqual(messages[1]["id"] as? Int, 99)
         XCTAssertEqual((messages[1]["error"] as? [String: Any])?["code"] as? Int, -32601)
-        XCTAssertEqual(messages[2]["method"] as? String, "_x.ai/billing")
-        XCTAssertEqual((messages[2]["params"] as? [String: Any])?["action"] as? String, "get")
+        XCTAssertEqual(messages[2]["method"] as? String, "_x.ai/account/usage")
+        XCTAssertEqual(messages[3]["method"] as? String, "_x.ai/billing", "A 1.x CLI without the usage method falls back to billing.")
+        XCTAssertEqual((messages[3]["params"] as? [String: Any])?["action"] as? String, "get")
         XCTAssertEqual(reading.identityKey, "grok:default-login")
         let otherExecutable = directory.appendingPathComponent("other-installation")
         try Data(script.utf8).write(to: otherExecutable)
