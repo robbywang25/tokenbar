@@ -69,9 +69,7 @@ struct GodAccountView: View {
                         .accessibilityLabel("God 工作台地址")
                     if authentication.connection != nil || origin.trimmingCharacters(in: .whitespacesAndNewlines) != GodConnection.defaultOrigin {
                         Button("重置") {
-                            try? authentication.clearConnection()
-                            origin = GodConnection.defaultOrigin
-                            configurationError = nil
+                            Self.resetConnection(authentication, origin: &origin, configurationError: &configurationError)
                         }
                         .buttonStyle(.link).font(.caption)
                         .help("恢复默认工作台地址并清除未完成的配置")
@@ -93,6 +91,17 @@ struct GodAccountView: View {
         }
         .onChange(of: authentication.connection?.origin) { _, saved in
             if let saved, !saved.isEmpty { origin = saved }
+        }
+    }
+
+    @MainActor
+    static func resetConnection(_ authentication: GodAuthentication, origin: inout String, configurationError: inout String?) {
+        do {
+            try authentication.clearConnection()
+            origin = GodConnection.defaultOrigin
+            configurationError = nil
+        } catch {
+            configurationError = (error as? GodError ?? .storage).localizedDescription
         }
     }
 }
