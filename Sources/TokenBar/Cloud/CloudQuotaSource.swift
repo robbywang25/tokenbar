@@ -7,7 +7,20 @@ struct CloudQuotaSource: QuotaProvider {
     static let sharedID = UUID(uuidString: "17E044E1-9BB1-4E35-B15B-324B149629DE")!
     static let stableIDs: Set<UUID> = [godID, sharedID]
     var source: SnapshotSource
-    var catalog: SnapshotCatalog?
+    var catalog: SnapshotCatalog? {
+        didSet { entriesByID = Self.index(catalog) }
+    }
+    private(set) var entriesByID: [String: SnapshotCatalog.Entry]
+
+    init(source: SnapshotSource, catalog: SnapshotCatalog? = nil) {
+        self.source = source
+        self.catalog = catalog
+        entriesByID = Self.index(catalog)
+    }
+
+    private static func index(_ catalog: SnapshotCatalog?) -> [String: SnapshotCatalog.Entry] {
+        Dictionary((catalog?.entries ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
 
     func fetchCatalog() throws -> SnapshotCatalog {
         guard let catalog else { throw ProviderError.unavailable }
@@ -15,7 +28,7 @@ struct CloudQuotaSource: QuotaProvider {
     }
 
     func fetch(_ account: AccountConfig, range: QuotaHistoryRange) async throws -> AccountReading {
-        guard let entry = try fetchCatalog().entries.first(where: { $0.id == account.sourceAccountID }) else {
+        guard let entry = entriesByID[account.sourceAccountID] else {
             throw ProviderError.unavailable
         }
         return entry.reading

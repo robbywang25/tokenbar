@@ -16,6 +16,29 @@ final class ClaudeResetDeadlineTests: XCTestCase {
         XCTAssertEqual(rows.map(\.label), ["5 小时重置", "每周重置"])
         XCTAssertEqual(rows.map(\.date), [five, week])
     }
+    func testExactIDsTakePriorityOverEarlierLabelMatches() {
+        let reading = AccountReading(status: .connected, checkedAt: .now, windows: [
+            QuotaWindow(id: "session", label: "5 小时额度", remainingPercent: 10, resetsAt: week),
+            QuotaWindow(id: "other", label: "每周", remainingPercent: 20, resetsAt: five),
+            QuotaWindow(id: "FIVE_HOUR", label: "Session", remainingPercent: 40, resetsAt: five),
+            QuotaWindow(id: "seven_day", label: "Weekly", remainingPercent: 75, resetsAt: week)
+        ])
+        XCTAssertEqual(ClaudeResetDeadline.rows(account: account, reading: reading).map(\.date), [five, week])
+    }
+
+    func testLabelFallbackRequiresNoMatchingID() {
+        let fallback = [
+            QuotaWindow(id: "session", label: "5 小时额度", remainingPercent: 40, resetsAt: five),
+            QuotaWindow(id: "other", label: "每周额度", remainingPercent: 75, resetsAt: week)
+        ]
+        let reading = AccountReading(status: .connected, checkedAt: .now, windows: fallback)
+        XCTAssertEqual(ClaudeResetDeadline.rows(account: account, reading: reading).map(\.date), [five, week])
+        let missingDates = AccountReading(status: .connected, checkedAt: .now, windows: fallback + [
+            QuotaWindow(id: "five_hour", label: "Session", remainingPercent: 40),
+            QuotaWindow(id: "seven_day", label: "Weekly", remainingPercent: 75)
+        ])
+        XCTAssertEqual(ClaudeResetDeadline.rows(account: account, reading: missingDates).map(\.date), [nil, nil])
+    }
     func testMissingFiveHourDateDoesNotUseWeeklyOrReserveAndStaleDatesRemain() {
         let reading = AccountReading(status: .stale, checkedAt: .now, windows: [
             QuotaWindow(id: "five_hour", label: "5 小时", remainingPercent: 100, resetsAt: five, group: "reserve"),
