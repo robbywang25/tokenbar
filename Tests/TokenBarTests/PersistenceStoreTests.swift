@@ -33,6 +33,54 @@ final class PersistenceStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testUnsavedNonemptyAccountsPreserveReadingCache() throws {
+        let fixture = try ReadingCacheFixture()
+        defer { fixture.remove() }
+        let original = try Data(contentsOf: fixture.cacheURL)
+        let store = AppStore(directory: fixture.root, startTimers: false, defaults: fixture.defaults)
+        defer { store.stop() }
+        store.accounts = [AccountConfig(provider: .snapshot, name: "Unsaved", method: .snapshotFile,
+            location: "/tmp/unsaved-quota.json")]
+        let cached = ReadingCache(sourceSignature: AccountEmail.sourceSignature(fixture.account), reading: fixture.reading)
+        store.readingCache[fixture.account.id] = cached
+
+        XCTAssertTrue(store.storePersistence.persistReadings())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("accounts.json").path))
+        XCTAssertEqual(try Data(contentsOf: fixture.cacheURL), original)
+        XCTAssertEqual(store.readingCache[fixture.account.id], cached, "Do not filter memory before accounts are saved")
+        XCTAssertNil(store.persistence.writeCounts[ReadingCache.file.name])
+    }
+
+    @MainActor
+    func testFailedAccountSavePreservesReadingCacheUntilSuccessfulRetry() throws {
+        let fixture = try ReadingCacheFixture()
+        defer { fixture.remove() }
+        let original = try Data(contentsOf: fixture.cacheURL)
+        let store = AppStore(directory: fixture.root, startTimers: false, defaults: fixture.defaults)
+        defer { store.stop() }
+        store.accounts = [AccountConfig(provider: .snapshot, name: "Pending", method: .snapshotFile,
+            location: "/tmp/pending-quota.json")]
+        let location = store.accounts[0].location
+        // Exceed the file size limit to fail the real save before accounts.json is created.
+        store.accounts[0].location = String(repeating: "x", count: 2_097_152)
+        XCTAssertThrowsError(try store.storePersistence.save(store.accounts, name: "accounts.json"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("accounts.json").path))
+
+        store.accounts[0].location = location
+        XCTAssertTrue(store.storePersistence.persistReadings())
+        XCTAssertEqual(try Data(contentsOf: fixture.cacheURL), original)
+        XCTAssertNil(store.persistence.writeCounts[ReadingCache.file.name])
+
+        try store.storePersistence.save(store.accounts, name: "accounts.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("accounts.json").path))
+        XCTAssertTrue(store.storePersistence.persistReadings())
+        guard case .loaded(let cache) = PersistenceStore(directory: fixture.root).load(ReadingCache.file) else {
+            return XCTFail("Expected readable cache")
+        }
+        XCTAssertTrue(cache.isEmpty, "Successfully saved replacement accounts allow orphan cleanup")
+    }
+
+    @MainActor
     func testExistingEmptyAccountsStillCleanReadingCache() throws {
         let fixture = try ReadingCacheFixture()
         defer { fixture.remove() }

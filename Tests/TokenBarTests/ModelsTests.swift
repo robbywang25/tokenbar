@@ -181,6 +181,21 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(QuotaWindow(id: "unlimited", label: "额度", remainingPercent: 0.001, unlimited: true).displayValue, "不限量")
     }
 
+    func testNegativeZeroQuotaDisplaysWithoutMinusSign() throws {
+        let percent = QuotaWindow(id: "zero", label: "额度", remainingPercent: -0.0)
+        let amount = QuotaWindow(id: "zero", label: "额度", remainingPercent: nil, remaining: -0.0, unit: "tokens")
+        for window in [percent, amount] {
+            let decoded = try JSONDecoder().decode(QuotaWindow.self, from: JSONEncoder().encode(window))
+            XCTAssertEqual(window.displayValue, window.remainingPercent == nil ? "0 tokens" : "0%")
+            XCTAssertEqual(decoded.displayValue, window.displayValue)
+        }
+        XCTAssertEqual(percent.remainingPercent?.sign, .minus, "Preserve the source value")
+        XCTAssertEqual(amount.remaining?.sign, .minus, "Preserve the source value")
+        var fallback = amount
+        fallback.remainingPercent = 101
+        XCTAssertEqual(fallback.displayValue, "0 tokens")
+    }
+
     func testInvalidQuotaPercentDisplaysUnknownOrFallsBackToValidAmount() {
         for percent in [101, -1, Double.greatestFiniteMagnitude, .infinity, -.infinity, .nan] {
             var window = QuotaWindow(id: "invalid", label: "额度", remainingPercent: percent, unit: "tokens")

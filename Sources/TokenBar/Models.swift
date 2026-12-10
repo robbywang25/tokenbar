@@ -120,10 +120,12 @@ struct QuotaWindow: Codable, Identifiable, Equatable {
         if unlimited { return "不限量" }
         if let remainingPercent, remainingPercent.isFinite, (0...100).contains(remainingPercent) {
             if remainingPercent > 0 && remainingPercent < 0.1 { return "<0.1%" }
-            return remainingPercent.formatted(.number.precision(.fractionLength(0...1))) + "%"
+            let value = remainingPercent == 0 ? 0 : remainingPercent
+            return value.formatted(.number.precision(.fractionLength(0...1))) + "%"
         }
         if let remaining, remaining.isFinite, remaining >= 0 {
-            return remaining.formatted(.number.precision(.fractionLength(0...2))) + " " + unit
+            let value = remaining == 0 ? 0 : remaining
+            return value.formatted(.number.precision(.fractionLength(0...2))) + " " + unit
         }
         return "未提供"
     }

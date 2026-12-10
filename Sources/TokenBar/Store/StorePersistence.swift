@@ -184,7 +184,7 @@ final class StorePersistence {
         guard !store.isDemo else { return true }
         guard !store.accountsReadFailed, !store.readingCacheMigrationBlocked else { return false }
         // A missing configuration is not an explicit deletion of its cached readings.
-        guard !accountsFileMissing || !store.accounts.isEmpty else { return true }
+        guard !accountsFileMissing else { return true }
         guard store.hasReadingCache || !store.readingCache.isEmpty else { return true }
         let signatures = Dictionary(store.accounts.map { ($0.id, AccountEmail.sourceSignature($0)) }, uniquingKeysWith: { first, _ in first })
         store.readingCache = store.readingCache.filter { signatures[$0.key] == $0.value.sourceSignature }
