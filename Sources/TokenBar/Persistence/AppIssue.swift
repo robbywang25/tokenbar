@@ -11,7 +11,6 @@ struct AppIssue: Identifiable, Equatable {
         case insightsUnreadable, insightsWriteFailed
         case noticeReceiptsUnreadable, noticeReceiptsWriteFailed
         case launchAtLoginFailed, localConnectionFailed
-        case oauthRecoveryCleanupFailed
     }
     let key: Key
     let text: String
