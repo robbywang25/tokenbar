@@ -5,8 +5,8 @@ import XCTest
 final class UsageMetricTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_793_145_600)
     private func stamp(_ offset: TimeInterval = 0) -> String { ISO8601DateFormatter().string(from: now.addingTimeInterval(offset)) }
-    private func metric() -> [String: Any] {
-        ["id": "project-requests", "label": "项目请求", "value": 42, "unit": "requests", "startsAt": stamp(-86400), "endsAt": stamp(), "observedAt": stamp()]
+    private func metric(id: String = "project-requests") -> [String: Any] {
+        ["id": id, "label": "项目请求", "value": 42, "unit": "requests", "startsAt": stamp(-86400), "endsAt": stamp(), "observedAt": stamp()]
     }
     private func parse(_ metrics: [Any], windows: [[String: Any]] = []) throws -> AccountReading {
         let document: [String: Any] = ["status": "connected", "product": "gemini-api", "checkedAt": stamp(), "lastSuccessAt": stamp(), "sourceCollectedAt": stamp(), "windows": windows, "usageMetrics": metrics]
@@ -37,20 +37,24 @@ final class UsageMetricTests: XCTestCase {
         XCTAssertThrowsError(try parse([]))
     }
 
-    func testCredentialStyleLabelsAreRejectedWithoutDiscardingValidQuota() throws {
-        let windows: [[String: Any]] = [["id": "weekly", "label": "每周", "remainingPercent": 75]]
-        for label in ["Bearer synthetic-token", "bEaReR synthetic-token", "eyJsynthetic.payload", "EYJSYNTHETIC",
-                      "sk-synthetic-key", "SK-SYNTHETIC", "项目 secret synthetic", "项目 bearer synthetic"] {
+    func testCredentialShapedLabelsAreHiddenWithoutDroppingTheMetric() throws {
+        for label in ["Bearer synthetic-token", "bEaReR synthetic-token", "eyJhbGciOiJIUzI1NiJ9.payload",
+                      "sk-abcdefghijklmnop1234", "SK-ABCDEFGHIJKLMNOP1234", "项目 bearer abc123"] {
             var unsafe = metric(); unsafe["label"] = label
-            XCTAssertNil(UsageMetric.parse([unsafe], checkedAt: now, lastSuccessAt: now), label)
-            XCTAssertThrowsError(try parse([unsafe]), label)
-            let reading = try parse([unsafe], windows: windows)
-            XCTAssertNil(reading.usageMetrics, label)
-            XCTAssertEqual(reading.windows.map(\.remainingPercent), [75], label)
-            XCTAssertEqual(reading.windows.map(\.id), ["weekly"], label)
+            let metrics = try XCTUnwrap(UsageMetric.parse([unsafe, metric(id: "other")], checkedAt: now, lastSuccessAt: now), label)
+            XCTAssertEqual(metrics.map(\.label), [UsageMetric.redactedLabel, "项目请求"], label)
+            XCTAssertEqual(metrics.first?.value, 42, label)
+            let reading = try parse([unsafe])
+            XCTAssertEqual(reading.usageMetrics?.first?.label, UsageMetric.redactedLabel, label)
             XCTAssertEqual(reading.status, .connected, label)
-            XCTAssertEqual(reading.lastSuccessAt, now, label)
-            XCTAssertTrue(reading.isFresh(at: now), label)
+        }
+    }
+
+    func testOrdinaryLabelsThatContainCredentialWordsStayVisible() throws {
+        for label in ["Task-1", "Ask-Gemini", "Disk-IO", "Risk-score", "Secret Manager", "KeyJob", "SurveyJob",
+                      "EYJ team", "sk-short", "Bearer"] {
+            var valid = metric(); valid["label"] = label
+            XCTAssertEqual(try parse([valid]).usageMetrics?.first?.label, label, label)
         }
     }
 
