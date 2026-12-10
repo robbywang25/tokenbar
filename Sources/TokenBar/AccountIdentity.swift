@@ -69,11 +69,15 @@ enum AccountEmail {
     private static let signatureLock = NSLock()
     private static var signatureCache: [SignatureKey: String] = [:]
 
+    static let validationExpression = try! NSRegularExpression(
+        pattern: "^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\\.[A-Za-z]{2,63}$"
+    )
+
     static func validated(_ value: String?) -> String? {
         guard let value, value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
         let email = value.trimmingCharacters(in: .whitespaces)
         guard !email.isEmpty, email.count <= 254,
-              email.range(of: "^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\\.[A-Za-z]{2,63}$", options: .regularExpression) != nil else { return nil }
+              validationExpression.firstMatch(in: email, range: NSRange(email.startIndex..., in: email)) != nil else { return nil }
         return email
     }
 

@@ -214,14 +214,14 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         standalonePanel.expandedAccounts = panel.expandedAccounts
         standalonePanel.isVisible = true
 
-        let desiredSize: NSSize = section == .accounts
-            ? NSSize(width: min(520, screenFrame.width - 40), height: min(720, screenFrame.height - 60))
-            : NSSize(width: min(1020, screenFrame.width - 40), height: min(820, screenFrame.height - 60))
+        let sizing = StandaloneWindowPolicy.sizing(section: section, available: screenFrame.size)
+        let desiredSize = sizing.contentSize
 
         if let existing = standaloneWindow {
             existing.contentViewController = NSHostingController(
                 rootView: StandaloneDashboardWindowRoot(cloud: cloud, panel: standalonePanel, window: existing)
             )
+            existing.minSize = sizing.minimumFrameSize
             existing.setContentSize(desiredSize)
             NSApp.activate(ignoringOtherApps: true)
             existing.makeKeyAndOrderFront(nil)
@@ -240,7 +240,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             defer: false
         )
         window.title = "TokenBar"
-        window.minSize = NSSize(width: 440, height: 500)
+        window.minSize = sizing.minimumFrameSize
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentViewController = NSHostingController(

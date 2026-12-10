@@ -3,6 +3,34 @@ import TokenBarWidgetShared
 @testable import TokenBar
 
 final class EmailIdentityTests: XCTestCase {
+    func testEmailValidationReusesCompiledExpression() {
+        let expression = AccountEmail.validationExpression
+        for value in ["person@example.com", "invalid", "other+tag@example.test"] {
+            _ = AccountEmail.validated(value)
+            XCTAssertTrue(AccountEmail.validationExpression === expression,
+                          "Validation must reuse the compiled rule across calls.")
+        }
+    }
+
+    func testEmailValidationPreservesLengthCharacterAndAnchorBoundaries() {
+        let longest = String(repeating: "a", count: 242) + "@example.com"
+        XCTAssertEqual(longest.count, 254)
+        for value in ["person@example.com", "a.b+tag_!#$%&'*-/=?^`{|}~@sub-domain.example.COM", longest,
+                      "a@" + String(repeating: "b", count: 63) + ".co",
+                      "a@example." + String(repeating: "c", count: 63)] {
+            XCTAssertEqual(AccountEmail.validated(value), value)
+        }
+        XCTAssertEqual(AccountEmail.validated("  person@example.com  "), "person@example.com")
+        XCTAssertNil(AccountEmail.validated(nil))
+        for value in ["a" + longest, "person@example.c", "person@example." + String(repeating: "c", count: 64),
+                      "person@-example.com", "person@example-.com", "a@@example.com",
+                      "person@example.com suffix", "prefix person@example.com", "person@example.com\n",
+                      "person@example.com\r", "person\t@example.com", "person\0@example.com",
+                      "用户@example.com", "person@例子.com", "person@example.中国", "😀@example.com"] {
+            XCTAssertNil(AccountEmail.validated(value), "Unexpectedly accepted: \(value.debugDescription)")
+        }
+    }
+
     @MainActor func testLegacyMenuObservationCannotOutliveAnExplicitIdentityEpoch() async throws {
         for status in ["needs_auth", "unavailable"] {
             let environment = try Fixture()
