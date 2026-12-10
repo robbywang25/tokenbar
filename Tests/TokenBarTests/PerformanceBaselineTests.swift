@@ -14,6 +14,64 @@ final class PerformanceBaselineTests: XCTestCase {
         min(100, max(5, Int(ProcessInfo.processInfo.environment["TOKENBAR_PERF_ITERATIONS"] ?? "21") ?? 21))
     }
 
+    // Keep both calls opaque to the repeated-read loop in optimized builds.
+    @inline(never) private func currentObservationTime(_ reading: AccountReading) -> Date? {
+        reading.observationTime
+    }
+
+    @inline(never) private func allocatingObservationTime(_ reading: AccountReading) -> Date? {
+        guard let success = reading.lastSuccessAt else { return nil }
+        return ([success] + [reading.sourceCollectedAt].compactMap { $0 }
+            + (reading.usageMetrics ?? []).map(\.observedAt)).min()
+    }
+
+    @MainActor
+    func testRepeatedObservationTimeReadsAvoidArrayConstructionCost() async throws {
+        let now = Date(timeIntervalSince1970: 1_793_145_600)
+        let readings = (0..<30).map { account in
+            AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+                sourceCollectedAt: now.addingTimeInterval(-1),
+                usageMetrics: (0..<20).map { index in
+                    UsageMetric(id: "metric-\(index)", label: "用量", value: 1, unit: "requests",
+                        startsAt: now.addingTimeInterval(-3600), endsAt: now,
+                        observedAt: now.addingTimeInterval(-Double(account + index + 2)))
+                })
+        }
+        func batch(allocating: Bool) -> Double {
+            var checksum = 0.0
+            for _ in 0..<1000 {
+                for reading in readings {
+                    let time = allocating ? allocatingObservationTime(reading) : currentObservationTime(reading)
+                    checksum += time!.timeIntervalSince(now)
+                }
+            }
+            return checksum
+        }
+        let expected = batch(allocating: true)
+        XCTAssertEqual(batch(allocating: false), expected)
+        var currentSamples: [Double] = [], allocatingSamples: [Double] = []
+        func sample(allocating: Bool) -> Double {
+            let start = ProcessInfo.processInfo.systemUptime
+            let checksum = batch(allocating: allocating)
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            XCTAssertEqual(checksum, expected)
+            return elapsed
+        }
+        // Alternate order and compare medians on the same machine, avoiding an absolute time budget.
+        for index in 0..<iterations {
+            if index.isMultiple(of: 2) {
+                currentSamples.append(sample(allocating: false)); allocatingSamples.append(sample(allocating: true))
+            } else {
+                allocatingSamples.append(sample(allocating: true)); currentSamples.append(sample(allocating: false))
+            }
+        }
+        let current = currentSamples.sorted()[iterations / 2]
+        let allocating = allocatingSamples.sorted()[iterations / 2]
+        print("PERF_OBSERVATION currentMedianMs=\(current * 1000) allocatingMedianMs=\(allocating * 1000) ratio=\(current / allocating)")
+        XCTAssertLessThan(current / allocating, 0.8, "Repeated observations must avoid the array-building baseline cost")
+        try await measure("observation_time_30x20x1000") { XCTAssertEqual(batch(allocating: false), expected) }
+    }
+
     @MainActor
     private func measure(_ name: String, root: URL? = nil, operation: () async throws -> Void) async throws {
         try await operation()

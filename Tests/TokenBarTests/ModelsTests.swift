@@ -4,6 +4,35 @@ import XCTest
 final class ModelsTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)
 
+    func testObservationTimeSelectsEarliestSuccessSourceOrMetric() {
+        var reading = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now)
+        XCTAssertEqual(reading.observationTime, now)
+        reading.usageMetrics = []
+        XCTAssertEqual(reading.observationTime, now)
+        reading.sourceCollectedAt = now.addingTimeInterval(-10)
+        XCTAssertEqual(reading.observationTime, reading.sourceCollectedAt)
+        let metrics = [-5.0, -30, -20].enumerated().map { index, offset in
+            UsageMetric(id: "metric-\(index)", label: "用量", value: 1, unit: "requests",
+                startsAt: now.addingTimeInterval(-3600), endsAt: now,
+                observedAt: now.addingTimeInterval(offset))
+        }
+        reading.usageMetrics = metrics
+        XCTAssertEqual(reading.observationTime, now.addingTimeInterval(-30))
+        reading.usageMetrics = metrics.reversed()
+        XCTAssertEqual(reading.observationTime, now.addingTimeInterval(-30))
+        reading.sourceCollectedAt = now.addingTimeInterval(-40)
+        XCTAssertEqual(reading.observationTime, reading.sourceCollectedAt)
+        reading.sourceCollectedAt = now.addingTimeInterval(10)
+        reading.usageMetrics = [metrics[0]]
+        reading.lastSuccessAt = now.addingTimeInterval(-60)
+        XCTAssertEqual(reading.observationTime, reading.lastSuccessAt)
+        reading.sourceCollectedAt = nil
+        reading.lastSuccessAt = now
+        XCTAssertEqual(reading.observationTime, metrics[0].observedAt)
+        reading.lastSuccessAt = nil
+        XCTAssertNil(reading.observationTime, "Source and metric times cannot substitute for a successful quota read")
+    }
+
     func testMenuAgentPrefixUsesProductLabelsAndBoundsSafeCustomNames() {
         for (provider, expected): (ProviderKind, String) in [(.codex, "Codex"), (.claude, "Claude"), (.grok, "Grok")] {
             let account = AccountConfig(provider: provider, name: "Legacy Personal Name", method: .localFile, location: "", serviceLabel: "person@example.com")
