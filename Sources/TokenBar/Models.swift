@@ -206,9 +206,9 @@ enum CodexUsageStage: String, Codable {
     var title: String {
         switch self {
         case .plan: return "套餐可用"
-        case .points: return "预计使用点数"
-        case .reserve: return "套餐和点数均不可用"
-        case .exhausted: return "无可用额度"
+        case .points: return "预计使用 Points"
+        case .reserve: return "套餐和 Points 均不可用"
+        case .exhausted: return "无可用路径"
         case .unconfirmed: return "使用路径待确认"
         }
     }

@@ -178,17 +178,28 @@ final class DashboardLayoutTests: XCTestCase {
         _ = try layout(host)
         XCTAssertNotNil(find("剩余 0%"))
         XCTAssertNotNil(find("套餐可用"))
-        XCTAssertNil(find("预计使用点数"))
+        XCTAssertNil(find("预计使用 Points"))
         store.readings[account.id] = try reading(ordinaryAllowed: false)
         _ = try layout(host)
-        XCTAssertNotNil(find("预计使用点数"))
+        XCTAssertNotNil(find("预计使用 Points"))
         let disclosure = try XCTUnwrap(find("已折叠"))
         XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
         _ = try layout(host)
-        XCTAssertNotNil(find("预计使用点数"))
+        XCTAssertNotNil(find("预计使用 Points"))
+        for (stage, title) in [
+            (CodexUsageStage.reserve, "套餐和 Points 均不可用"),
+            (.exhausted, "无可用路径"),
+            (.unconfirmed, "使用路径待确认")
+        ] {
+            store.readings[account.id]?.codexUsageStage = stage
+            _ = try layout(host)
+            XCTAssertNotNil(find(title))
+            XCTAssertNil(find("预计使用 Points"))
+        }
+        store.readings[account.id] = try reading(ordinaryAllowed: false)
         store.now = store.now.addingTimeInterval(121)
         _ = try layout(host)
-        XCTAssertNil(find("预计使用点数"))
+        XCTAssertNil(find("预计使用 Points"))
         XCTAssertNotNil(find(ReadingStatus.stale.title))
     }
 

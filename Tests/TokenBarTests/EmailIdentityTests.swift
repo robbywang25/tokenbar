@@ -1,7 +1,73 @@
 import XCTest
+import TokenBarWidgetShared
 @testable import TokenBar
 
 final class EmailIdentityTests: XCTestCase {
+    @MainActor func testLegacyMenuObservationCannotOutliveAnExplicitIdentityEpoch() async throws {
+        for status in ["needs_auth", "unavailable"] {
+            let environment = try Fixture()
+            defer { environment.clean() }
+            try environment.write(email: "previous@example.test")
+            let store = environment.store()
+            defer { store.stop() }
+            try await store.accountRegistry.connect(environment.account)
+            XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "94%")
+
+            try environment.write(email: nil, status: status, epoch: "22222222-2222-4222-8222-222222222222")
+            await store.refreshScheduler.refresh()
+            let widget = try XCTUnwrap(store.widgetSnapshot()).accounts[0]
+            XCTAssertEqual(widget.status, status == "needs_auth" ? .needsAuth : .unavailable)
+            XCTAssertNil(widget.email)
+            XCTAssertTrue(widget.metrics.isEmpty)
+            XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—",
+                           "An unbound legacy balance cannot identify the new epoch.")
+            let record = try XCTUnwrap(environment.persistedCache()[environment.account.id.uuidString])
+            XCTAssertNil(record.menu)
+            XCTAssertNil(record.email)
+            let restored = environment.store()
+            defer { restored.stop() }
+            XCTAssertEqual(restored.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
+
+            // A later missing epoch and a restart must not revive the discarded observation.
+            try environment.write(email: nil, status: "needs_auth")
+            await store.refreshScheduler.refresh()
+            XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
+            let restarted = environment.store()
+            defer { restarted.stop() }
+            XCTAssertEqual(restarted.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
+            XCTAssertTrue(try XCTUnwrap(restarted.widgetSnapshot()).accounts[0].metrics.isEmpty)
+            XCTAssertNil(try environment.persistedCache()[environment.account.id.uuidString]?.menu)
+        }
+    }
+
+    @MainActor func testLegacyMenuMigrationDiscardsUnboundHistoryAndPreservesOriginalFile() throws {
+        let environment = try Fixture()
+        defer { environment.clean() }
+        try FileManager.default.createDirectory(at: environment.state, withIntermediateDirectories: true)
+        try JSONEncoder().encode([environment.account]).write(to: environment.state.appendingPathComponent("accounts.json"))
+        let now = Date()
+        let previous = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+            windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 94)],
+            email: "previous@example.test", identityKey: "same-slot")
+        let current = AccountReading(status: .needsAuth, checkedAt: now, identityKey: "same-slot",
+            resetHistoryIdentity: "22222222-2222-4222-8222-222222222222")
+        let legacy = try JSONEncoder().encode([environment.account.id: MenuReadingCache(account: environment.account, reading: previous)])
+        let legacyFile = environment.state.appendingPathComponent("menu-readings.json")
+        try legacy.write(to: legacyFile)
+        try JSONEncoder().encode([environment.account.id: current]).write(to: environment.state.appendingPathComponent("readings.json"))
+
+        let store = environment.store()
+        defer { store.stop() }
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
+        XCTAssertNil(store.readingCache[environment.account.id]?.menu)
+        XCTAssertNil(try environment.persistedCache()[environment.account.id.uuidString]?.menu)
+        XCTAssertEqual(try Data(contentsOf: legacyFile), legacy, "Migration must preserve legacy files for downgrade safety.")
+        let restarted = environment.store()
+        defer { restarted.stop() }
+        XCTAssertNil(restarted.readingCache[environment.account.id]?.menu)
+        XCTAssertEqual(restarted.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "—")
+    }
+
     func testEmailValidationNeverAcceptsDisplayNamesOrControls() {
         XCTAssertEqual(AccountEmail.validated(" person@example.com "), "person@example.com")
         for value in ["Personal Name", "Person <person@example.com>", "person@example.com\n", "person\n@example.com", "not-an-email", "", "a@localhost"] {
@@ -115,12 +181,23 @@ final class EmailIdentityTests: XCTestCase {
         let store = environment.store()
         defer { store.stop() }
         try await store.accountRegistry.connect(environment.account)
+        let observed = try XCTUnwrap(store.readings[environment.account.id]?.lastSuccessAt)
         try environment.write(email: nil, status: "needs_auth", epoch: epoch)
         await store.refreshScheduler.refresh()
         XCTAssertEqual(store.accountRegistry.accountEmail(environment.account), "same@example.test")
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~94%")
+        XCTAssertEqual(try environment.persistedCache()[environment.account.id.uuidString]?.menu?.reading.lastSuccessAt, observed)
         let restarted = environment.store()
         defer { restarted.stop() }
         XCTAssertEqual(restarted.accountRegistry.accountEmail(environment.account), "same@example.test")
+        XCTAssertEqual(restarted.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~94%")
+        XCTAssertTrue(try XCTUnwrap(restarted.widgetSnapshot()).accounts[0].metrics.isEmpty)
+        try environment.write(email: nil, status: "needs_auth")
+        await restarted.refreshScheduler.refresh()
+        let restartedAgain = environment.store()
+        defer { restartedAgain.stop() }
+        XCTAssertEqual(restartedAgain.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~94%")
+        XCTAssertEqual(try environment.persistedCache()[environment.account.id.uuidString]?.menu?.reading.resetHistoryIdentity, epoch)
     }
 
     @MainActor func testLegacyEmailCacheLoadsButCannotIdentifyAnUnboundEpoch() async throws {
@@ -187,6 +264,12 @@ final class EmailIdentityTests: XCTestCase {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         }
         func store() -> AppStore { AppStore(directory: state, startTimers: false, defaults: defaults) }
+        func persistedCache() throws -> [String: ReadingCache] {
+            guard case let .loaded(records) = PersistenceStore(directory: state).load(ReadingCache.file) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return records
+        }
         func clean() { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
         func write(email: String?, status: String = "connected", identity: String = "stable-account", alert: Bool = false, epoch: String? = nil) throws {
             let now = Date()
