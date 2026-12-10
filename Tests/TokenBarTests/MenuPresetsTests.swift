@@ -185,6 +185,85 @@ final class MenuPresetsTests: XCTestCase {
     }
 
     @MainActor
+    func testPresetLimitReportsRecoveryWithoutChangingSavedStateOrSelection() throws {
+        let fixture = try PresetFixture(); defer { fixture.remove() }
+        let presets = (1...99).map { MenuPreset(name: "组合 \($0)", selection: []) }
+        try fixture.persistence.save(MenuPresetState(presets: presets, activeID: presets[0].id), to: MenuPresetState.file)
+        let store = fixture.store(); defer { store.stop() }
+        store.menuQuotaSelection = ["synthetic-pending"]
+        store.menuPresetsController.create(name: "第 100 个")
+        XCTAssertEqual(store.menuPresets.count, 100, "The exact limit remains valid")
+        let previous = store.menuPresetsController.state
+        let selection = store.menuQuotaSelection
+        let file = fixture.directory.appendingPathComponent("menu-presets.json")
+        let original = try Data(contentsOf: file)
+        var notifications = 0
+        store.onSavedStateChange = { notifications += 1 }
+
+        store.menuPresetsController.create(name: "第 101 个")
+
+        XCTAssertEqual(store.issues.first { $0.key == .menuPresetsWriteFailed }?.text,
+                       "菜单组合最多 100 个，请先删除一个组合再新建。")
+        XCTAssertEqual(store.menuPresetsController.state, previous)
+        XCTAssertEqual(store.menuQuotaSelection, selection)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertEqual(notifications, 0, "Rejected changes must not notify cloud sync")
+
+        store.menuPresetsController.delete(id: presets[0].id)
+        store.menuPresetsController.create(name: "重试成功")
+        XCTAssertEqual(store.menuPresets.count, 100)
+        XCTAssertEqual(store.menuPresetsController.active?.name, "重试成功")
+        XCTAssertFalse(store.issues.contains { $0.key == .menuPresetsWriteFailed })
+        XCTAssertEqual(store.menuQuotaSelection, selection)
+        let restored = fixture.store(); defer { restored.stop() }
+        XCTAssertEqual(restored.menuPresetsController.state, store.menuPresetsController.state)
+    }
+
+    @MainActor
+    func testSelectionLimitReportsRecoveryForCreateAndSaveWithoutLosingPendingEdits() throws {
+        for create in [true, false] {
+            let fixture = try PresetFixture(); defer { fixture.remove() }
+            let selection = Set((1...1_950).map { "synthetic-metric-\($0)" })
+            let preset = MenuPreset(name: "原组合", selection: selection.sorted())
+            try fixture.persistence.save(MenuPresetState(presets: [preset], activeID: preset.id), to: MenuPresetState.file)
+            let store = fixture.store(); defer { store.stop() }
+            store.menuQuotaSelection = selection
+            store.menuPresetsController.saveActive()
+            XCTAssertEqual(store.menuPresetsController.active?.selection.count, 1_950)
+            XCTAssertFalse(store.issues.contains { $0.key == .menuPresetsWriteFailed })
+            store.menuQuotaSelection = selection.union(["synthetic-extra"])
+            let pending = store.menuQuotaSelection
+            let previous = store.menuPresetsController.state
+            let file = fixture.directory.appendingPathComponent("menu-presets.json")
+            let original = try Data(contentsOf: file)
+            var notifications = 0
+            store.onSavedStateChange = { notifications += 1 }
+
+            if create { store.menuPresetsController.create(name: "新组合") }
+            else { store.menuPresetsController.saveActive() }
+
+            XCTAssertEqual(store.issues.first { $0.key == .menuPresetsWriteFailed }?.text,
+                           "每个菜单组合最多 1,950 个选项，请减少选中的指标后重试。")
+            XCTAssertEqual(store.menuPresetsController.state, previous)
+            XCTAssertEqual(store.menuQuotaSelection, pending)
+            XCTAssertTrue(store.menuPresetsController.isModified)
+            XCTAssertEqual(try Data(contentsOf: file), original)
+            XCTAssertEqual(notifications, 0)
+
+            store.menuQuotaSelection = selection
+            if create { store.menuPresetsController.create(name: "新组合") }
+            else { store.menuPresetsController.saveActive() }
+            XCTAssertEqual(store.menuPresetsController.active?.selection.count, 1_950)
+            XCTAssertEqual(store.menuPresets.count, create ? 2 : 1)
+            XCTAssertFalse(store.issues.contains { $0.key == .menuPresetsWriteFailed })
+            XCTAssertFalse(store.menuPresetsController.isModified)
+            XCTAssertEqual(notifications, 1)
+            let restored = fixture.store(); defer { restored.stop() }
+            XCTAssertEqual(restored.menuPresetsController.state, store.menuPresetsController.state)
+        }
+    }
+
+    @MainActor
     func testSwitchMarksBothCloudRecordsDirtyAfterPersistingSelection() throws {
         let fixture = try PresetFixture(); defer { fixture.remove() }
         let store = fixture.store(); defer { store.stop() }

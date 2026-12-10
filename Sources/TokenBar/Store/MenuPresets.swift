@@ -16,14 +16,17 @@ struct MenuPresetState: Codable, Equatable {
     var presets: [MenuPreset]
     var activeID: UUID?
 
+    static let maximumPresetCount = 100
+    static let maximumSelectionCount = 1_950
+
     func validate() throws {
-        guard presets.count <= 100, Set(presets.map(\.id)).count == presets.count,
+        guard presets.count <= Self.maximumPresetCount, Set(presets.map(\.id)).count == presets.count,
               activeID == nil || presets.contains(where: { $0.id == activeID }),
               presets.allSatisfy({ preset in
                   let name = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
                   return preset.name == name && !name.isEmpty && name.count <= 80 &&
                       !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) &&
-                      preset.selection.count <= 1_950 && preset.selection.allSatisfy { !$0.isEmpty && $0.utf8.count <= 8_192 }
+                      preset.selection.count <= Self.maximumSelectionCount && preset.selection.allSatisfy { !$0.isEmpty && $0.utf8.count <= 8_192 }
               }) else { throw PersistenceError.invalidFile }
     }
 
@@ -117,10 +120,25 @@ final class MenuPresetsController {
     }
 
     private func update(_ next: MenuPresetState) {
-        guard !readFailed, (try? next.validate()) != nil else { return }
+        guard !readFailed else { return }
+        do {
+            try next.validate()
+        } catch {
+            let message: String
+            if next.presets.count > MenuPresetState.maximumPresetCount {
+                message = "菜单组合最多 100 个，请先删除一个组合再新建。"
+            } else if next.presets.contains(where: { $0.selection.count > MenuPresetState.maximumSelectionCount }) {
+                message = "每个菜单组合最多 1,950 个选项，请减少选中的指标后重试。"
+            } else {
+                message = "菜单组合未能保存，请检查名称和选项后重试。"
+            }
+            store.setIssue(.menuPresetsWriteFailed, message)
+            return
+        }
         let previous = state
         install(next)
         guard persist() else { install(previous); return }
+        store.clearIssue(.menuPresetsWriteFailed)
         isAwaitingSeed = false
         if !store.isDemo { store.onSavedStateChange?() }
     }

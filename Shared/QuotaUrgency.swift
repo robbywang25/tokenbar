@@ -72,19 +72,29 @@ public enum QuotaUrgency {
     /// Pick the longest valid declared cycle first, including a zero remainder.
     /// An exhausted weekly pool must not silently fall back to a short pool.
     public static func primaryWindow(from windows: [QuotaUrgencyWindow], at now: Date, isFresh: Bool) -> QuotaUrgencyWindow? {
+        primaryWindow(from: windows, at: now, isFresh: isFresh) {
+            evaluate(window: $0, at: now, isFresh: true)
+        }
+    }
+
+    // Keep assessment injectable so regression tests can count evaluations.
+    static func primaryWindow(from windows: [QuotaUrgencyWindow], at now: Date, isFresh: Bool,
+                              assessment: (QuotaUrgencyWindow) -> QuotaUrgencyAssessment?) -> QuotaUrgencyWindow? {
         guard isFresh, now.timeIntervalSince1970.isFinite else { return nil }
         return windows.enumerated().filter { _, window in
             window.hasValidCycle && window.startsAt <= now && window.resetsAt > now
+        }.map { offset, window in
+            (offset: offset, window: window, assessment: assessment(window))
         }.sorted { first, second in
-            let lhs = first.element, rhs = second.element
+            let lhs = first.window, rhs = second.window
             if lhs.cycleSeconds != rhs.cycleSeconds { return lhs.cycleSeconds > rhs.cycleSeconds }
-            let left = evaluate(window: lhs, at: now, isFresh: true)
-            let right = evaluate(window: rhs, at: now, isFresh: true)
+            let left = first.assessment
+            let right = second.assessment
             if (left?.level.rank ?? -1) != (right?.level.rank ?? -1) { return (left?.level.rank ?? -1) > (right?.level.rank ?? -1) }
             if (left?.requiredDailyPercent ?? 0) != (right?.requiredDailyPercent ?? 0) { return (left?.requiredDailyPercent ?? 0) > (right?.requiredDailyPercent ?? 0) }
             if lhs.resetsAt != rhs.resetsAt { return lhs.resetsAt < rhs.resetsAt }
             return first.offset < second.offset
-        }.first?.element
+        }.first?.window
     }
 
     public static func boundaryDates(window: QuotaUrgencyWindow, after: Date, before: Date) -> [Date] {

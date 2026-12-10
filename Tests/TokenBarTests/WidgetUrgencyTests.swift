@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import TokenBarWidgetShared
+@testable import TokenBarWidgetShared
 @testable import TokenBar
 
 final class WidgetUrgencyTests: XCTestCase {
@@ -76,6 +76,58 @@ final class WidgetUrgencyTests: XCTestCase {
         XCTAssertEqual(QuotaUrgency.primaryWindow(from: [later, earlier], at: now, isFresh: true), earlier)
         var same = earlier; same.label = "same"
         XCTAssertEqual(QuotaUrgency.primaryWindow(from: [same, earlier], at: now, isFresh: true), same)
+    }
+
+    func testPrimaryWindowAssessesEachEligibleWindowExactlyOnce() {
+        let windows = (0..<64).map { index -> QuotaUrgencyWindow in
+            var window = weekly(percent: Double(index), daysLeft: 2)
+            window.label = "window-\(index)"
+            return window
+        }
+        var expired = windows[0]; expired.label = "expired"; expired.resetsAt = now
+        var future = windows[0]; future.label = "future"; future.startsAt = now.addingTimeInterval(1)
+        var invalid = windows[0]; invalid.label = "invalid"; invalid.remainingPercent = .nan
+        let input = [expired, future, invalid] + windows
+        var calls: [String: Int] = [:]
+        let selected = QuotaUrgency.primaryWindow(from: input, at: now, isFresh: true) { window in
+            calls[window.label, default: 0] += 1
+            return QuotaUrgency.evaluate(window: window, at: self.now, isFresh: true)
+        }
+        XCTAssertEqual(selected, windows.last)
+        XCTAssertEqual(calls, Dictionary(uniqueKeysWithValues: windows.map { ($0.label, 1) }),
+                       "Assess eligible windows once, including exhausted windows; never assess filtered windows")
+        XCTAssertEqual(QuotaUrgency.primaryWindow(from: input, at: now, isFresh: true), selected)
+
+        calls = [:]
+        for (date, fresh) in [(now, false), (Date(timeIntervalSince1970: .nan), true)] {
+            XCTAssertNil(QuotaUrgency.primaryWindow(from: input, at: date, isFresh: fresh) { window in
+                calls[window.label, default: 0] += 1
+                return nil
+            })
+        }
+        XCTAssertTrue(calls.isEmpty, "Stale or invalid observation times must not trigger assessment")
+    }
+
+    func testPrimaryWindowKeepsCycleUrgencyDailyRateResetAndStableTiePrecedence() {
+        let exhausted = weekly(percent: 0, daysLeft: 2)
+        let short = QuotaUrgencyWindow(label: "short", remainingPercent: 100,
+            startsAt: now.addingTimeInterval(-14_400), resetsAt: now.addingTimeInterval(3_600))
+        let priority = weekly(percent: 50, daysLeft: 2)
+        let urgent = weekly(percent: 40, daysLeft: 1)
+        let faster = weekly(percent: 60, daysLeft: 1)
+        let later = weekly(percent: 80, daysLeft: 2)
+        let earlier = weekly(percent: 60, daysLeft: 1.5)
+        var tied = earlier; tied.label = "tied"
+        for (input, expected) in [
+            ([short, exhausted], exhausted),
+            ([priority, urgent], urgent),
+            ([urgent, faster], faster),
+            ([later, earlier], earlier),
+            ([tied, earlier], tied),
+            ([earlier, tied], earlier)
+        ] {
+            XCTAssertEqual(QuotaUrgency.primaryWindow(from: input, at: now, isFresh: true), expected)
+        }
     }
 
     func testAccountRankingUsesSeverityDailyRateResetAndStableExistingOrder() {
