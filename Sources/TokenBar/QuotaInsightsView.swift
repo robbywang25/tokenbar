@@ -1,5 +1,25 @@
 import SwiftUI
 
+/// A render-scoped mapping that preserves event order and skips removed accounts.
+struct QuotaInsightRow: Identifiable {
+    let event: QuotaInsightEvent
+    let account: AccountConfig
+    var id: String { event.id }
+
+    static func make<Accounts: Sequence>(events: [QuotaInsightEvent], accounts: Accounts) -> [Self]
+        where Accounts.Element == AccountConfig {
+        var accountsByID: [UUID: AccountConfig] = [:]
+        // Match first(where:) when persisted accounts contain duplicate IDs.
+        for account in accounts where accountsByID[account.id] == nil {
+            accountsByID[account.id] = account
+        }
+        return events.compactMap { event in
+            guard let account = accountsByID[event.accountID] else { return nil }
+            return Self(event: event, account: account)
+        }
+    }
+}
+
 struct CodingOnlyPillToggle: View {
     @Binding var isOn: Bool
 
@@ -63,25 +83,26 @@ struct QuotaInsightsView: View {
                 .font(.system(size: 11)).padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
             }
             let events = store.storeInsights.visibleInsightEvents.reversed()
+            let rows = QuotaInsightRow.make(events: Array(events), accounts: store.accounts)
             if events.isEmpty {
                 Label("暂无提醒", systemImage: "bell")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 100)
             }
-            ForEach(events) { event in
-                if let account = store.accounts.first(where: { $0.id == event.accountID }) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(store.storeInsights.insightMessage(event)).font(.subheadline.weight(.medium))
-                        Text(store.accountRegistry.accountIdentityLabel(account) + " · " + account.displayService)
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                        Text(event.createdAt.formatted(date: .abbreviated, time: .shortened))
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+            ForEach(rows) { row in
+                let event = row.event
+                let account = row.account
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(store.storeInsights.insightMessage(event)).font(.subheadline.weight(.medium))
+                    Text(store.accountRegistry.accountIdentityLabel(account) + " · " + account.displayService)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Text(event.createdAt.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
+                .accessibilityElement(children: .combine)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
             }
         }
     }

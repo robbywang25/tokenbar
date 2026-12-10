@@ -78,6 +78,28 @@ final class QuotaComparisonTests: XCTestCase {
         XCTAssertTrue(csv.contains("\"'=SUM(1)\""))
     }
 
+    func testCSVRoundTripsTinyNonzeroValuesAndKeepsZeroAndMissingDistinct() throws {
+        let coverage = 1e-9
+        for used in [1.2345678901234567, 1.23456789e-7, 1e-20, Double.leastNonzeroMagnitude] {
+            let tiny = try row(used: used, coverageSeconds: coverage)
+            let zero = try row(used: 0)
+            let unknown = try row(withTrend: false)
+            let zeroCoverage = try row(coverageSeconds: 0)
+            let records = QuotaRecapCSV.make(rows: [tiny, zero, unknown, zeroCoverage], range: .hour, now: now)
+                .components(separatedBy: "\r\n")
+            // These fixtures contain no commas or quotes inside their cells.
+            let cells = records.dropFirst().prefix(4).map { record in
+                record.components(separatedBy: ",").map { String($0.dropFirst().dropLast()) }
+            }
+            XCTAssertEqual(Double(cells[0][4]), used)
+            XCTAssertEqual(Double(cells[0][6]), coverage)
+            XCTAssertEqual(Double(cells[0][7]), coverage / QuotaHistoryRange.hour.duration * 100)
+            XCTAssertEqual(cells[1][4], "0")
+            XCTAssertEqual([cells[2][4], cells[2][6], cells[2][7]], ["", "", ""])
+            XCTAssertEqual([cells[3][6], cells[3][7]], ["0", "0"])
+        }
+    }
+
     func testStaleHistoryCanBeExportedButAuthFailureCannotExposeItsSamples() throws {
         let value = try row()
         let history = value.summary(for: .hour, now: now.addingTimeInterval(180))
@@ -143,13 +165,13 @@ final class QuotaComparisonTests: XCTestCase {
 
     private func row(product: String? = "gemini-web", id: String = "weekly", group: String = "default", model: String? = nil,
                      label: String = "每周", accountLabel: String = "fixture@example.test", used: Double = 5,
-                     withTrend: Bool = true) throws -> QuotaAnalysisRow {
+                     withTrend: Bool = true, coverageSeconds: Double = 600) throws -> QuotaAnalysisRow {
         let account = AccountConfig(provider: .snapshot, name: "Synthetic", method: .snapshotFile,
             location: "/unused-synthetic.json", sourceAccountID: UUID().uuidString, serviceLabel: "Gemini Web")
         let trend = QuotaUsageTrend(status: "ready", from: now.addingTimeInterval(-3_600), to: now, bucketSeconds: 300,
             balancePoints: [QuotaBalancePoint(at: now.addingTimeInterval(-600), remaining: 80, connect: false),
                             QuotaBalancePoint(at: now, remaining: 75, connect: true)],
-            totalUsed: used, coverageSeconds: 600, observedAt: now)
+            totalUsed: used, coverageSeconds: coverageSeconds, observedAt: now)
         let window = QuotaWindow(id: id, label: label, remainingPercent: 75, resetsAt: now.addingTimeInterval(3_600),
             startsAt: now.addingTimeInterval(-3_600), group: group, model: model, usageTrend: withTrend ? trend : nil)
         let reading = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: [window],

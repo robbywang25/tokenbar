@@ -10,6 +10,52 @@ final class QuotaInsightsTests: XCTestCase {
             windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: percent, resetsAt: reset ?? now.addingTimeInterval(3600))],
             resetHistoryIdentity: "12345678-1234-1234-1234-123456789abc")
     }
+
+    func testReminderRowsMatchAccountsSkipMissingAndPreserveEventOrder() {
+        let accounts = (0..<3).map { index in
+            AccountConfig(provider: .snapshot, name: "Fixture \(index)", method: .snapshotFile, location: "/fixture.json")
+        }
+        let events = [reminder("last", accountID: accounts[2].id), reminder("missing", accountID: UUID()),
+                      reminder("first", accountID: accounts[0].id), reminder("middle", accountID: accounts[1].id),
+                      reminder("last-again", accountID: accounts[2].id)]
+        let rows = QuotaInsightRow.make(events: events, accounts: accounts)
+        XCTAssertEqual(rows.map(\.event), [events[0], events[2], events[3], events[4]])
+        XCTAssertEqual(rows.map(\.id), ["last", "first", "middle", "last-again"])
+        XCTAssertEqual(rows.map(\.account.id), [accounts[2].id, accounts[0].id, accounts[1].id, accounts[2].id])
+        XCTAssertTrue(QuotaInsightRow.make(events: [], accounts: accounts).isEmpty)
+        XCTAssertTrue(QuotaInsightRow.make(events: events, accounts: [AccountConfig]()).isEmpty)
+    }
+
+    func testReminderRowsKeepFirstDuplicateAccountAndRebuildForNewAccounts() {
+        var duplicate = account
+        duplicate.name = "Later duplicate"
+        let events = [reminder("first", accountID: account.id), reminder("second", accountID: account.id)]
+        XCTAssertEqual(QuotaInsightRow.make(events: events, accounts: [account, duplicate]).map(\.account.name),
+                       [account.name, account.name])
+        XCTAssertEqual(QuotaInsightRow.make(events: events, accounts: [duplicate]).map(\.account.name),
+                       [duplicate.name, duplicate.name])
+    }
+
+    func testReminderRowsTraverseAccountsOnceForManyEvents() throws {
+        let (accounts, _) = multiWindowFixture(accountCount: 1000, at: now)
+        let last = try XCTUnwrap(accounts.last)
+        let events = (0..<100).map { reminder("event-\($0)", accountID: last.id) }
+        var visits = 0
+        let observedAccounts = accounts.lazy.map { account in
+            visits += 1
+            return account
+        }
+        let rows = QuotaInsightRow.make(events: events, accounts: observedAccounts)
+        XCTAssertEqual(rows.map(\.event), events)
+        XCTAssertEqual(rows.map(\.account.id), Array(repeating: last.id, count: events.count))
+        XCTAssertLessThanOrEqual(visits, accounts.count, "Build one account index per mapping, independent of event count")
+    }
+
+    private func reminder(_ id: String, accountID: UUID) -> QuotaInsightEvent {
+        QuotaInsightEvent(id: id, accountID: accountID, identity: "fixture", kind: .low, createdAt: now,
+                          remaining: 5, threshold: 10)
+    }
+
     func testLowThresholdsDeduplicateAndRearmOnlyAboveHysteresis() throws {
         var state = QuotaInsightState(); let preferences = QuotaInsightPreferences()
         let reset = now.addingTimeInterval(3600)
