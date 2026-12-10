@@ -387,6 +387,124 @@ final class SnapshotDiscoveryTests: XCTestCase {
         XCTAssertEqual(store.orderedAccounts.first?.sourceAccountID, "gemini-web-2")
     }
 
+    @MainActor
+    func testLargeCatalogPreservesSourceOwnershipDisabledAccountsAndOrder() throws {
+        let f = try Fixture(); defer { f.remove() }
+        let store = f.store()
+        let file = SnapshotSource(connection: f.connection, excludedAccountIDs: ["slot-400"])
+        var sshConnection = f.connection
+        sshConnection.id = UUID(); sshConnection.method = .snapshotSSH
+        sshConnection.sshHost = "fixture-host"; sshConnection.location = "/fixture/quotas.json"
+        let ssh = SnapshotSource(connection: sshConnection)
+        store.snapshotSources = [file, ssh]
+        func accounts(_ source: SnapshotSource) -> [AccountConfig] {
+            (0..<400).map { i in
+                var account = source.connection
+                account.id = UUID(); account.sourceAccountID = "slot-\(i)"
+                account.name = "Local \(i)"; account.serviceLabel = "Old"
+                // Adopt both legacy file and SSH accounts without changing UUIDs.
+                account.snapshotSourceID = i == 0 ? nil : source.id
+                account.enabled = i != 399
+                return account
+            }
+        }
+        let sshAccounts = accounts(ssh), fileAccounts = accounts(file)
+        // Same slot IDs in the other source come first in the array.
+        let original = sshAccounts + fileAccounts
+        var excluded = file.connection
+        excluded.id = UUID(); excluded.snapshotSourceID = file.id; excluded.sourceAccountID = "slot-400"
+        // Removal shifts every subsequent array index before lookup construction.
+        store.accounts = [excluded] + original
+        func catalog(_ count: Int, label: String, offset: Int) -> SnapshotCatalog {
+            SnapshotCatalog(entries: (0..<count).map { i in
+                SnapshotCatalog.Entry(id: "slot-\(i)", serviceLabel: label,
+                    reading: AccountReading(status: .connected, checkedAt: Date()),
+                    displayOrder: AccountDisplayOrder(providerKey: "other", providerWeight: 900,
+                        accountWeight: offset + i))
+            })
+        }
+        let catalogs = [file.id: catalog(601, label: "File", offset: 1000),
+                        ssh.id: catalog(400, label: "SSH", offset: 0)]
+        XCTAssertTrue(store.accountRegistry.reconcileSnapshotAccounts(catalogs))
+        XCTAssertEqual(store.accounts.count, 1000)
+        XCTAssertEqual(Set(store.accounts.map(\.id)).count, 1000)
+        XCTAssertEqual(Array(store.accounts.prefix(800).map(\.id)), original.map(\.id))
+        for i in 0..<400 {
+            let a = store.accounts[i], b = store.accounts[400 + i]
+            XCTAssertEqual(a.snapshotSourceID, ssh.id)
+            XCTAssertEqual(b.snapshotSourceID, file.id)
+            XCTAssertEqual(a.name, sshAccounts[i].name)
+            XCTAssertEqual(b.name, fileAccounts[i].name)
+            XCTAssertEqual(a.enabled, i != 399); XCTAssertEqual(b.enabled, i != 399)
+            XCTAssertEqual(a.serviceLabel, i == 399 ? "Old" : "SSH")
+            XCTAssertEqual(b.serviceLabel, i == 399 ? "Old" : "File")
+            XCTAssertEqual(a.displayOrder?.accountWeight, i == 399 ? nil : i)
+            XCTAssertEqual(b.displayOrder?.accountWeight, i == 399 ? nil : 1000 + i)
+        }
+        let added = Array(store.accounts.suffix(200))
+        XCTAssertEqual(added.map(\.sourceAccountID), (401...600).map { "slot-\($0)" })
+        XCTAssertTrue(added.allSatisfy { $0.snapshotSourceID == file.id && $0.enabled })
+        let ordered = store.orderedAccounts.map(\.id)
+        let persisted = store.accounts
+        XCTAssertTrue(store.accountRegistry.reconcileSnapshotAccounts(catalogs))
+        XCTAssertEqual(store.accounts, persisted)
+        XCTAssertEqual(store.orderedAccounts.map(\.id), ordered)
+        XCTAssertEqual(f.store().accounts, persisted)
+    }
+
+    @MainActor
+    func testReconciliationKeepsFirstOwnedSlotAndIndexesAppendedAccounts() throws {
+        let f = try Fixture(); defer { f.remove() }
+        let store = f.store(), source = SnapshotSource(connection: f.connection)
+        store.snapshotSources = [source]
+        var first = f.connection
+        first.id = UUID(); first.snapshotSourceID = source.id
+        first.sourceAccountID = "existing"; first.enabled = false
+        var second = first; second.id = UUID(); second.enabled = true
+        store.accounts = [first, second]
+        let reading = AccountReading(status: .connected, checkedAt: Date())
+        let entries = ["existing", "new", "new"].map {
+            SnapshotCatalog.Entry(id: $0, serviceLabel: "Updated", reading: reading)
+        }
+        XCTAssertTrue(store.accountRegistry.reconcileSnapshotAccounts([source.id: SnapshotCatalog(entries: entries)]))
+        XCTAssertEqual(store.accounts.count, 3)
+        XCTAssertEqual(Array(store.accounts.prefix(2)), [first, second])
+        XCTAssertEqual(store.accounts.last?.sourceAccountID, "new")
+    }
+
+    @MainActor
+    func testLargeCatalogLookupCostDoesNotMultiplyByAccountCount() throws {
+        let f = try Fixture(); defer { f.remove() }
+        let store = f.store(), source = SnapshotSource(connection: f.connection)
+        store.snapshotSources = [source]
+        store.accounts = (0..<1000).map { i in
+            var account = f.connection
+            account.id = UUID(); account.sourceAccountID = "slot-\(i)"
+            account.snapshotSourceID = source.id; account.serviceLabel = "Fixture"
+            return account
+        }
+        let reading = AccountReading(status: .connected, checkedAt: Date())
+        let entries = store.accounts.map {
+            SnapshotCatalog.Entry(id: $0.sourceAccountID, serviceLabel: "Fixture", reading: reading)
+        }
+        let single = [source.id: SnapshotCatalog(entries: [entries.last!])]
+        let full = [source.id: SnapshotCatalog(entries: entries)]
+        XCTAssertTrue(store.accountRegistry.reconcileSnapshotAccounts(full))
+        // Warmed, unchanged reconciliations exclude persistence and parsing costs.
+        // Compare medians on the same machine; allow ample noise, but not 1000 scans.
+        func median(_ catalogs: [UUID: SnapshotCatalog], iterations: Int) -> Double {
+            (0..<5).map { _ in
+                let start = DispatchTime.now().uptimeNanoseconds
+                for _ in 0..<iterations { _ = store.accountRegistry.reconcileSnapshotAccounts(catalogs) }
+                return Double(DispatchTime.now().uptimeNanoseconds - start) / Double(iterations)
+            }.sorted()[2]
+        }
+        let singleCost = median(single, iterations: 20)
+        let fullCost = median(full, iterations: 3)
+        XCTAssertLessThan(fullCost, singleCost * 30,
+            "1000 entries vs one entry: \(fullCost / singleCost)x; account lookups must be indexed")
+    }
+
     private func row(_ id: String, service: String? = nil, email: String = "fixture@example.test", at now: Date = Date()) -> [String: Any] {
         var value: [String: Any] = ["id": id, "status": "connected", "profile": ["email": email],
             "lastSuccessAt": now.timeIntervalSince1970,

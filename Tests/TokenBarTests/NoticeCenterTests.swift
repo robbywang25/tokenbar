@@ -28,6 +28,100 @@ final class NoticeCenterTests: XCTestCase {
             insightPreferences: QuotaInsightPreferences(), now: at ?? now, timeZone: utc, identity: { _ in "测试账号" })
     }
 
+    func testLargeQueuePreservesPriorityPreferencesReceiptsAndFirstEnabledDuplicate() throws {
+        try fixture { root, defaults in
+            var accounts = (0..<997).map { i in
+                AccountConfig(provider: .codex, name: "Filler \(i)", method: .localFile, location: "/fixture/\(i)")
+            }
+            let target = AccountConfig(provider: .codex, name: "First enabled", method: .localFile, location: "/fixture/target")
+            var disabled = target; disabled.enabled = false; disabled.name = "Disabled duplicate"
+            var duplicate = target; duplicate.name = "Later enabled"
+            accounts.insert(disabled, at: 0)
+            accounts.append(target); accounts.append(duplicate)
+            var low = reading(target, percent: 5)
+            var hourly = low.windows[0]; hourly.id = "hourly"
+            hourly.resetsAt = now.addingTimeInterval(1800)
+            low.windows.append(hourly)
+            var state = QuotaInsightState()
+            state.update(accounts: [target], readings: [target.id: low], preferences: QuotaInsightPreferences(), now: now)
+            let lowEvent = try XCTUnwrap(state.events.first)
+            var reset = lowEvent; reset.kind = .reset; reset.id = "reset"
+            var earlier = lowEvent; earlier.id = "earlier"; earlier.windowID = "hourly"
+            earlier.deadline = hourly.resetsAt
+            var login = lowEvent; login.kind = .authentication; login.id = "login"
+            login.deadline = now.addingTimeInterval(-1)
+            var missing = lowEvent; missing.accountID = UUID(); missing.id = "missing"
+            var inactive = lowEvent; inactive.accountID = accounts[1].id; inactive.id = "disabled"
+            accounts[1].enabled = false
+            var inactiveReading = reading(accounts[1], percent: 5)
+            inactiveReading.status = .needsAuth
+            let readings = [target.id: low, accounts[1].id: inactiveReading, missing.accountID: low]
+            state.events = [missing, inactive, login, reset, lowEvent, earlier]
+            let center = center(root, defaults)
+            center.updatePreferences(NoticePreferences(useBeforeReset: false, lowBalance: true, newCycle: false,
+                quietStart: 0, quietEnd: 0))
+            func deliver(_ kind: NoticeKind? = nil, using center: NoticeCenter) -> MenuBarNotice? {
+                center.takeNext(accounts: accounts, readings: readings, insightState: state,
+                    insightPreferences: QuotaInsightPreferences(), now: now, timeZone: utc,
+                    only: kind, identity: { $0.name })
+            }
+            XCTAssertNil(deliver(.newCycle, using: center))
+            XCTAssertTrue(center.receipts.isEmpty)
+            let first = try XCTUnwrap(deliver(using: center))
+            XCTAssertEqual(first.kind, .lowBalance)
+            XCTAssertTrue(first.title.hasPrefix("First enabled ·"))
+            XCTAssertEqual(first.message, earlier.message(windowLabel: hourly.label))
+            XCTAssertEqual(deliver(using: center)?.message, lowEvent.message(windowLabel: low.windows[0].label))
+            XCTAssertNil(deliver(using: center))
+            var prefs = center.preferences; prefs.newCycle = true
+            center.updatePreferences(prefs)
+            XCTAssertEqual(deliver(using: center)?.kind, .newCycle)
+            XCTAssertNil(deliver(using: center))
+            XCTAssertEqual(center.receipts.count, 3)
+            let restored = self.center(root, defaults)
+            XCTAssertNil(deliver(using: restored))
+            // A new center permits both kinds: equal deadlines retain event order.
+            let fresh = self.center(root.appendingPathComponent("fresh"), defaults)
+            XCTAssertEqual(deliver(using: fresh)?.message, earlier.message(windowLabel: hourly.label))
+            XCTAssertEqual(deliver(using: fresh)?.kind, .newCycle)
+            XCTAssertEqual(deliver(using: fresh)?.kind, .lowBalance)
+            XCTAssertNil(deliver(using: fresh))
+        }
+    }
+
+    func testManyPendingEventsDoNotRescanLargeAccountList() throws {
+        try fixture { root, defaults in
+            let accounts = (0..<1000).map { i in
+                AccountConfig(provider: .codex, name: "Fixture \(i)", method: .localFile, location: "/fixture/\(i)")
+            }
+            let center = center(root, defaults)
+            center.updatePreferences(NoticePreferences(useBeforeReset: false, lowBalance: true, quietStart: 0, quietEnd: 0))
+            let event = QuotaInsightEvent(id: "pending", accountID: accounts.last!.id, identity: "fixture",
+                kind: .low, createdAt: now)
+            var single = QuotaInsightState(); single.events = [event]
+            var full = single
+            full.events = (0..<100).map { i in var next = event; next.id = "pending-\(i)"; return next }
+            // Missing readings leave all events pending and isolate account lookup
+            // from candidate formatting, receipt hashing and disk writes.
+            func scan(_ state: QuotaInsightState) -> MenuBarNotice? {
+                center.takeNext(accounts: accounts, readings: [:], insightState: state,
+                    insightPreferences: QuotaInsightPreferences(), now: now, timeZone: utc, identity: { $0.name })
+            }
+            XCTAssertNil(scan(single)); XCTAssertNil(scan(full))
+            func median(_ state: QuotaInsightState) -> Double {
+                (0..<5).map { _ in
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    for _ in 0..<20 { _ = scan(state) }
+                    return Double(DispatchTime.now().uptimeNanoseconds - start) / 20
+                }.sorted()[2]
+            }
+            let singleCost = median(single), fullCost = median(full)
+            XCTAssertLessThan(fullCost, singleCost * 12,
+                "100 events vs one event: \(fullCost / singleCost)x; enabled accounts must be indexed")
+            XCTAssertTrue(center.receipts.isEmpty)
+        }
+    }
+
     func testEveryInsightNoticeMatchesSharedFormatterByteForByte() throws {
         for kind: QuotaInsightEvent.Kind in [.low, .reset, .expiry, .authentication] {
             for label in ["每周 · 模型", ""] {

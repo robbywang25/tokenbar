@@ -174,8 +174,15 @@ final class AccountRegistry {
             // Honor an exclusion even if a previous account-list write failed.
             updated.removeAll { $0.snapshotSourceID == source.id && source.excludedAccountIDs.contains($0.sourceAccountID) }
             guard let catalog = catalogs[source.id] else { continue }
+            // Scope slots through owns so legacy file/SSH accounts can still
+            // be adopted, and equal slot IDs in other sources stay independent.
+            var accountIndices: [String: Int] = [:]
+            for index in updated.indices where source.owns(updated[index]) {
+                let slotID = updated[index].sourceAccountID
+                if accountIndices[slotID] == nil { accountIndices[slotID] = index }
+            }
             for entry in catalog.entries where !source.excludedAccountIDs.contains(entry.id) {
-                if let index = updated.firstIndex(where: { source.owns($0) && $0.sourceAccountID == entry.id }) {
+                if let index = accountIndices[entry.id] {
                     guard updated[index].enabled else { continue }
                     updated[index].snapshotSourceID = source.id
                     // Service metadata belongs to the subscribed source. Keep
@@ -192,6 +199,7 @@ final class AccountRegistry {
                     account.serviceLabel = entry.serviceLabel
                     account.displayOrder = entry.displayOrder
                     account.snapshotSourceID = source.id
+                    accountIndices[entry.id] = updated.count
                     updated.append(account)
                 }
             }

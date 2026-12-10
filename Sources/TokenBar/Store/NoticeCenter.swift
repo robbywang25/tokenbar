@@ -157,10 +157,11 @@ final class NoticeCenter {
         let retained = receipts.filter { $0.retainUntil > now }
         let seen = Set(retained.map(\.key))
         let active = accounts.filter(\.enabled)
+        let activeByID = Dictionary(active.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var candidates: [Candidate] = []
         for event in insightState.events where preferences.allows(NoticeKind(event.kind)) {
             guard now.timeIntervalSince(event.createdAt) >= -ObservationClock.futureTolerance, now.timeIntervalSince(event.createdAt) <= 60,
-                  let account = active.first(where: { $0.id == event.accountID }), let reading = readings[account.id],
+                  let account = activeByID[event.accountID], let reading = readings[account.id],
                   insightState.isActionable(event, account: account, reading: reading, preferences: insightPreferences, now: now) else { continue }
             if event.kind == .low, event.threshold == 20 {
                 let legacyKey = Self.key(event.accountID, window: event.windowID,
