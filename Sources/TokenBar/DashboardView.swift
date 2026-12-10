@@ -692,6 +692,13 @@ private struct ProfileDashboardView: View {
                     }
                 } else {
                     compactSummary(account: account, reading: reading, fresh: fresh)
+                    if let forecast = store.dashboardForecastCache.forecast(accountID: account.id, reading: reading, now: store.now) {
+                        Text(forecast.text)
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .lineLimit(1).help(forecast.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel(forecast.accessibilityLabel)
+                    }
                     ForEach(ClaudeResetDeadline.rows(account: account, reading: reading)) { deadline in
                         let presentation = AccountReadingPresentation(reading: reading, at: store.now)
                         HStack(alignment: .firstTextBaseline) {

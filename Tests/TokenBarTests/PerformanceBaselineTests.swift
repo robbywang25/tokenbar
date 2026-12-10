@@ -160,6 +160,42 @@ final class PerformanceBaselineTests: XCTestCase {
     }
 
     @MainActor
+    func testCollapsedForecastRedrawsReuseThirtyAccountAnalyses() async throws {
+        let fixture = try Fixture(); defer { fixture.remove() }
+        let store = fixture.store(); defer { store.stop() }
+        store.readings = fixture.readings
+        store.now = fixture.now
+        func renderForecasts() {
+            let readings = store.readings
+            for account in fixture.accounts {
+                XCTAssertNotNil(store.dashboardForecastCache.forecast(accountID: account.id,
+                    reading: readings[account.id]!, now: store.now))
+            }
+        }
+        renderForecasts()
+        XCTAssertEqual(store.dashboardForecastCache.analysisCount, 30)
+        try await measure("dashboard_forecast_cached_30x512") { renderForecasts() }
+        for tick in 1...119 {
+            store.now = fixture.now.addingTimeInterval(Double(tick))
+            renderForecasts()
+        }
+        XCTAssertEqual(store.dashboardForecastCache.analysisCount, 30,
+            "Redraws and clock ticks must not rescan the 30 x 512 history points.")
+        let id = fixture.accounts[0].id
+        var changed = fixture.readings[id]!
+        changed.windows[0].resetsAt = fixture.now.addingTimeInterval(60)
+        store.readings[id] = changed
+        store.now = fixture.now
+        XCTAssertNil(store.dashboardForecastCache.forecast(accountID: id, reading: changed, now: store.now))
+        for account in fixture.accounts.dropFirst() {
+            XCTAssertNotNil(store.dashboardForecastCache.forecast(accountID: account.id,
+                reading: store.readings[account.id]!, now: store.now.addingTimeInterval(119)))
+        }
+        XCTAssertEqual(store.dashboardForecastCache.analysisCount, 31,
+            "Updating one account must preserve the other 29 cached analyses.")
+    }
+
+    @MainActor
     func testDashboardAndPresenter() async throws {
         let fixture = try Fixture(); defer { fixture.remove() }
         let store = fixture.store(); defer { store.stop() }

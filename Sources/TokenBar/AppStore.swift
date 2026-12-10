@@ -24,8 +24,12 @@ final class AppStore: ObservableObject {
         didSet { readingsStateGeneration &+= 1 }
     }
     @Published var readingCache: [UUID: ReadingCache] = [:] {
-        didSet { readingsStateGeneration &+= 1 }
+        didSet {
+            readingsStateGeneration &+= 1
+            dashboardForecastCache.invalidate(previous: oldValue, current: readingCache)
+        }
     }
+    let dashboardForecastCache = DashboardForecastCache()
     private var readingsStateGeneration = 0
     private var cachedReadings: (stateGen: Int, backoffGen: Int, nowKey: TimeInterval, values: [UUID: AccountReading])?
     var readings: [UUID: AccountReading] {

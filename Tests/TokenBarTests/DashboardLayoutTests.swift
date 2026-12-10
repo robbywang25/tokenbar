@@ -6,6 +6,47 @@ import XCTest
 
 final class DashboardLayoutTests: XCTestCase {
     @MainActor
+    func testCollapsedCardExposesForecastAccessibilityAndRemovesItWhenStaleOrExpanded() throws {
+        let fixture = try DashboardLayoutFixture(); defer { fixture.remove() }
+        let restoreAccessibility = try enableAccessibility(); defer { restoreAccessibility() }
+        let store = fixture.makeStore(); defer { store.stop() }
+        fixture.populate(store, crowded: false, stale: false)
+        let account = try XCTUnwrap(store.accounts.first)
+        store.accounts = [account]
+        let now = store.now
+        let trend = QuotaUsageTrend(status: "ready", from: now.addingTimeInterval(-3_600), to: now,
+            bucketSeconds: 300, balancePoints: (0...5).map { index in
+                QuotaBalancePoint(at: now.addingTimeInterval(Double(index - 5) * 120),
+                    remaining: Double(95 - index), connect: index > 0)
+            }, totalUsed: 5, coverageSeconds: 600, observedAt: now)
+        let reading = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+            windows: [QuotaWindow(id: "week", label: "每周", remainingPercent: 90,
+                resetsAt: now.addingTimeInterval(21_600), usageTrend: trend)])
+        store.readings = [account.id: reading]
+        let host = NSHostingView(rootView: DashboardView(store: store))
+        let window = hiddenWindow(hosting: host)
+        defer { window.contentView = nil; window.close() }
+        _ = try layout(host)
+        func find(_ text: String) -> AnyObject? {
+            elements(window).first { name($0).contains(text) }
+        }
+        let label = "每周，按最近速度约 3 小时后用完，预计早于下次重置"
+        XCTAssertNotNil(find(label), "The actual collapsed card must expose its estimate and window to VoiceOver.")
+        XCTAssertNotNil(find("已折叠"))
+        store.now = now.addingTimeInterval(120)
+        _ = try layout(host)
+        XCTAssertNil(find("按最近速度"))
+        store.now = now
+        _ = try layout(host)
+        XCTAssertNotNil(find(label))
+        let disclosure = try XCTUnwrap(find("已折叠"))
+        XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
+        _ = try layout(host)
+        XCTAssertNotNil(find("已展开"))
+        XCTAssertNil(find("按最近速度"), "The compact estimate belongs only to the collapsed card.")
+    }
+
+    @MainActor
     func testDeferredFilterActionCannotChangeTheNextProfile() async throws {
         let local = try DashboardLayoutFixture(), god = try DashboardLayoutFixture()
         defer { local.remove(); god.remove() }
