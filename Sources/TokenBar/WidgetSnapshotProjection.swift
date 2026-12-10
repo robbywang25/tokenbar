@@ -140,6 +140,10 @@ extension AppStore {
     }
 
     private static func widgetNumber(_ number: Double, digits: Int) -> String {
+        let minimum = pow(10, -Double(digits))
+        if number > 0, number < minimum {
+            return "<" + String(format: "%.*f", locale: Locale(identifier: "en_US_POSIX"), digits, minimum)
+        }
         var text = String(format: "%.*f", locale: Locale(identifier: "en_US_POSIX"), digits, number == 0 ? 0 : number)
         while text.contains("."), text.hasSuffix("0") { text.removeLast() }
         if text.hasSuffix(".") { text.removeLast() }

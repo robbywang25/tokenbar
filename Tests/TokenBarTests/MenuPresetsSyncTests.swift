@@ -253,6 +253,55 @@ final class MenuPresetsSyncTests: XCTestCase {
     }
 
     @MainActor
+    func testInvalidSelectionRejectsWholeBatchWithoutMutatingLocalChoicesAndCanRecover() throws {
+        let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
+        let store = fixture.store("target"); defer { store.stop() }
+        let account = fixture.account()
+        store.accounts = [account]
+        let original: Set<String> = [MenuQuotaMetric.selectionID(accountID: account.id, windowID: "existing"), account.id.uuidString + "#credits"]
+        let valid = SyncJSON.object(["accountID": .string(store.storeCloudSync.cloudKey(account)), "windowID": .string("weekly")])
+        let invalidChoices: [SyncJSON] = [
+            .null, .string("unknown-format"), .object([:]),
+            .object(["rawID": .number(42)]),
+            .object(["accountID": .string("god:synthetic-preset-account")]),
+            .object(["accountID": .number(42), "windowID": .string("weekly")]),
+            .object(["accountID": .string("god:synthetic-preset-account"), "windowID": .null]),
+            .object(["accountID": .string("god:synthetic-preset-account"), "windowID": .string("weekly"), "kind": .string("future-kind")]),
+            .object(["accountID": .string("god:synthetic-preset-account"), "windowID": .string("weekly"), "kind": .number(42)])
+        ]
+        for invalid in invalidChoices {
+            for choices in [[invalid], [valid, invalid], [invalid, valid]] {
+                store.menuQuotaSelection = original
+                store.menuBarPresenter.rememberMenuChoices()
+                let savedChoices = store.defaults.stringArray(forKey: AppStore.menuSelectionKey)
+                let savedMetrics = store.defaults.data(forKey: AppStore.menuMetricsKey)
+                XCTAssertThrowsError(try MenuPresetsSync.decodeMenuSelection(choices, store: store), "Invalid choice: \(invalid)")
+                XCTAssertThrowsError(try store.storeCloudSync.applyCloudRecords([
+                    "s:menuQuotaSelection": .object(["value": .array(choices)])
+                ], switches: true), "Invalid choice: \(invalid)")
+                XCTAssertEqual(store.menuQuotaSelection, original)
+                XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection, original)
+                XCTAssertEqual(store.defaults.stringArray(forKey: AppStore.menuSelectionKey), savedChoices)
+                XCTAssertEqual(store.defaults.data(forKey: AppStore.menuMetricsKey), savedMetrics)
+
+                let raw = "synthetic-retained-metric"
+                let credits = SyncJSON.object(["accountID": .string(store.storeCloudSync.cloudKey(account)), "windowID": .string(""), "kind": .string("credits")])
+                try store.storeCloudSync.applyCloudRecords([
+                    "s:menuQuotaSelection": .object(["value": .array([valid, credits, .object(["rawID": .string(raw)])])])
+                ], switches: true)
+                let recovered: Set<String> = [MenuQuotaMetric.selectionID(accountID: account.id, windowID: "weekly"), account.id.uuidString + "#credits", raw]
+                XCTAssertEqual(store.menuQuotaSelection, recovered)
+                XCTAssertEqual(store.defaults.stringArray(forKey: AppStore.menuSelectionKey), recovered.sorted())
+            }
+        }
+        try store.storeCloudSync.applyCloudRecords([
+            "s:menuQuotaSelection": .object(["value": .array([])])
+        ], switches: true)
+        XCTAssertEqual(store.menuQuotaSelection, [])
+        XCTAssertEqual(store.defaults.stringArray(forKey: AppStore.menuSelectionKey), [], "An explicitly empty valid batch still clears the selection.")
+    }
+
+    @MainActor
     func testUnknownLocalMetricIDIsNotDroppedByPresetSync() throws {
         let fixture = try MenuPresetSyncFixture(); defer { fixture.remove() }
         let source = fixture.store("source"), target = fixture.store("target")
