@@ -3,6 +3,52 @@ import SwiftUI
 @testable import TokenBar
 
 final class MetricFlowLayoutTests: XCTestCase {
+    func testInvalidDimensionsCollapseIndependentlyWithoutMovingHealthyMetrics() {
+        for invalid: CGFloat in [.nan, .infinity, -.infinity, -20] {
+            for width: CGFloat? in [nil, 45, 100] {
+                for (bad, normalized) in [
+                    (CGSize(width: invalid, height: 14), CGSize(width: 0, height: 14)),
+                    (CGSize(width: 20, height: invalid), CGSize(width: 20, height: 0)),
+                    (CGSize(width: invalid, height: invalid), .zero)
+                ] {
+                    let result = arrange([CGSize(width: 20, height: 10), bad, CGSize(width: 30, height: 12)], width: width)
+                    let expected = arrange([CGSize(width: 20, height: 10), normalized, CGSize(width: 30, height: 12)], width: width)
+                    XCTAssertEqual(result, expected, "Invalid component: \(invalid), width: \(String(describing: width))")
+                    assertFinite(result)
+                }
+            }
+        }
+    }
+
+    func testInvalidSpacingUsesZeroWithoutPollutingSubsequentRows() {
+        let metrics = [CGSize(width: 20, height: 10), CGSize(width: 30, height: 12), CGSize(width: 40, height: 14)]
+        for invalid: CGFloat in [.nan, .infinity, -.infinity, -20] {
+            for width: CGFloat? in [nil, 45, 100] {
+                for (horizontal, vertical, expectedHorizontal, expectedVertical): (CGFloat, CGFloat, CGFloat, CGFloat) in [
+                    (invalid, 6, 0, 6), (12, invalid, 12, 0), (invalid, invalid, 0, 0)
+                ] {
+                    let result = MetricFlowArrangement(sizes: metrics, proposedWidth: width,
+                                                       horizontalSpacing: horizontal, verticalSpacing: vertical)
+                    let expected = MetricFlowArrangement(sizes: metrics, proposedWidth: width,
+                                                         horizontalSpacing: expectedHorizontal, verticalSpacing: expectedVertical)
+                    XCTAssertEqual(result, expected)
+                    assertFinite(result)
+                }
+            }
+        }
+    }
+
+    private func assertFinite(_ result: MetricFlowArrangement, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(result.size.width.isFinite && result.size.height.isFinite, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(result.size.width, 0, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(result.size.height, 0, file: file, line: line)
+        for origin in result.origins {
+            XCTAssertTrue(origin.x.isFinite && origin.y.isFinite, file: file, line: line)
+            XCTAssertGreaterThanOrEqual(origin.x, 0, file: file, line: line)
+            XCTAssertGreaterThanOrEqual(origin.y, 0, file: file, line: line)
+        }
+    }
+
     private func arrange(_ sizes: [CGSize], width: CGFloat?) -> MetricFlowArrangement {
         MetricFlowArrangement(sizes: sizes, proposedWidth: width, horizontalSpacing: 12, verticalSpacing: 6)
     }

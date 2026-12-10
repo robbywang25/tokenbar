@@ -9,11 +9,11 @@ struct MetricFlowLayout: Layout {
     }
 
     func makeCache(subviews: Subviews) -> Cache {
-        Cache(sizes: subviews.map { $0.sizeThatFits(.unspecified) })
+        Cache(sizes: subviews.map { MetricFlowArrangement.normalized($0.sizeThatFits(.unspecified)) })
     }
 
     func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        cache.sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        cache.sizes = subviews.map { MetricFlowArrangement.normalized($0.sizeThatFits(.unspecified)) }
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
@@ -44,6 +44,8 @@ struct MetricFlowArrangement: Equatable {
 
     init(sizes: [CGSize], proposedWidth: CGFloat?, horizontalSpacing: CGFloat, verticalSpacing: CGFloat) {
         let width = proposedWidth.flatMap { $0.isFinite ? max(0, $0) : nil }
+        let horizontalSpacing = Self.nonnegativeFinite(horizontalSpacing)
+        let verticalSpacing = Self.nonnegativeFinite(verticalSpacing)
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
@@ -52,7 +54,8 @@ struct MetricFlowArrangement: Equatable {
         var positions: [CGPoint] = []
         positions.reserveCapacity(sizes.count)
 
-        for item in sizes {
+        for rawSize in sizes {
+            let item = Self.normalized(rawSize)
             let rightEdge = x + item.width
             if rowHasItem, let width, Self.exceeds(rightEdge, width: width) {
                 x = 0
@@ -72,6 +75,16 @@ struct MetricFlowArrangement: Equatable {
         // An unspecified/infinite probe instead reports a finite ideal size.
         self.size = CGSize(width: width ?? usedWidth, height: sizes.isEmpty ? 0 : y + rowHeight)
         self.origins = positions
+    }
+
+    /// Invalid components collapse to zero; keep the other dimension and the
+    /// item's slot. Cache and geometry share this rule so placement is consistent.
+    static func normalized(_ size: CGSize) -> CGSize {
+        CGSize(width: nonnegativeFinite(size.width), height: nonnegativeFinite(size.height))
+    }
+
+    private static func nonnegativeFinite(_ value: CGFloat) -> CGFloat {
+        value.isFinite ? max(0, value) : 0
     }
 
     private static func exceeds(_ edge: CGFloat, width: CGFloat) -> Bool {
