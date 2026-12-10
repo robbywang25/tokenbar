@@ -181,6 +181,42 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(QuotaWindow(id: "unlimited", label: "额度", remainingPercent: 0.001, unlimited: true).displayValue, "不限量")
     }
 
+    func testInvalidQuotaPercentDisplaysUnknownOrFallsBackToValidAmount() {
+        for percent in [101, -1, Double.greatestFiniteMagnitude, .infinity, -.infinity, .nan] {
+            var window = QuotaWindow(id: "invalid", label: "额度", remainingPercent: percent, unit: "tokens")
+            XCTAssertEqual(window.displayValue, "未提供", "Reject invalid percentage: \(percent)")
+            window.remaining = 12.5
+            XCTAssertEqual(window.displayValue, "12.5 tokens", "Use valid amount instead of invalid percentage: \(percent)")
+            window.remaining = -1
+            XCTAssertEqual(window.displayValue, "未提供")
+            window.remaining = 0
+            XCTAssertEqual(window.displayValue, "0 tokens", "Zero is a valid fallback")
+        }
+    }
+
+    func testQuotaAmountRequiresFiniteNonnegativeValueWithoutClamping() {
+        for amount in [-1, -Double.leastNonzeroMagnitude, Double.infinity, -.infinity, .nan] {
+            let window = QuotaWindow(id: "invalid", label: "额度", remainingPercent: nil, remaining: amount, unit: "tokens")
+            XCTAssertEqual(window.displayValue, "未提供", "Reject invalid amount: \(amount)")
+        }
+        for amount in [0, Double.leastNonzeroMagnitude, 0.001, 12.5, Double.greatestFiniteMagnitude] {
+            let window = QuotaWindow(id: "valid", label: "额度", remainingPercent: nil, remaining: amount, unit: "tokens")
+            XCTAssertEqual(window.displayValue, amount.formatted(.number.precision(.fractionLength(0...2))) + " tokens")
+        }
+        var window = QuotaWindow(id: "priority", label: "额度", remainingPercent: 100, remaining: -1)
+        XCTAssertEqual(window.displayValue, "100%", "Valid percentage keeps priority over an invalid amount")
+        window.remainingPercent = .nan
+        window.unlimited = true
+        XCTAssertEqual(window.displayValue, "不限量")
+    }
+
+    func testDecodedInvalidCachedQuotaIsNotDisplayedAsValidPercent() throws {
+        let original = QuotaWindow(id: "cached", label: "额度", remainingPercent: 101)
+        let cached = try JSONDecoder().decode(QuotaWindow.self, from: JSONEncoder().encode(original))
+        XCTAssertEqual(cached.remainingPercent, 101, "Keep the cached source value unchanged")
+        XCTAssertEqual(cached.displayValue, "未提供")
+    }
+
     func testPacingOnlyAppliesToDefinedLongWindows() {
         var window = QuotaWindow(id: "w", label: "每周", remainingPercent: 94,
             resetsAt: now.addingTimeInterval(3600), startsAt: now.addingTimeInterval(-601200))

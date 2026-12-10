@@ -11,6 +11,56 @@ final class PersistenceStoreTests: XCTestCase {
         FileManager.default.temporaryDirectory.appendingPathComponent("TokenBarPersistence-\(UUID().uuidString)")
     }
 
+    @MainActor
+    func testMissingAccountsPreserveReadingCacheUntilMatchingAccountsAreRestored() throws {
+        let fixture = try ReadingCacheFixture()
+        defer { fixture.remove() }
+        let original = try Data(contentsOf: fixture.cacheURL)
+        let store = AppStore(directory: fixture.root, startTimers: false, defaults: fixture.defaults)
+        defer { store.stop() }
+        XCTAssertTrue(store.accounts.isEmpty)
+        XCTAssertTrue(store.readings.isEmpty, "Orphaned cache must remain hidden")
+        XCTAssertEqual(try Data(contentsOf: fixture.cacheURL), original)
+        XCTAssertTrue(store.storePersistence.persistReadings())
+        XCTAssertEqual(try Data(contentsOf: fixture.cacheURL), original, "Later saves must also preserve orphaned cache")
+        XCTAssertNil(store.persistence.writeCounts[ReadingCache.file.name])
+
+        try PersistenceStore(directory: fixture.root).save([fixture.account], name: "accounts.json")
+        let restored = AppStore(directory: fixture.root, startTimers: false, defaults: fixture.defaults)
+        defer { restored.stop() }
+        XCTAssertEqual(restored.accounts, [fixture.account])
+        XCTAssertEqual(restored.readings[fixture.account.id], fixture.reading)
+    }
+
+    @MainActor
+    func testExistingEmptyAccountsStillCleanReadingCache() throws {
+        let fixture = try ReadingCacheFixture()
+        defer { fixture.remove() }
+        try PersistenceStore(directory: fixture.root).save([AccountConfig](), name: "accounts.json")
+        let store = AppStore(directory: fixture.root, startTimers: false, defaults: fixture.defaults)
+        defer { store.stop() }
+        XCTAssertTrue(store.accounts.isEmpty)
+        XCTAssertTrue(store.readings.isEmpty)
+        guard case .loaded(let cache) = PersistenceStore(directory: fixture.root).load(ReadingCache.file) else {
+            return XCTFail("Expected readable cache")
+        }
+        XCTAssertTrue(cache.isEmpty)
+    }
+
+    @MainActor
+    func testSavingExplicitEmptyAccountsAfterMissingFileAllowsCacheCleanup() throws {
+        let fixture = try ReadingCacheFixture()
+        defer { fixture.remove() }
+        let store = AppStore(directory: fixture.root, startTimers: false, defaults: fixture.defaults)
+        defer { store.stop() }
+        try store.storePersistence.save([AccountConfig](), name: "accounts.json")
+        XCTAssertTrue(store.storePersistence.persistReadings())
+        guard case .loaded(let cache) = PersistenceStore(directory: fixture.root).load(ReadingCache.file) else {
+            return XCTFail("Expected readable cache")
+        }
+        XCTAssertTrue(cache.isEmpty)
+    }
+
     func testMissingAndLegacyFormatRoundTrip() throws {
         let directory = directory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -329,6 +379,28 @@ final class PersistenceStoreTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: "trendRange.v1"), "hour")
         preferences.removeObject(forKey: "trendRange.v1")
         XCTAssertNil(preferences.object(forKey: "trendRange.v1"))
+    }
+}
+
+private struct ReadingCacheFixture {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("TokenBarReadingCache-\(UUID().uuidString)")
+    let suite = "TokenBarReadingCacheTests.\(UUID().uuidString)"
+    let defaults: UserDefaults
+    let account = AccountConfig(provider: .snapshot, name: "Fixture", method: .snapshotFile, location: "/tmp/synthetic-quota.json")
+    let reading = AccountReading(status: .stale, checkedAt: Date(timeIntervalSince1970: 1_700_000_000),
+        lastSuccessAt: Date(timeIntervalSince1970: 1_700_000_000),
+        windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 37)])
+    var cacheURL: URL { root.appendingPathComponent(ReadingCache.file.name) }
+
+    init() throws {
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let cache = ReadingCache(sourceSignature: AccountEmail.sourceSignature(account), reading: reading)
+        try PersistenceStore(directory: root).save([account.id.uuidString: cache], to: ReadingCache.file)
+    }
+
+    func remove() {
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: root)
     }
 }
 
