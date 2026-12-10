@@ -124,8 +124,14 @@ enum CredentialStore {
         ]
         if let account { query[kSecAttrAccount as String] = account }
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data, data.count <= ProviderClient.maximumBytes else { throw ProviderError.needsAuth }
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return try validatedRead(status: status, result: result)
+    }
+
+    static func validatedRead(status: OSStatus, result: CFTypeRef?) throws -> Data {
+        guard status == errSecSuccess,
+              let data = result as? Data else { throw ProviderError.needsAuth }
+        guard data.count <= ProviderClient.maximumBytes else { throw ProviderError.invalidData }
         return data
     }
 
