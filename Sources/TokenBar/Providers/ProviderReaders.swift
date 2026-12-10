@@ -381,9 +381,13 @@ final class GrokBillingReader: @unchecked Sendable {
     private var usingLegacyBilling = false
     private var rejectedServerRequests = 0
     private var cancelled = false
-    /// Grok CLI 2.x answers `_x.ai/account/usage` in a few seconds; 1.x only
-    /// knows `_x.ai/billing`, which has taken over 20 s on a healthy login.
-    static let timeout: TimeInterval = 45
+    /// Grok CLI 2.x initializes and answers `_x.ai/account/usage` in a few
+    /// seconds; 1.x needs about 15 s just to reject that method, then a few
+    /// more for `_x.ai/billing`. The legacy request gets its own deadline so a
+    /// hung current CLI never waits for the legacy allowance.
+    static let timeout: TimeInterval = 30
+    static let legacyBillingTimeout: TimeInterval = 20
+    private var deadlineGeneration = 0
     static let usageMethod = "_x.ai/account/usage"
     static let legacyBillingMethod = "_x.ai/billing"
 
@@ -405,7 +409,7 @@ final class GrokBillingReader: @unchecked Sendable {
                     try process.run()
                     let version = ProviderClient.appVersion()
                     send(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": 1, "clientCapabilities": [:], "clientInfo": ["name": "TokenBar", "version": version]]])
-                    DispatchQueue.global().asyncAfter(deadline: .now() + Self.timeout) { [weak self] in self?.finish(.failure(ProviderError.unavailable)) }
+                    scheduleDeadline(Self.timeout)
                 } catch { finish(.failure(ProviderError.unavailable)) }
                 lock.unlock()
             }
@@ -448,6 +452,7 @@ final class GrokBillingReader: @unchecked Sendable {
                 // any other error from the current method is a real failure.
                 if (message["error"] as? [String: Any])?["code"] as? Int == -32601 {
                     usingLegacyBilling = true
+                    scheduleDeadline(Self.legacyBillingTimeout)
                     send(["jsonrpc": "2.0", "id": 3, "method": Self.legacyBillingMethod, "params": ["action": "get"]])
                     continue
                 }
@@ -455,6 +460,15 @@ final class GrokBillingReader: @unchecked Sendable {
             } else if message["id"] as? Int == 3 && usingLegacyBilling {
                 finishWithResult(message); return
             }
+        }
+    }
+    /// Replaces any earlier deadline; only the latest one can end the read.
+    private func scheduleDeadline(_ seconds: TimeInterval) {
+        lock.lock(); deadlineGeneration += 1; let generation = deadlineGeneration; lock.unlock()
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self else { return }
+            self.lock.lock(); let current = self.deadlineGeneration == generation; self.lock.unlock()
+            if current { self.finish(.failure(ProviderError.unavailable)) }
         }
     }
     private func finishWithResult(_ message: [String: Any]) {

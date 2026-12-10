@@ -304,6 +304,7 @@ enum ProviderError: Error, Equatable {
         case .needsAuth, .unauthorized: return .needsAuth
         case .awaitingClientRefresh: return .awaitingClientRefresh
         case .invalidConfiguration: return .invalidConfiguration
+        case .unsupported: return .unsupported
         default: return .unavailable
         }
     }

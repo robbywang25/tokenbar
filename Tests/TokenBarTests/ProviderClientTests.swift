@@ -140,17 +140,28 @@ final class ProviderClientTests: XCTestCase {
         XCTAssertEqual(reading.windows[0].resetsAt!.timeIntervalSince1970, reset.timeIntervalSince1970, accuracy: 0.001)
         XCTAssertEqual(reading.windows[0].resetsAt?.timeIntervalSince(reading.windows[0].startsAt!), 604_800)
 
+        XCTAssertEqual(reading.planName, "Ultra")
+
         let monthly = try ProviderClient.parseGrok(try json(["kind": "planUsage", "period": "monthly", "usedPercent": 40, "resetsAtMs": 1_799_000_000_000]), at: now)
         XCTAssertEqual(monthly.windows[0].label, "每月")
         XCTAssertEqual(monthly.windows[0].remainingPercent, 60)
-        XCTAssertNotNil(monthly.windows[0].startsAt)
+        XCTAssertNotNil(monthly.windows[0].resetsAt)
+        XCTAssertNil(monthly.windows[0].startsAt, "A monthly reset alone does not establish the cycle start.")
+
+        let legacy = try ProviderClient.parseGrok(try json(["config": ["creditUsagePercent": 17, "currentPeriod": ["type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-12-04T15:07:38.742+00:00", "end": "2026-12-11T15:07:38.742+00:00"]], "subscription_tier": "SuperGrok Heavy"]), at: now)
+        XCTAssertEqual(legacy.windows[0].id, reading.windows[0].id, "1.x and 2.x name the weekly window identically, so saved menu selections survive the CLI upgrade.")
+        XCTAssertEqual(legacy.planName, "SuperGrok Heavy")
     }
 
     func testGrokAccountUsageWithoutPersonalPlanIsNotAQuota() throws {
-        for kind in ["managedByTeam", "apiKey", "modelEndpoint"] {
+        for kind in ["managedByTeam", "apiKey", "modelEndpoint", "noBillingData"] {
             XCTAssertThrowsError(try ProviderClient.parseGrok(try json(["kind": kind]), at: now)) { XCTAssertEqual($0 as? ProviderError, .unsupported, kind) }
         }
-        XCTAssertThrowsError(try ProviderClient.parseGrok(try json(["kind": "noBillingData"]), at: now)) { XCTAssertEqual($0 as? ProviderError, .invalidData) }
+        // The refresh path turns this error into a reading that blocks the
+        // cached personal-plan value from reappearing in the menu bar.
+        let blocked = AccountReading(status: ProviderError.unsupported.readingStatus, checkedAt: now, lastSuccessAt: nil, detail: ProviderError.unsupported.message)
+        XCTAssertEqual(blocked.status, .unsupported)
+        XCTAssertTrue(MenuReadingCache.blocksFallback(blocked))
         XCTAssertThrowsError(try ProviderClient.parseGrok(try json(["kind": "planUsage", "period": "weekly", "usedPercent": 140, "resetsAtMs": 1_797_001_658_742]), at: now))
     }
 
