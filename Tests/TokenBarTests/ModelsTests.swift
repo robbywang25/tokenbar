@@ -140,6 +140,18 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(zero.displayValue, "0%")
     }
 
+    func testTinyPositivePercentRemainsVisibleAtOneDecimalPrecision() {
+        for percent in [Double.leastNonzeroMagnitude, 0.001, 0.049, 0.05, 0.099] {
+            let window = QuotaWindow(id: "tiny", label: "额度", remainingPercent: percent)
+            XCTAssertEqual(window.displayValue, "<0.1%", "Preserve positive balance: \(percent)")
+        }
+        XCTAssertEqual(QuotaWindow(id: "zero", label: "额度", remainingPercent: 0).displayValue, "0%")
+        XCTAssertEqual(QuotaWindow(id: "unknown", label: "额度", remainingPercent: nil).displayValue, "未提供")
+        XCTAssertEqual(QuotaWindow(id: "boundary", label: "额度", remainingPercent: 0.1).displayValue, "0.1%")
+        XCTAssertEqual(QuotaWindow(id: "normal", label: "额度", remainingPercent: 12.34).displayValue, "12.3%")
+        XCTAssertEqual(QuotaWindow(id: "unlimited", label: "额度", remainingPercent: 0.001, unlimited: true).displayValue, "不限量")
+    }
+
     func testPacingOnlyAppliesToDefinedLongWindows() {
         var window = QuotaWindow(id: "w", label: "每周", remainingPercent: 94,
             resetsAt: now.addingTimeInterval(3600), startsAt: now.addingTimeInterval(-601200))

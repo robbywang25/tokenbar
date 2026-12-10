@@ -162,9 +162,30 @@ final class AccountRegistry {
             try store.storePersistence.save(updated, name: "snapshot-sources.json")
             store.snapshotSources = updated
             store.revision += 1
-            for account in store.accounts.filter({ $0.snapshotSourceID == id }) { remove(account) }
+            removeSnapshotAccounts(for: id)
             if source.connection.method == .snapshotURL { CredentialStore.delete(account: id.uuidString) }
         } catch { store.setIssue(.snapshotSourcesWriteFailed, "无法保存来源变更，请检查本机存储权限。") }
+    }
+    private func removeSnapshotAccounts(for sourceID: UUID) {
+        let removed = store.accounts.filter { $0.snapshotSourceID == sourceID }
+        guard !removed.isEmpty else { return }
+        let updated = store.accounts.filter { $0.snapshotSourceID != sourceID }
+        do {
+            // Persist the entire removal before clearing any dependent state.
+            try store.storePersistence.save(updated, name: "accounts.json")
+            store.accounts = updated
+            store.revision += 1
+            for account in removed {
+                store.readingCache.removeValue(forKey: account.id)
+                store.resetCalendarHistory.removeAccount(account.id)
+            }
+            store.menuBarPresenter.rememberMenuReadings()
+            rememberAccountEmails()
+            store.menuBarPresenter.rememberMenuChoices()
+            store.storePersistence.persistReadings()
+            store.storePersistence.persistResetCalendarHistoryIfNeeded()
+            store.publishWidgetSnapshot()
+        } catch { store.setIssue(.accountsWriteFailed, "无法保存账号变更，请检查本机存储权限。") }
     }
     @discardableResult
     func reconcileSnapshotAccounts(_ catalogs: [UUID: SnapshotCatalog]) -> Bool {

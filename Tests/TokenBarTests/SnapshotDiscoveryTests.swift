@@ -216,6 +216,79 @@ final class SnapshotDiscoveryTests: XCTestCase {
     }
 
     @MainActor
+    func testDisconnectBatchSavesAccountsOnceAndCleansOnlyItsAccounts() async throws {
+        let f = try Fixture(), other = try Fixture(); defer { f.remove(); other.remove() }
+        try f.write((0..<40).map { row("slot-\($0)") })
+        try other.write([row("slot-0", email: "other@example.test")])
+        let store = f.store(); defer { store.stop() }
+        try await store.accountRegistry.connectSnapshotSource(f.connection)
+        try await store.accountRegistry.connectSnapshotSource(other.connection)
+        let retained = try XCTUnwrap(store.accounts.first { $0.snapshotSourceID == other.connection.id })
+        let removed = store.accounts.filter { $0.snapshotSourceID == f.connection.id }
+        XCTAssertEqual(removed.count, 40)
+        for metric in store.menuBarPresenter.availableMenuMetrics {
+            store.menuBarPresenter.setMenuMetric(metric, enabled: true)
+        }
+        let retainedReading = store.readingCache[retained.id]
+        let retainedHistory = store.resetCalendarHistory.accounts[retained.id]
+        XCTAssertNotNil(retainedReading)
+        XCTAssertNotNil(retainedHistory)
+        XCTAssertEqual(store.resetCalendarHistory.accounts.count, 41)
+        let writes = store.persistence.writeCounts
+        var publications = 0
+        store.onWidgetSnapshotChange = { _ in publications += 1 }
+
+        store.accountRegistry.disconnectSnapshotSource(f.connection.id)
+
+        XCTAssertEqual(store.persistence.writeCounts["accounts.json", default: 0] - writes["accounts.json", default: 0], 1)
+        XCTAssertEqual(store.persistence.writeCounts["reading-cache.json", default: 0] - writes["reading-cache.json", default: 0], 1)
+        XCTAssertEqual(store.persistence.writeCounts[ResetCalendarHistory.fileName, default: 0] - writes[ResetCalendarHistory.fileName, default: 0], 1)
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(store.accounts, [retained])
+        XCTAssertEqual(store.snapshotSources.map(\.id), [other.connection.id])
+        XCTAssertEqual(Set(store.readingCache.keys), [retained.id])
+        XCTAssertEqual(store.readingCache[retained.id], retainedReading)
+        XCTAssertEqual(Set(store.resetCalendarHistory.accounts.keys), [retained.id])
+        XCTAssertEqual(store.resetCalendarHistory.accounts[retained.id], retainedHistory)
+        XCTAssertEqual(Set(store.rememberedMenuMetrics.map(\.accountID)), [retained.id])
+        XCTAssertEqual(Set(store.menuBarPresenter.availableMenuMetrics.filter {
+            store.menuBarPresenter.menuMetricSelected($0)
+        }.map(\.accountID)), [retained.id])
+        XCTAssertEqual(store.widgetSnapshot()?.accounts.map(\.id), [retained.id])
+        let restored = f.store(); defer { restored.stop() }
+        XCTAssertEqual(restored.accounts, [retained])
+        XCTAssertEqual(Set(restored.readingCache.keys), [retained.id])
+        XCTAssertEqual(Set(restored.resetCalendarHistory.accounts.keys), [retained.id])
+        XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testDisconnectAccountSaveFailureKeepsAccountsAndCachesButStopsSource() async throws {
+        let f = try Fixture(); defer { f.remove() }
+        try f.write([row("one"), row("two")])
+        let store = f.store(); defer { store.stop() }
+        try await store.accountRegistry.connectSnapshotSource(f.connection)
+        let accounts = store.accounts, cache = store.readingCache, history = store.resetCalendarHistory
+        let writes = store.persistence.writeCounts["accounts.json", default: 0]
+        // Quarantine only the account file, leaving source persistence writable.
+        store.persistence.markUnreadable(name: "accounts.json")
+
+        store.accountRegistry.disconnectSnapshotSource(f.connection.id)
+
+        XCTAssertTrue(store.snapshotSources.isEmpty)
+        XCTAssertEqual(store.accounts, accounts)
+        XCTAssertEqual(store.readingCache, cache)
+        XCTAssertEqual(store.resetCalendarHistory, history)
+        XCTAssertEqual(store.persistence.writeCounts["accounts.json", default: 0], writes)
+        XCTAssertTrue(store.issues.contains { $0.key == .accountsWriteFailed })
+        XCTAssertFalse(store.issues.contains { $0.key == .snapshotSourcesWriteFailed })
+        let restored = f.store(); defer { restored.stop() }
+        XCTAssertTrue(restored.snapshotSources.isEmpty)
+        XCTAssertEqual(restored.accounts, accounts)
+        XCTAssertNil(restored.accountRegistry.remove(accounts[0]), "Allow manual cleanup after a fresh launch")
+    }
+
+    @MainActor
     func testOneHTTPSReadPerSourceUsesSourceCredentialForEveryChildAndSurvivesRestart() async throws {
         let f = try Fixture(); defer { f.remove(); DiscoveryURLProtocol.handler = nil }
         let data = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "collectedAt": Date().timeIntervalSince1970,
