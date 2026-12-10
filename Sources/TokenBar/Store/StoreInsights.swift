@@ -120,7 +120,7 @@ final class StoreInsights {
 extension QuotaInsightEvent {
     func message(windowLabel: String) -> String {
         switch kind {
-        case .low: return windowLabel + "剩余 " + (remaining?.formatted(.number.precision(.fractionLength(0...1))) ?? "—") + "%（低于 " + String(threshold ?? 0) + "%）"
+        case .low: return windowLabel + "剩余 " + (remaining?.formatted(.number.precision(.fractionLength(0...1))) ?? "—") + "%（低于 " + (threshold.map { String($0) } ?? "—") + "%）"
         case .reset: return windowLabel + "已确认进入新周期"
         case .expiry: return "重置卡将于 " + (deadline?.formatted(date: .abbreviated, time: .shortened) ?? "未提供") + " 到期"
         case .authentication: return "需要重新登录额度来源"

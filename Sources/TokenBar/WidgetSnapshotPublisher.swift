@@ -160,7 +160,10 @@ final class WidgetSnapshotPublisher {
         queue.async { [weak self] in
             let succeeded: Bool
             do { try write(snapshot); succeeded = true }
-            catch { succeeded = false }
+            catch {
+                Diagnostics.shared.recordWidgetWriteFailure()
+                succeeded = false
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.pendingWrites -= 1

@@ -56,14 +56,15 @@ final class NoticeCenterTests: XCTestCase {
         }
     }
 
-    func testSharedInsightFormatterPreservesLegacyBytesForAllKindsAndMissingValues() {
+    func testSharedInsightFormatterHandlesAllKindsAndMissingValues() {
         var event = QuotaInsightEvent(id: "fixture", accountID: UUID(), identity: "fixture", kind: .low, createdAt: now)
         for label in ["额度", "每周 · 模型", ""] {
             for (remaining, threshold) in [(nil, nil), (0.0, 10), (12.34, 20), (100.0, 20)] as [(Double?, Int?)] {
                 event.remaining = remaining; event.threshold = threshold
                 let value = remaining?.formatted(.number.precision(.fractionLength(0...1))) ?? "—"
-                let expected = label + "剩余 " + value + "%（低于 " + String(threshold ?? 0) + "%）"
+                let expected = label + "剩余 " + value + "%（低于 " + (threshold.map { String($0) } ?? "—") + "%）"
                 XCTAssertEqual(Array(event.message(windowLabel: label).utf8), Array(expected.utf8))
+                XCTAssertFalse(event.message(windowLabel: label).contains("低于 0%"))
             }
             event.kind = .reset
             XCTAssertEqual(Array(event.message(windowLabel: label).utf8), Array((label + "已确认进入新周期").utf8))
