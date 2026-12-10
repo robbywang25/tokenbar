@@ -66,4 +66,17 @@ final class FreshnessLevelTests: XCTestCase {
         XCTAssertEqual(FreshnessLevel.stale.formattedValue("—", observedAt: sample), "—")
         XCTAssertEqual(FreshnessLevel.stale.formattedValue("0%", observedAt: nil), "—")
     }
+
+    func testObservationFormattingRejectsUnrepresentableFiniteDateComponents() {
+        var calendar = Calendar(identifier: .chinese)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let observedAt = Date(timeIntervalSince1970: .greatestFiniteMagnitude)
+        XCTAssertTrue(observedAt.timeIntervalSince1970.isFinite)
+        let parts = calendar.dateComponents([.month, .day, .hour, .minute], from: observedAt)
+        // Foundation can return invalid sentinel values instead of nil outside the calendar's range.
+        XCTAssertTrue(parts.day == nil || parts.day! < 1 || parts.hour == nil || parts.hour! < 0 || parts.minute == nil || parts.minute! < 0)
+        XCTAssertEqual(FreshnessLevel.observationTime(observedAt, at: now, calendar: calendar), "时间未知")
+        XCTAssertEqual(FreshnessLevel.stale.observationText(observedAt: observedAt, at: now, calendar: calendar), "上次 时间未知")
+        XCTAssertNil(FreshnessLevel.fresh.observationText(observedAt: observedAt, at: now, calendar: calendar))
+    }
 }

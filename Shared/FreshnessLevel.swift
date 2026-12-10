@@ -49,12 +49,14 @@ public enum FreshnessLevel: String, Codable, Equatable, Sendable {
 
     public static func observationTime(_ observedAt: Date, at now: Date, calendar: Calendar = .current) -> String {
         let parts = calendar.dateComponents([.month, .day, .hour, .minute], from: observedAt)
-        let hour = parts.hour ?? 0
-        let minute = parts.minute ?? 0
+        guard let month = parts.month, month > 0,
+              let day = parts.day, day > 0,
+              let hour = parts.hour, (0..<24).contains(hour),
+              let minute = parts.minute, (0..<60).contains(minute) else { return "时间未知" }
         if calendar.isDate(observedAt, inSameDayAs: now) {
             return String(format: "%02d:%02d", hour, minute)
         }
-        return String(format: "%d/%d %02d:%02d", parts.month ?? 1, parts.day ?? 1, hour, minute)
+        return String(format: "%d/%d %02d:%02d", month, day, hour, minute)
     }
 
     private static func valid(_ date: Date) -> Bool { date.timeIntervalSince1970.isFinite }
