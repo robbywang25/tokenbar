@@ -335,6 +335,95 @@ final class ProviderClientTests: XCTestCase {
         XCTAssertEqual(reading.resetCardsAvailable, 0)
     }
 
+    func testSnapshotResetCardCountRespectsSharedLimitWithoutLosingQuota() throws {
+        for key in ["available", "available_count"] {
+            for count in [0, 1_000_000, 1_000_001] {
+                let data = try json(["status": "connected", "lastSuccessAt": now.timeIntervalSince1970,
+                    "windows": [["remainingPercent": 40]], "credits": ["remaining": 12.5],
+                    "resetCredits": [key: count]])
+                let reading = try ProviderClient.parseSnapshot(data, at: now)
+                XCTAssertEqual(reading.resetCardsAvailable, count <= 1_000_000 ? count : nil)
+                XCTAssertEqual(reading.windows.first?.remainingPercent, 40)
+                XCTAssertEqual(reading.credits, 12.5)
+                XCTAssertEqual(reading.status, .connected)
+            }
+        }
+    }
+
+    func testSnapshotOversizedResetCardCountAloneDoesNotProvideQuota() throws {
+        let data = try json(["status": "connected", "lastSuccessAt": now.timeIntervalSince1970,
+                             "resetCredits": ["available": 1_000_001]])
+        XCTAssertThrowsError(try ProviderClient.parseSnapshot(data, at: now)) {
+            XCTAssertEqual($0 as? ProviderError, .invalidData)
+        }
+    }
+
+    func testCodexResetCardCountRespectsSharedLimitWithoutLosingQuota() throws {
+        for key in ["available", "available_count"] {
+            for count in [0, 1_000_000, 1_000_001] {
+                let data = try json(["rate_limit": ["primary_window": ["used_percent": 60]],
+                    "credits": ["balance": "12.5"], "rate_limit_reset_credits": [key: count]])
+                let reading = try ProviderClient.parseCodex(data, at: now)
+                XCTAssertEqual(reading.resetCardsAvailable, count <= 1_000_000 ? count : nil)
+                XCTAssertEqual(reading.windows.first?.remainingPercent, 40)
+                XCTAssertEqual(reading.credits, 12.5)
+            }
+        }
+    }
+
+    func testCodexCardDetailsRespectSharedLimitWithoutReplacingValidSummary() async throws {
+        let config = try fixtureAccount()
+        defer { try? FileManager.default.removeItem(atPath: config.location) }
+        for count in [1_000_000, 1_000_001] {
+            let details = try json(["available_count": count, "credits": [["status": "available"]]])
+            let client = ProviderClient(now: { self.now }, credentialKeychain: OAuthFakeKeychain(), httpReader: { request in
+                switch request.url?.path {
+                case "/backend-api/wham/usage":
+                    return Data(#"{"rate_limit":{"primary_window":{"used_percent":60}},"credits":{"balance":"12.5"},"rate_limit_reset_credits":{"available":2}}"#.utf8)
+                case "/backend-api/wham/rate-limit-reset-credits": return details
+                default: throw ProviderError.invalidConfiguration
+                }
+            })
+            let reading = try await client.fetch(config)
+            XCTAssertEqual(reading.resetCardsAvailable, count <= 1_000_000 ? count : 2)
+            XCTAssertEqual(reading.resetCards.count, count <= 1_000_000 ? 1 : 0)
+            XCTAssertEqual(reading.windows.first?.remainingPercent, 40)
+            XCTAssertEqual(reading.credits, 12.5)
+        }
+    }
+
+    func testCreditStringsRespect64ByteLimitAndKeepShortBalances() throws {
+        for (balance, expected) in [("0", 0.0), ("120.25", 120.25),
+                                    (String(repeating: "0", count: 63) + "1", 1.0),
+                                    (String(repeating: "0", count: 64) + "1", nil)] as [(String, Double?)] {
+            for key in ["remaining", "balance"] {
+                let snapshot = try json(["status": "connected", "lastSuccessAt": now.timeIntervalSince1970,
+                    "windows": [["remainingPercent": 40]], "credits": [key: balance]])
+                let codex = try json(["rate_limit": ["primary_window": ["used_percent": 60]], "credits": [key: balance]])
+                for reading in [try ProviderClient.parseSnapshot(snapshot, at: now), try ProviderClient.parseCodex(codex, at: now)] {
+                    XCTAssertEqual(reading.credits, expected)
+                    XCTAssertEqual(reading.windows.first?.remainingPercent, 40)
+                }
+            }
+        }
+    }
+
+    func testNearResponseLimitCreditStringIsIgnoredWithoutLosingWindow() throws {
+        let balance = String(repeating: "0", count: ProviderClient.maximumBytes - 1_025) + "1"
+        let snapshot = try json(["status": "connected", "lastSuccessAt": now.timeIntervalSince1970,
+            "windows": [["remainingPercent": 40]], "credits": ["balance": balance]])
+        let codex = try json(["rate_limit": ["primary_window": ["used_percent": 60]], "credits": ["balance": balance]])
+        for data in [snapshot, codex] {
+            XCTAssertLessThan(data.count, ProviderClient.maximumBytes)
+            XCTAssertGreaterThan(data.count, ProviderClient.maximumBytes - 1_024)
+        }
+        for reading in [try ProviderClient.parseSnapshot(snapshot, at: now), try ProviderClient.parseCodex(codex, at: now)] {
+            XCTAssertNil(reading.credits)
+            XCTAssertEqual(reading.windows.first?.remainingPercent, 40)
+            XCTAssertEqual(reading.status, .connected)
+        }
+    }
+
     func testURLsRejectCredentialsInQueryUserinfoAndFragments() throws {
         for location in ["http://example.test/quota", "file:///tmp/quota.json", "https://user:password@example.test/", "https://example.test/?token=private", "https://example.test/#secret"] {
             XCTAssertThrowsError(try ProviderClient.validatedURL(location)) { XCTAssertEqual($0 as? ProviderError, .invalidConfiguration) }

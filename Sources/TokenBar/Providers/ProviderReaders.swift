@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 import CoreFoundation
 import Darwin
+import TokenBarWidgetShared
 
 extension ProviderClient {
     static func validatedURL(_ location: String) throws -> URL {
@@ -68,6 +69,10 @@ extension ProviderClient {
     static func nonnegativeInteger(_ value: Any?) -> Int? {
         guard let value = number(value), value >= 0, value < Double(Int.max), value.rounded() == value else { return nil }
         return Int(value)
+    }
+    static func resetCardCount(_ value: Any?) -> Int? {
+        guard let count = nonnegativeInteger(value), count <= TokenBarWidgetConstants.maximumResetCards else { return nil }
+        return count
     }
     static func secret(_ value: Any?) -> String? {
         guard let value = value as? String, !value.isEmpty, value.utf8.count <= 128 * 1_024,
@@ -140,11 +145,15 @@ extension ProviderClient {
         guard let value = raw as? [String: Any] else { return }
         if boolean(value["unlimited"]) == true { reading.unlimitedCredits = true; return }
         let rawAmount = value["remaining"] ?? value["balance"]
-        let amount = number(rawAmount) ?? (rawAmount as? String).flatMap { $0.range(of: "^\\d+(?:\\.\\d+)?$", options: .regularExpression) == nil ? nil : Double($0) }
+        let amount = number(rawAmount) ?? (rawAmount as? String).flatMap {
+            guard $0.utf8.prefix(65).count <= 64,
+                  $0.range(of: "^\\d+(?:\\.\\d+)?$", options: .regularExpression) != nil else { return nil }
+            return Double($0)
+        }
         if let amount, amount.isFinite, amount >= 0, amount <= 9_007_199_254_740_991 { reading.credits = amount }
     }
     static func applyResetCards(_ raw: Any?, to reading: inout AccountReading) {
-        guard let value = raw as? [String: Any], let count = nonnegativeInteger(value["available"] ?? value["available_count"]) else { return }
+        guard let value = raw as? [String: Any], let count = resetCardCount(value["available"] ?? value["available_count"]) else { return }
         reading.resetCardsAvailable = count
         if let values = value["cards"] as? [[String: Any]] { reading.resetCards = cards(values) }
     }
