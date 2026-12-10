@@ -156,19 +156,26 @@ actor OAuthCredentialCoordinator {
         SHA256.hash(data: Data(location.identityLocation.utf8)).hexString + ":" + kind.rawValue
     }
 
-    func removeRecovery(kind: ProviderKind, location: CredentialLocation, keychain: any CredentialKeychain) async {
-        guard [.claude, .codex].contains(kind) else { return }
+    @discardableResult
+    func removeRecovery(kind: ProviderKind, location: CredentialLocation, keychain: any CredentialKeychain) async -> Bool {
+        guard [.claude, .codex].contains(kind) else { return false }
         let key = Self.recoveryAccount(kind: kind, location: location)
         let writeKey = location.identityLocation
         let predecessor = locationWrites[writeKey]?.1
         let id = UUID()
         let cleanup = Task {
             await predecessor?.value
-            try? self.clear(key, keychain: keychain)
+            do {
+                try self.clear(key, keychain: keychain)
+                return true
+            } catch {
+                return false
+            }
         }
-        locationWrites[writeKey] = (id, cleanup)
-        await cleanup.value
+        locationWrites[writeKey] = (id, Task { _ = await cleanup.value })
+        let removed = await cleanup.value
         if locationWrites[writeKey]?.0 == id { locationWrites[writeKey] = nil }
+        return removed
     }
 
     func credential(kind: ProviderKind, location: CredentialLocation, forceRefresh: Bool = false,

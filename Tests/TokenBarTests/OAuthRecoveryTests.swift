@@ -6,6 +6,100 @@ final class OAuthRecoveryTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_791_504_000)
     private var rotated: Data { get throws { try oauthData(["access_token": "synthetic-new-access", "refresh_token": "synthetic-new-refresh", "expires_in": 3_600]) } }
 
+    @MainActor
+    func testAccountRemovalReportsRecoveryDeletionFailureAndClearsIssueAfterSuccess() async throws {
+        let fixture = try OAuthFileFixture(claude())
+        let keychain = OAuthFakeKeychain()
+        let location = CredentialLocation.file(fixture.url.path)
+        let key = OAuthCredentialCoordinator.recoveryAccount(kind: .claude, location: location)
+        let record = Data("synthetic-credential-snapshot".utf8)
+        try keychain.saveRecovery(record, account: key)
+        keychain.rejectsRecoveryDeletes = true
+        let suite = "TokenBarTests.OAuthRemoval." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(directory: fixture.directory.appendingPathComponent("state"),
+            client: ProviderClient(credentialKeychain: keychain), startTimers: false, defaults: defaults)
+        defer { store.stop() }
+        let account = AccountConfig(provider: .claude, name: "Synthetic", method: .localFile, location: fixture.url.path)
+        let other = AccountConfig(provider: .claude, name: "Other", method: .localFile, location: fixture.url.path + ".other")
+        store.accounts = [account, other]
+        store.setIssue(.localConnectionFailed, "Unrelated issue")
+
+        XCTAssertNil(store.accountRegistry.remove(account))
+        await store.accountRegistry.recoveryCleanupTask?.value
+        XCTAssertEqual(store.accounts.map(\.id), [other.id])
+        XCTAssertEqual(keychain.savedRecovery[key], record)
+        XCTAssertTrue(store.issues.contains { $0.key.rawValue == "oauthRecoveryCleanupFailed" },
+            "A removed account's credential snapshot must not be left behind silently")
+
+        keychain.rejectsRecoveryDeletes = false
+        XCTAssertNil(store.accountRegistry.remove(other))
+        await store.accountRegistry.recoveryCleanupTask?.value
+        XCTAssertTrue(store.issues.contains { $0.key == .oauthRecoveryCleanupFailed },
+            "An unrelated successful cleanup must not hide a remaining failure")
+        XCTAssertNil(store.accountRegistry.remove(account))
+        await store.accountRegistry.recoveryCleanupTask?.value
+        XCTAssertTrue(keychain.savedRecovery.isEmpty)
+        XCTAssertFalse(store.issues.contains { $0.key.rawValue == "oauthRecoveryCleanupFailed" })
+        XCTAssertTrue(store.issues.contains { $0.key == .localConnectionFailed })
+    }
+
+    @MainActor
+    func testRecoveryCleanupCompletionDoesNotChangeIssuesAfterProfileSwitch() async throws {
+        for fails in [true, false] {
+            let fixture = try OAuthFileFixture(claude())
+            let started = expectation(description: "Cleanup reached Keychain")
+            let keychain = OAuthCleanupGate(started: started)
+            keychain.base.rejectsRecoveryDeletes = fails
+            defer { keychain.release.signal() }
+            let suite = "TokenBarTests.OAuthRemovalProfile." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let store = AppStore(directory: fixture.directory.appendingPathComponent("first"),
+                client: ProviderClient(credentialKeychain: keychain), startTimers: false, defaults: defaults)
+            defer { store.stop() }
+            let account = AccountConfig(provider: .claude, name: "Synthetic", method: .localFile, location: fixture.url.path)
+            store.accounts = [account]
+            XCTAssertNil(store.accountRegistry.remove(account))
+            let cleanup = store.accountRegistry.recoveryCleanupTask
+            await fulfillment(of: [started], timeout: 5)
+            store.reloadProfile(StoreProfile(directory: fixture.directory.appendingPathComponent("second"), defaults: defaults))
+            store.setIssue(.oauthRecoveryCleanupFailed, "New profile issue")
+            let issues = store.issues
+            keychain.release.signal()
+            await cleanup?.value
+            XCTAssertEqual(store.issues, issues, "Old profile cleanup must neither set nor clear the new profile's issue")
+        }
+    }
+
+    func testExplicitRemovalKeepsInMemoryGrantWhenKeychainDeletionFails() async throws {
+        let fixture = try OAuthFileFixture(claude())
+        let keychain = OAuthFakeKeychain()
+        let coordinator = OAuthCredentialCoordinator()
+        let location = CredentialLocation.file(fixture.url.path)
+        let response = try rotated
+        _ = try await coordinator.credential(kind: .claude, location: location, now: now,
+            read: { Data() }, keychain: keychain) { _ in
+                try self.permissions(0o500, fixture.directory)
+                return response
+            }
+        defer { try? permissions(0o700, fixture.directory) }
+        let saved = keychain.savedRecovery
+        keychain.rejectsRecoveryDeletes = true
+        await coordinator.removeRecovery(kind: .claude, location: location, keychain: keychain)
+        XCTAssertEqual(keychain.savedRecovery, saved)
+        // Remove the fake disk journal independently: only the coordinator's memory can supply this grant.
+        keychain.rejectsRecoveryDeletes = false
+        for key in saved.keys { try keychain.deleteRecovery(account: key) }
+        let value = try await coordinator.credential(kind: .claude, location: location, now: now,
+            read: { Data() }, keychain: keychain) { _ in
+                XCTFail("Failed cleanup must retain the pending grant without another exchange")
+                throw ProviderError.unavailable
+            }
+        XCTAssertEqual(access(value), "synthetic-new-access")
+    }
+
     func testUnexpiredTokensLeaveOfficialClientFirstChanceUntilActualExpiration() async throws {
         for kind in [ProviderKind.claude, .codex] {
             let auth = kind == .claude ? claude(expiresIn: 1) : ["tokens": ["access_token": try jwt(expiresIn: 1), "refresh_token": "synthetic-old-refresh"]]
@@ -452,6 +546,25 @@ final class OAuthRecoveryTests: XCTestCase {
     }
 }
 
+
+private final class OAuthCleanupGate: CredentialKeychain, @unchecked Sendable {
+    let base = OAuthFakeKeychain()
+    let release = DispatchSemaphore(value: 0)
+    let started: XCTestExpectation
+    init(started: XCTestExpectation) { self.started = started }
+    func read(service: String, account: String?) throws -> Data { try base.read(service: service, account: account) }
+    func update(_ data: Data, replacing original: Data, service: String, account: String?) throws {
+        try base.update(data, replacing: original, service: service, account: account)
+    }
+    func readRecovery(account: String) throws -> Data? { try base.readRecovery(account: account) }
+    func saveRecovery(_ data: Data, account: String) throws { try base.saveRecovery(data, account: account) }
+    func recoveryRecords() throws -> [String: Data] { try base.recoveryRecords() }
+    func deleteRecovery(account: String) throws {
+        started.fulfill()
+        guard release.wait(timeout: .now() + 5) == .success else { throw ProviderError.unavailable }
+        try base.deleteRecovery(account: account)
+    }
+}
 
 private final class OAuthOriginalThenCurrent: @unchecked Sendable {
     private let lock = NSLock()

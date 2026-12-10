@@ -5,6 +5,8 @@ import TokenBarWidgetShared
 @MainActor
 final class AccountRegistry {
     unowned let store: AppStore
+    private(set) var recoveryCleanupTask: Task<Void, Never>?
+    private var failedRecoveryCleanups: [String: Int] = [:]
     init(store: AppStore) { self.store = store }
 
     var enabledAccounts: [AccountConfig] { store.orderedAccounts.filter(\.enabled) }
@@ -286,7 +288,19 @@ final class AccountRegistry {
                     }
                     if !stillShared {
                         let keychain = store.client.credentialKeychain
-                        Task { await OAuthCredentialCoordinator.shared.removeRecovery(kind: config.provider, location: location, keychain: keychain) }
+                        let generation = store.profileGeneration
+                        recoveryCleanupTask = Task { [weak self, weak store] in
+                            let removed = await OAuthCredentialCoordinator.shared.removeRecovery(kind: config.provider, location: location, keychain: keychain)
+                            guard let self, let store, store.profileGeneration == generation, !store.isStopped else { return }
+                            self.failedRecoveryCleanups = self.failedRecoveryCleanups.filter { $0.value == generation }
+                            if removed { self.failedRecoveryCleanups[recoveryKey] = nil }
+                            else { self.failedRecoveryCleanups[recoveryKey] = generation }
+                            if self.failedRecoveryCleanups.isEmpty {
+                                store.clearIssue(.oauthRecoveryCleanupFailed)
+                            } else {
+                                store.setIssue(.oauthRecoveryCleanupFailed, "账号已移除，但钥匙串里的登录恢复记录未能清理。")
+                            }
+                        }
                     }
                 }
                 store.resetCalendarHistory.removeAccount(config.id)

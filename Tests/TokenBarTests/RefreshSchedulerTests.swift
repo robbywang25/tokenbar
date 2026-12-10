@@ -4,6 +4,17 @@ import XCTest
 @testable import TokenBar
 
 final class RefreshSchedulerTests: XCTestCase {
+    func testResultLookupTraversesInputOnceAcrossLargeBatchAndKeepsFirstMatch() {
+        let counter = LookupVisitCounter()
+        let rows = (0..<1_000).map { (id: $0, value: "first-\($0)") } + [(id: 999, value: "duplicate")]
+        let lookup = RefreshResultLookup(CountedLookupSequence(values: rows, counter: counter), key: { $0.id })
+        for id in (0..<1_000).reversed() {
+            XCTAssertEqual(lookup[id]?.value, "first-\(id)")
+        }
+        XCTAssertNil(lookup[1_000])
+        XCTAssertEqual(counter.visits, rows.count, "Result lookups must not scan the input for every account")
+    }
+
     func testExponentialDelayCapsAndSuccessStartsTheSequenceAgain() {
         var backoff = RefreshBackoff()
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -521,6 +532,77 @@ final class RefreshSchedulerTests: XCTestCase {
     }
 
     @MainActor
+    func testLargeCatalogApplicationKeepsSourceSlotsBackoffDisabledAndIdentityBehavior() async throws {
+        let ids = (0..<500).map { "slot-\($0)" }
+        let fixture = try SourceFixture(ids: ids)
+        defer { fixture.remove() }
+        var otherConnection = fixture.source.connection
+        otherConnection.id = UUID()
+        otherConnection.location = "https://synthetic.invalid/other"
+        let otherSource = SnapshotSource(connection: otherConnection, discoversAccounts: false)
+        let otherAccounts = ids.map { id in
+            var account = otherConnection
+            account.id = UUID(); account.sourceAccountID = id; account.snapshotSourceID = otherSource.id
+            return account
+        }
+        func extras(_ index: Int, source: Int) -> [String: Any] {
+            var result: [String: Any] = ["displayOrder": ["version": 1, "providerKey": "openai", "providerWeight": 100,
+                "accountWeight": source * 1_000 + index]]
+            if index >= 496 && index != 498 {
+                result["identity"] = ["provider": "fixture", "accountID": "shared-\(index)"]
+            }
+            return result
+        }
+        let firstRows = (0..<500).filter { $0 != 498 }.map {
+            row(ids[$0], percent: Double($0 % 40), extras: extras($0, source: 0))
+        }
+        let otherRows = (0..<500).map {
+            row(ids[$0], percent: Double(50 + $0 % 40), extras: extras($0, source: 1))
+        }
+        let probe = FetchProbe(responses: ["/source": [.success(try fixture.document(firstRows))],
+            "/other": [.success(try fixture.document(otherRows))]])
+        let store = fixture.store(probe)
+        defer { store.stop() }
+        store.snapshotSources.append(otherSource)
+        store.accounts += otherAccounts
+        store.accounts[497].enabled = false
+        let held = store.accounts[496], disabled = store.accounts[497], missing = store.accounts[498]
+        for account in [held, disabled] {
+            var previous = AccountReading(status: .connected, checkedAt: Date(), lastSuccessAt: Date(),
+                windows: [QuotaWindow(id: "week", label: "每周", remainingPercent: 91)])
+            previous.identityKey = AccountIdentity.verifiedKey(provider: "fixture", accountID: "shared-\(account.sourceAccountID.suffix(3))")
+            store.setReading(previous, for: account)
+        }
+        let heldKey = store.refreshScheduler.refreshSourceKey(held)
+        store.refreshScheduler.backoff.record(heldKey, status: .unavailable, at: Date())
+        await store.refreshScheduler.refresh(bypassBackoff: false)
+        XCTAssertEqual(store.accounts.count, 1_000)
+        for index in 0..<496 {
+            XCTAssertEqual(store.readings[fixture.accounts[index].id]?.windows.first?.remainingPercent, Double(index % 40))
+            XCTAssertEqual(store.readings[otherAccounts[index].id]?.windows.first?.remainingPercent, Double(50 + index % 40))
+            XCTAssertEqual(store.accounts[500 + index].displayOrder?.accountWeight, 1_000 + index)
+        }
+        XCTAssertEqual(store.readings[held.id]?.windows.first?.remainingPercent, 91)
+        XCTAssertEqual(store.readings[disabled.id]?.windows.first?.remainingPercent, 91)
+        XCTAssertEqual(store.readings[otherAccounts[496].id]?.reason, "duplicate", "Skipped enabled identities still reserve their identity")
+        XCTAssertEqual(store.readings[otherAccounts[497].id]?.status, .connected, "Disabled identities do not reserve their identity")
+        XCTAssertEqual(store.readings[fixture.accounts[499].id]?.status, .connected)
+        XCTAssertEqual(store.readings[otherAccounts[499].id]?.reason, "duplicate", "The first refreshed account keeps a duplicated identity")
+        XCTAssertEqual(store.readings[missing.id]?.status, .unavailable)
+        XCTAssertEqual(store.readings[otherAccounts[498].id]?.status, .connected, "A same-named slot in another source cannot fill the missing row")
+        let missingKey = store.refreshScheduler.refreshSourceKey(missing)
+        XCTAssertEqual(store.refreshScheduler.backoff.entries[missingKey]?.failures, 1)
+        XCTAssertNil(store.refreshScheduler.backoff.entries[store.refreshScheduler.refreshSourceKey(fixture.source)])
+        let missingCheckedAt = store.readings[missing.id]?.checkedAt
+        await store.refreshScheduler.refresh(bypassBackoff: false)
+        XCTAssertEqual(store.readings[missing.id]?.checkedAt, missingCheckedAt)
+        XCTAssertEqual(store.refreshScheduler.backoff.entries[missingKey]?.failures, 1)
+        let counts = await probe.counts()
+        XCTAssertEqual(counts["/source"], 2)
+        XCTAssertEqual(counts["/other"], 2)
+    }
+
+    @MainActor
     func testSharedTransportFailureOnlyRecordsSourceBackoff() async throws {
         let fixture = try SourceFixture(ids: ["first", "second"])
         defer { fixture.remove() }
@@ -873,4 +955,22 @@ private actor FetchProbe {
     }
     func release() { pending?.resume(); pending = nil }
     func counts() -> [String: Int] { requests }
+}
+
+private final class LookupVisitCounter {
+    var visits = 0
+}
+
+private struct CountedLookupSequence<Value>: Sequence {
+    let values: [Value]
+    let counter: LookupVisitCounter
+
+    func makeIterator() -> AnyIterator<Value> {
+        var iterator = values.makeIterator()
+        return AnyIterator {
+            guard let value = iterator.next() else { return nil }
+            counter.visits += 1
+            return value
+        }
+    }
 }
