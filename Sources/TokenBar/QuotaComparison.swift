@@ -164,9 +164,9 @@ enum QuotaRecapCSV {
 
     private static func decimal(_ value: Double?) -> String {
         guard let value, value.isFinite else { return "" }
-        let text = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value)
-        return text.replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "\\.$", with: "", options: .regularExpression)
+        // Double's locale-independent representation round-trips even subnormal values.
+        let text = String(value)
+        return text.hasSuffix(".0") ? String(text.dropLast(2)) : text
     }
 }
 
