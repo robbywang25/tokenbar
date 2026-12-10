@@ -3,6 +3,32 @@ import XCTest
 @testable import TokenBar
 
 final class StandaloneWindowPolicyTests: XCTestCase {
+    func testSmallScreensClampBothRequestedAndMinimumWindowSizes() {
+        let screens = [CGSize(width: 360, height: 480), CGSize(width: 400, height: 900), CGSize(width: 1440, height: 480)]
+        for screen in screens {
+            for section in [DashboardSection.accounts, .calendar, .analysis] {
+                let sizing = StandaloneWindowPolicy.sizing(section: section, available: screen)
+                XCTAssertEqual(sizing.minimumFrameSize.width, min(440, screen.width - 40))
+                XCTAssertEqual(sizing.minimumFrameSize.height, min(500, screen.height - 60))
+                XCTAssertLessThanOrEqual(sizing.minimumFrameSize.width, sizing.contentSize.width)
+                XCTAssertLessThanOrEqual(sizing.minimumFrameSize.height, sizing.contentSize.height)
+                XCTAssertLessThanOrEqual(sizing.contentSize.width, screen.width - 40)
+                XCTAssertLessThanOrEqual(sizing.contentSize.height, screen.height - 60)
+            }
+        }
+    }
+
+    func testRegularScreensKeepSectionTargetsAndOriginalMinimum() {
+        for section in [DashboardSection.accounts, .calendar, .analysis] {
+            let sizing = StandaloneWindowPolicy.sizing(section: section, available: CGSize(width: 1440, height: 900))
+            XCTAssertEqual(sizing.contentSize, section == .accounts ? CGSize(width: 520, height: 720) : CGSize(width: 1020, height: 820))
+            XCTAssertEqual(sizing.minimumFrameSize, CGSize(width: 440, height: 500))
+            let laptop = StandaloneWindowPolicy.sizing(section: section, available: CGSize(width: 1024, height: 768))
+            XCTAssertEqual(laptop.contentSize, CGSize(width: section == .accounts ? 520 : 984, height: 708))
+            XCTAssertEqual(laptop.minimumFrameSize, CGSize(width: 440, height: 500))
+        }
+    }
+
     @MainActor
     func testOcclusionAndDeminiaturizeUseEffectiveVisibilityForPolling() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
