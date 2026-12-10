@@ -54,7 +54,7 @@ struct LocalPersistenceFileOperations: PersistenceFileOperations {
         while fullSynchronize(descriptor) != 0 {
             switch errno {
             case EINTR: continue
-            case ENOTSUP, EINVAL, ENOTTY:
+            case ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL, ENOTTY:
                 // Some filesystems/descriptors do not support the stronger flush.
                 try synchronizeWithFsync(descriptor)
                 return
