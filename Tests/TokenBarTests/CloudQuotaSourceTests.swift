@@ -3,6 +3,73 @@ import XCTest
 @testable import TokenBar
 
 final class CloudQuotaSourceTests: XCTestCase {
+    func testCatalogLookupCoversFirstMiddleLastAndMissingIDs() async throws {
+        let catalog = lookupCatalog((0..<1_000).map { ("account-\($0)", Double($0 % 101)) })
+        let source = CloudQuotaSource.profileSources(directory: URL(fileURLWithPath: "/unused-cloud-fixture"))[0].source
+        let cloud = CloudQuotaSource(source: source, catalog: catalog)
+        for index in [0, 500, 999] {
+            let reading = try await cloud.fetch(lookupAccount("account-\(index)"), range: .day)
+            XCTAssertEqual(reading.windows.first?.remainingPercent, Double(index % 101))
+        }
+        await assertLookupUnavailable(cloud, id: "missing")
+        XCTAssertEqual(try cloud.fetchCatalog().entries.count, 1_000)
+    }
+
+    func testCatalogIndexTracksInitializationReplacementMutationAndClearing() async throws {
+        let source = CloudQuotaSource.profileSources(directory: URL(fileURLWithPath: "/unused-cloud-fixture"))[0].source
+        var cloud = CloudQuotaSource(source: source)
+        XCTAssertTrue(cloud.entriesByID.isEmpty)
+        await assertLookupUnavailable(cloud, id: "kept")
+        cloud.catalog = lookupCatalog([("removed", 10), ("kept", 20), ("kept", 99)])
+        XCTAssertEqual(Set(cloud.entriesByID.keys), ["removed", "kept"])
+        XCTAssertEqual(cloud.entriesByID["kept"]?.reading.windows.first?.remainingPercent, 20)
+        let initialized = CloudQuotaSource(source: source, catalog: cloud.catalog)
+        XCTAssertEqual(initialized.entriesByID["kept"]?.reading.windows.first?.remainingPercent, 20)
+        let duplicate = try await initialized.fetch(lookupAccount("kept"), range: .day)
+        XCTAssertEqual(duplicate.windows.first?.remainingPercent, 20)
+        cloud.catalog = lookupCatalog([("kept", 30), ("added", 40)])
+        XCTAssertEqual(Set(cloud.entriesByID.keys), ["kept", "added"])
+        let updated = try await cloud.fetch(lookupAccount("kept"), range: .day)
+        XCTAssertEqual(updated.windows.first?.remainingPercent, 30)
+        let added = try await cloud.fetch(lookupAccount("added"), range: .day)
+        XCTAssertEqual(added.windows.first?.remainingPercent, 40)
+        await assertLookupUnavailable(cloud, id: "removed")
+        cloud.catalog?.entries[0].reading.windows[0].remainingPercent = 50
+        XCTAssertEqual(cloud.entriesByID["kept"]?.reading.windows.first?.remainingPercent, 50)
+        cloud.catalog = nil
+        XCTAssertTrue(cloud.entriesByID.isEmpty)
+        await assertLookupUnavailable(cloud, id: "kept")
+        cloud.catalog = lookupCatalog([])
+        XCTAssertTrue(cloud.entriesByID.isEmpty)
+        XCTAssertTrue(try cloud.fetchCatalog().entries.isEmpty)
+        await assertLookupUnavailable(cloud, id: "added")
+    }
+
+    private func lookupCatalog(_ accounts: [(String, Double)]) -> SnapshotCatalog {
+        SnapshotCatalog(entries: accounts.map { id, percent in
+            SnapshotCatalog.Entry(id: id, serviceLabel: "Codex", reading: AccountReading(
+                status: .connected, checkedAt: Date(timeIntervalSince1970: 1_792_065_600),
+                windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: percent)]))
+        })
+    }
+
+    private func lookupAccount(_ id: String) -> AccountConfig {
+        AccountConfig(provider: .snapshot, name: "Fixture", method: .snapshotFile,
+                      location: "/unused-cloud-fixture", sourceAccountID: id)
+    }
+
+    private func assertLookupUnavailable(_ cloud: CloudQuotaSource, id: String,
+                                         file: StaticString = #filePath, line: UInt = #line) async {
+        do {
+            _ = try await cloud.fetch(lookupAccount(id), range: .day)
+            XCTFail("Missing entries must be unavailable", file: file, line: line)
+        } catch {
+            guard case ProviderError.unavailable = error else {
+                return XCTFail("Unexpected error: \(error)", file: file, line: line)
+            }
+        }
+    }
+
     @MainActor
     func testLegacyRelaysImportOnceWithoutChangingSourceAccountMenuOrHistoryIdentity() async throws {
         let f = try CloudQuotaFixture(); defer { f.remove() }

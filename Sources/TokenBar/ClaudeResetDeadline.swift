@@ -10,8 +10,9 @@ struct ClaudeResetDeadline: Identifiable, Equatable {
         let basePrefix = ProviderCatalog.splitNumberedLabel(account.menuAgentPrefix).base
         guard ["Claude", "Anthropic"].contains(basePrefix) else { return [] }
         func reset(ids: [String], labels: [String]) -> Date? {
-            let window = reading.visibleWindows.first {
-                ids.contains($0.id.lowercased()) || labels.contains($0.label.filter { !$0.isWhitespace })
+            let windows = reading.visibleWindows
+            let window = windows.first { ids.contains($0.id.lowercased()) } ?? windows.first {
+                labels.contains($0.label.filter { !$0.isWhitespace })
             }
             guard let date = window?.resetsAt, ResetCalendarInstant.isValid(date) else { return nil }
             return date
