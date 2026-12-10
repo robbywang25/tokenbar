@@ -266,4 +266,176 @@ final class ResetCalendarTests: XCTestCase {
         let coding = ResetCalendarModel(accounts: accounts, readings: readings, now: now, codingOnly: true, identity: { $0.name })
         XCTAssertEqual(Set(coding.events.map(\.accountName)), ["codex-1", "antigravity-2"])
     }
+
+    func testCalendarFiltersCombineForCurrentAndRememberedEventsWithoutGuessingUnknownCycles() {
+        let first = account()
+        let future = now.addingTimeInterval(18_000)
+        let value = reading([
+            QuotaWindow(id: "five_hour", label: "当前周期", remainingPercent: 42, resetsAt: future),
+            QuotaWindow(id: "declared", label: "额度", remainingPercent: 42, resetsAt: future, startsAt: now),
+            QuotaWindow(id: "weekly", label: "每周", remainingPercent: 42, resetsAt: future),
+            QuotaWindow(id: "primary", label: "未分类窗口", remainingPercent: 42, resetsAt: future),
+            QuotaWindow(id: "past-five", label: "5 小时重置", remainingPercent: 42, resetsAt: now),
+            QuotaWindow(id: "past-week", label: "每周", remainingPercent: 42, resetsAt: now)
+        ], status: .stale)
+        var history = ResetCalendarHistory()
+        history.accounts[first.id] = .init(sourceSignature: AccountEmail.sourceSignature(first), archived: [
+            QuotaResetRecord(id: "old-five", label: "5-hour window", group: "default", resetsAt: now.addingTimeInterval(-60)),
+            QuotaResetRecord(id: "old-unknown", label: "自定义周期", group: "default", resetsAt: now.addingTimeInterval(-60))
+        ])
+        let expectations: [(Bool, Bool, Set<String>)] = [
+            (true, false, ["five_hour", "declared", "weekly", "primary", "past-five", "past-week", "old-five", "old-unknown"]),
+            (false, false, ["weekly", "primary", "past-week", "old-unknown"]),
+            (true, true, ["five_hour", "declared", "weekly", "primary"]),
+            (false, true, ["weekly", "primary"])
+        ]
+        for (showFiveHour, hideExpired, expected) in expectations {
+            let result = ResetCalendarModel(accounts: [first], readings: [first.id: value], history: history,
+                now: now, showFiveHour: showFiveHour, hideExpired: hideExpired, identity: { $0.name })
+            XCTAssertEqual(Set(result.events.map(\.id.windowID)), expected)
+            XCTAssertEqual(result.summary(in: result.events), "本月 \(expected.count) 项重置")
+            for zone in ["UTC", "Asia/Singapore", "America/Los_Angeles"] {
+                let cal = calendar(zone)
+                XCTAssertEqual(result.events(inMonth: now, calendar: cal).count, expected.count)
+                let days = Set(result.events.map { cal.startOfDay(for: $0.resetsAt) })
+                XCTAssertEqual(days.flatMap { result.events(on: $0, calendar: cal) }.count, expected.count)
+            }
+        }
+    }
+
+    func testFiveHourClassificationUsesDeclaredCyclesOrExplicitLabelsOnly() {
+        for id in ["five_hour", "five-hour", "5h"] {
+            XCTAssertTrue(ResetCalendarFilter.isFiveHour(id: id, label: "当前周期"))
+        }
+        for label in ["5 小时", "5小时额度", "5-hour window", "5 hours", "Claude/GPT 5 小时", "默认额度 5h 重置"] {
+            XCTAssertTrue(ResetCalendarFilter.isFiveHour(id: "custom", label: label), label)
+        }
+        for label in ["15 小时", "25 小时", "5 小时以外", "每周", "预计 5 小时后重置", "模型 5h test"] {
+            XCTAssertFalse(ResetCalendarFilter.isFiveHour(id: "primary", label: label), label)
+        }
+        XCTAssertFalse(ResetCalendarFilter.isFiveHour(id: "session", label: "当前周期"))
+        XCTAssertTrue(ResetCalendarFilter.isFiveHour(id: "custom", label: "周期", startsAt: now, resetsAt: now.addingTimeInterval(18_000)))
+        XCTAssertFalse(ResetCalendarFilter.isFiveHour(id: "five_hour", label: "5 小时", startsAt: now, resetsAt: now.addingTimeInterval(604_800)),
+                       "A declared longer cycle takes precedence over a legacy name.")
+    }
+
+    func testExpiredFilterUsesInstantBoundaryAndKeepsMissingDatesHonest() {
+        let first = account()
+        let result = ResetCalendarModel(accounts: [first], readings: [first.id: reading([
+            window("past", reset: now.addingTimeInterval(-1)), window("boundary", reset: now),
+            window("future", reset: now.addingTimeInterval(1)), window("unknown", reset: nil)
+        ])], now: now, showFiveHour: false, hideExpired: true, identity: { $0.name })
+        XCTAssertEqual(result.events.map(\.id.windowID), ["future"])
+        XCTAssertEqual(result.missingWindows, 1)
+        XCTAssertEqual(result.summary(in: []), "本月暂无未过期重置")
+    }
+
+    func testDurationOnlyFiveHourHistoryRetainsItsClassificationAfterRolloverAndRestore() throws {
+        let first = account()
+        let reset = now.addingTimeInterval(3_600)
+        let value = reading([QuotaWindow(id: "custom", label: "自定义周期", remainingPercent: 42,
+            resetsAt: reset, startsAt: reset.addingTimeInterval(-18_000))])
+        var history = ResetCalendarHistory()
+        history.incorporate(account: first, previous: nil, next: value, at: now)
+        let after = reset.addingTimeInterval(1)
+        var next = AccountReading(status: .connected, checkedAt: after, lastSuccessAt: after,
+            windows: [QuotaWindow(id: "custom", label: "自定义周期", remainingPercent: 100,
+                resetsAt: reset.addingTimeInterval(18_000), startsAt: reset)])
+        // Source history from older producers can omit the start of the same observed cycle.
+        next.resetHistory = [QuotaResetRecord(id: "custom", label: "自定义周期", group: "default", resetsAt: reset)]
+        history.incorporate(account: first, previous: value, next: next, at: after)
+        let restored = try JSONDecoder().decode(ResetCalendarHistory.self, from: JSONEncoder().encode(history))
+        let all = ResetCalendarModel(accounts: [first], readings: [:], history: restored, now: after, identity: { $0.name })
+        XCTAssertEqual(all.events.count, 2)
+        XCTAssertTrue(all.events.allSatisfy(\.fiveHour))
+        let filtered = ResetCalendarModel(accounts: [first], readings: [:], history: restored, now: after,
+            showFiveHour: false, identity: { $0.name })
+        XCTAssertTrue(filtered.events.isEmpty)
+    }
+
+    func testSyncedHistoryKeepsKnownCycleStartUnlessIncomingRecordDeclaresAnotherStart() {
+        let first = account(), reset = now.addingTimeInterval(-60)
+        let start = reset.addingTimeInterval(-18_000)
+        let original = QuotaResetRecord(id: "custom", label: "自定义周期", group: "default", resetsAt: reset, startsAt: start)
+        var history = ResetCalendarHistory()
+        history.mergeSynced([original], account: first, reading: nil, at: now)
+        var incoming = QuotaResetRecord(id: "custom", label: "来源新标签", group: "default", resetsAt: reset)
+        history.mergeSynced([incoming], account: first, reading: nil, at: now)
+        let preserved = history.records(for: first, reading: nil)
+        XCTAssertEqual(preserved.count, 1)
+        XCTAssertEqual(preserved.first?.startsAt, start)
+        XCTAssertEqual(preserved.first?.label, incoming.label)
+        XCTAssertTrue(ResetCalendarModel(accounts: [first], readings: [:], history: history, now: now,
+            showFiveHour: false, identity: { $0.name }).events.isEmpty)
+        incoming.startsAt = reset.addingTimeInterval(-86_400)
+        history.mergeSynced([incoming], account: first, reading: nil, at: now)
+        XCTAssertEqual(history.records(for: first, reading: nil).first?.startsAt, incoming.startsAt)
+        XCTAssertEqual(ResetCalendarModel(accounts: [first], readings: [:], history: history, now: now,
+            showFiveHour: false, identity: { $0.name }).events.count, 1)
+    }
+
+    func testCurrentCycleUsesRememberedStartOnlyWhenCurrentReadingOmitsIt() {
+        let first = account(), reset = now.addingTimeInterval(3_600)
+        let original = reading([QuotaWindow(id: "custom", label: "自定义周期", remainingPercent: 42,
+            resetsAt: reset, startsAt: reset.addingTimeInterval(-18_000))])
+        var history = ResetCalendarHistory()
+        history.incorporate(account: first, previous: nil, next: original, at: now)
+        var current = original
+        current.windows[0].startsAt = nil
+        let result = ResetCalendarModel(accounts: [first], readings: [first.id: current], history: history,
+            now: now, showFiveHour: false, identity: { $0.name })
+        XCTAssertTrue(result.events.isEmpty, "The current copy must not shadow its known five-hour cycle in history.")
+        current.windows[0].startsAt = reset.addingTimeInterval(-604_800)
+        let declaredLonger = ResetCalendarModel(accounts: [first], readings: [first.id: current], history: history,
+            now: now, showFiveHour: false, identity: { $0.name })
+        XCTAssertEqual(declaredLonger.events.count, 1, "The current declaration takes precedence over remembered metadata.")
+        current.windows[0].startsAt = nil
+        current.windows[0].resetsAt = reset.addingTimeInterval(60)
+        let changedCycle = ResetCalendarModel(accounts: [first], readings: [first.id: current], history: history,
+            now: now, showFiveHour: false, identity: { $0.name })
+        XCTAssertEqual(changedCycle.events.count, 1, "A different reset instant must not borrow another cycle's declaration.")
+    }
+
+    @MainActor
+    func testCalendarFiltersMigratePersistAndStayIsolatedAcrossDemoAndProfiles() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("CalendarFilters-" + UUID().uuidString)
+        let suite = "TokenBarTests.CalendarFilters." + UUID().uuidString
+        let otherSuite = suite + ".Other"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let otherDefaults = try XCTUnwrap(UserDefaults(suiteName: otherSuite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            otherDefaults.removePersistentDomain(forName: otherSuite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = AppStore(directory: root, startTimers: false, defaults: defaults)
+        defer { store.stop() }
+        XCTAssertTrue(store.calendarShowFiveHour, "Legacy settings keep every known reset visible.")
+        XCTAssertFalse(store.calendarHideExpired)
+        store.setCalendarShowFiveHour(false)
+        store.setCalendarHideExpired(true)
+        let first = account()
+        store.accounts = [first]
+        store.readings = [first.id: reading([QuotaWindow(id: "five_hour", label: "5 小时", remainingPercent: 42, resetsAt: now)])]
+        XCTAssertEqual(store.calendarModel(at: now).events.count, 1,
+                       "Analysis consumers keep the full history regardless of calendar-only preferences.")
+        XCTAssertTrue(store.calendarModel(at: now, showFiveHour: store.calendarShowFiveHour,
+                                         hideExpired: store.calendarHideExpired).events.isEmpty)
+        let restored = AppStore(directory: root, startTimers: false, defaults: defaults)
+        defer { restored.stop() }
+        XCTAssertFalse(restored.calendarShowFiveHour)
+        XCTAssertTrue(restored.calendarHideExpired)
+        store.loadDemo()
+        store.setCalendarShowFiveHour(true)
+        store.setCalendarHideExpired(false)
+        store.exitDemo()
+        XCTAssertFalse(store.calendarShowFiveHour)
+        XCTAssertTrue(store.calendarHideExpired)
+        await store.switchProfile(to: StoreProfile(directory: root.appendingPathComponent("other"), defaults: otherDefaults))
+        XCTAssertTrue(store.calendarShowFiveHour)
+        XCTAssertFalse(store.calendarHideExpired)
+        await store.switchProfile(to: StoreProfile(directory: root, defaults: defaults))
+        XCTAssertFalse(store.calendarShowFiveHour)
+        XCTAssertTrue(store.calendarHideExpired)
+    }
 }

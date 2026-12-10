@@ -127,9 +127,105 @@ final class NoticeCenterTests: XCTestCase {
             XCTAssertTrue(migrated.preferences.resetCardExpiry && migrated.preferences.needsLogin)
             XCTAssertEqual(migrated.preferences.quietStart, 13)
             XCTAssertEqual(migrated.preferences.quietEnd, 15)
+            XCTAssertEqual(migrated.preferences.resetHours, 24)
+            XCTAssertEqual(migrated.preferences.resetMinimumPercent, 20)
             var preferences = migrated.preferences; preferences.needsLogin = false; preferences.enabled = false
             migrated.updatePreferences(preferences)
             XCTAssertEqual(center(root, defaults).preferences, preferences)
+        }
+    }
+
+    func testExistingUnifiedPreferencesGainDefaultThresholdsWithoutChangingSwitches() throws {
+        try fixture { root, defaults in
+            let previous = Data(#"{"enabled":false,"useBeforeReset":false,"lowBalance":true,"newCycle":true,"resetCardExpiry":false,"needsLogin":true,"quietStart":9,"quietEnd":17}"#.utf8)
+            defaults.set(previous, forKey: NoticeCenter.preferencesKey)
+            let migrated = center(root, defaults)
+            let expected = NoticePreferences(enabled: false, useBeforeReset: false, lowBalance: true, newCycle: true,
+                resetCardExpiry: false, needsLogin: true, quietStart: 9, quietEnd: 17)
+            XCTAssertEqual(migrated.preferences, expected)
+            migrated.updatePreferences(migrated.preferences)
+            XCTAssertEqual(center(root, defaults).preferences, expected)
+        }
+    }
+
+    func testInvalidResetThresholdPreferencesFallBackToDefaults() throws {
+        try fixture { root, defaults in
+            let center = center(root, defaults)
+            for hours in [Int.min, -1, 0, 3, 25, Int.max] {
+                var prefs = center.preferences; prefs.resetHours = hours
+                center.updatePreferences(prefs)
+                XCTAssertEqual(center.preferences.resetHours, 24)
+            }
+            for percent in [Int.min, -1, 0, 9, 15, 81, 100, Int.max] {
+                var prefs = center.preferences; prefs.resetMinimumPercent = percent
+                center.updatePreferences(prefs)
+                XCTAssertEqual(center.preferences.resetMinimumPercent, 20)
+            }
+            for hours in NoticePreferences.resetHourOptions {
+                for percent in stride(from: 10, through: 80, by: 10) {
+                    var prefs = center.preferences; prefs.resetHours = hours; prefs.resetMinimumPercent = percent
+                    center.updatePreferences(prefs)
+                    XCTAssertEqual(self.center(root, defaults).preferences, prefs)
+                }
+            }
+        }
+    }
+
+    func testResetThresholdChangesPersistWithoutReplayingAnAlreadyDeliveredCycle() throws {
+        try fixture { root, defaults in
+            let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+            var r = reading(account, percent: 40)
+            let reset = now.addingTimeInterval(6 * 3600)
+            r.windows[0].resetsAt = reset
+            r.windows[0].startsAt = reset.addingTimeInterval(-7 * 86400)
+            let center = center(root, defaults)
+            var prefs = center.preferences
+            prefs.quietEnd = prefs.quietStart; prefs.resetHours = 2; prefs.resetMinimumPercent = 40
+            center.updatePreferences(prefs)
+            XCTAssertNil(take(center, account: account, reading: r))
+            prefs.resetHours = 6; prefs.resetMinimumPercent = 50
+            center.updatePreferences(prefs)
+            XCTAssertNil(take(center, account: account, reading: r))
+            prefs.resetMinimumPercent = 40; center.updatePreferences(prefs)
+            XCTAssertEqual(take(center, account: account, reading: r)?.kind, .useBeforeReset)
+            prefs.resetHours = 24; prefs.resetMinimumPercent = 10
+            center.updatePreferences(prefs)
+            XCTAssertNil(take(center, account: account, reading: r))
+            let restored = self.center(root, defaults)
+            XCTAssertEqual(restored.preferences, prefs)
+            XCTAssertNil(take(restored, account: account, reading: r))
+            let next = now.addingTimeInterval(7 * 86400)
+            r.checkedAt = next; r.lastSuccessAt = next
+            r.windows[0].startsAt = reset; r.windows[0].resetsAt = reset.addingTimeInterval(7 * 86400)
+            XCTAssertEqual(take(restored, account: account, reading: r, at: next)?.kind, .useBeforeReset)
+            XCTAssertNil(take(restored, account: account, reading: r, at: next))
+            XCTAssertEqual(restored.receipts.count, 2)
+        }
+    }
+
+    func testResetLeadTimeUsesElapsedHoursAcrossTimeZonesAndDaylightSaving() throws {
+        let instant = ISO8601DateFormatter().date(from: "2026-03-08T09:30:00Z")!
+        // Los Angeles skips from 01:59 to 03:00 during this absolute one-hour interval.
+        for zoneID in ["UTC", "Asia/Singapore", "America/Los_Angeles"] {
+            try fixture { root, defaults in
+                let account = AccountConfig(provider: .codex, name: "Fixture", method: .localFile, location: "/fixture")
+                var r = reading(account, percent: 80)
+                r.checkedAt = instant; r.lastSuccessAt = instant
+                r.windows[0].startsAt = instant.addingTimeInterval(-7 * 86400)
+                r.windows[0].resetsAt = instant.addingTimeInterval(3601)
+                let center = center(root, defaults)
+                var prefs = center.preferences
+                prefs.quietStart = 0; prefs.quietEnd = 0; prefs.resetHours = 1; prefs.resetMinimumPercent = 80
+                center.updatePreferences(prefs)
+                func deliver() -> MenuBarNotice? {
+                    center.takeNext(accounts: [account], readings: [account.id: r], insightState: QuotaInsightState(),
+                        insightPreferences: QuotaInsightPreferences(), now: instant, timeZone: TimeZone(identifier: zoneID)!,
+                        identity: { _ in "测试账号" })
+                }
+                XCTAssertNil(deliver(), zoneID)
+                r.windows[0].resetsAt = instant.addingTimeInterval(3600)
+                XCTAssertEqual(deliver()?.kind, .useBeforeReset, zoneID)
+            }
         }
     }
 
@@ -287,6 +383,7 @@ final class NoticeCenterTests: XCTestCase {
                 var notices = NoticePreferences()
                 notices.enabled = false; notices.useBeforeReset = false; notices.lowBalance = true
                 notices.newCycle = true; notices.needsLogin = true; notices.quietStart = 9; notices.quietEnd = 11
+                notices.resetHours = 2; notices.resetMinimumPercent = 70
                 source.storeInsights.updateNoticePreferences(notices)
                 var local = target.insightPreferences; local.codingOnly = true; local.filter = .favorites
                 target.storeInsights.updateInsightPreferences(local)

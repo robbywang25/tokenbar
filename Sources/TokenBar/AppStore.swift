@@ -94,6 +94,8 @@ final class AppStore: ObservableObject {
     var insightsPrimed = false
     @Published var calendarTimeZoneID = "local"
     @Published var calendarCodingOnly = false
+    @Published var calendarShowFiveHour = true
+    @Published var calendarHideExpired = false
     // nil preserves the initial one-metric default; [] is an explicit opt-out.
     @Published var menuQuotaSelection: Set<String>?
     @Published var menuPresets: [MenuPreset] = []
@@ -281,9 +283,12 @@ final class AppStore: ObservableObject {
         dashboardAccountList.groups.flatMap(\.accounts)
     }
 
-    func calendarModel(at date: Date? = nil, codingOnly: Bool = false) -> ResetCalendarModel {
+    // Analysis also uses this projection; view filters are opt-in at the calendar UI.
+    func calendarModel(at date: Date? = nil, codingOnly: Bool = false,
+                       showFiveHour: Bool = true, hideExpired: Bool = false) -> ResetCalendarModel {
         ResetCalendarModel(accounts: accountRegistry.enabledAccounts, readings: readings, history: isDemo ? ResetCalendarHistory() : resetCalendarHistory,
-                           now: date ?? now, codingOnly: codingOnly, identity: accountRegistry.accountIdentityLabel)
+                           now: date ?? now, codingOnly: codingOnly, showFiveHour: showFiveHour, hideExpired: hideExpired,
+                           identity: accountRegistry.accountIdentityLabel)
     }
 
     static func exactCredits(_ value: Double) -> String {
@@ -332,6 +337,18 @@ final class AppStore: ObservableObject {
         guard enabled != calendarCodingOnly else { return }
         calendarCodingOnly = enabled
         if !isDemo { defaults.set(enabled, forKey: "resetCalendarCodingOnly.v1") }
+    }
+
+    func setCalendarShowFiveHour(_ enabled: Bool) {
+        guard enabled != calendarShowFiveHour else { return }
+        calendarShowFiveHour = enabled
+        if !isDemo { defaults.set(enabled, forKey: "resetCalendarShowFiveHour.v1") }
+    }
+
+    func setCalendarHideExpired(_ enabled: Bool) {
+        guard enabled != calendarHideExpired else { return }
+        calendarHideExpired = enabled
+        if !isDemo { defaults.set(enabled, forKey: "resetCalendarHideExpired.v1") }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {

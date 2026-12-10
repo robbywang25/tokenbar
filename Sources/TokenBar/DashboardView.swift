@@ -849,7 +849,10 @@ private struct ProfileDashboardView: View {
     }
 
     private func accountAlert(_ reading: AccountReading) -> String? {
-        let alerts = reading.visibleWindows.compactMap { $0.alert(at: store.now) }
+        let alerts = reading.visibleWindows.compactMap {
+            $0.alert(at: store.now, resetHours: store.noticePreferences.resetHours,
+                     resetMinimumPercent: store.noticePreferences.resetMinimumPercent)
+        }
         return alerts.contains("即将重置") ? "即将重置" : alerts.first
     }
 
@@ -890,7 +893,8 @@ private struct ProfileDashboardView: View {
                     }
                 }
                 Spacer(minLength: 4)
-                if fresh, let alert = window.alert(at: store.now) {
+                if fresh, let alert = window.alert(at: store.now, resetHours: store.noticePreferences.resetHours,
+                                                  resetMinimumPercent: store.noticePreferences.resetMinimumPercent) {
                     alertLabel(alert)
                 }
                 Text(presentation.value(window.displayValue))
@@ -1188,6 +1192,19 @@ private struct ProfileDashboardView: View {
                 .font(.system(size: 12, weight: .semibold))
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("临近重置且仍有余量", isOn: noticeBinding(\.useBeforeReset))
+                HStack {
+                    Text("重置前提醒").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("重置前提醒", selection: noticeBinding(\.resetHours)) {
+                        ForEach(NoticePreferences.resetHourOptions, id: \.self) { Text("\($0) 小时").tag($0) }
+                    }
+                    .labelsHidden().frame(width: 100)
+                }
+                .disabled(!store.noticePreferences.useBeforeReset)
+                Stepper("剩余至少 \(store.noticePreferences.resetMinimumPercent)%", value: noticeBinding(\.resetMinimumPercent),
+                        in: NoticePreferences.resetMinimumPercentRange, step: 10)
+                    .font(.caption)
+                    .disabled(!store.noticePreferences.useBeforeReset)
                 Toggle("余量不足", isOn: noticeBinding(\.lowBalance))
                 HStack(spacing: 8) {
                     Text("低余量阈值（%）").font(.caption).foregroundStyle(.secondary)

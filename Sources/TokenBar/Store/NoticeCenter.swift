@@ -11,11 +11,25 @@ struct NoticePreferences: Codable, Equatable {
     var needsLogin = false
     var quietStart = 22
     var quietEnd = 8
+    var resetHours = 24
+    var resetMinimumPercent = 20
+
+    static let resetHourOptions = [1, 2, 6, 12, 24]
+    static let resetMinimumPercentRange = 10...80
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, useBeforeReset, lowBalance, newCycle, resetCardExpiry, needsLogin, quietStart, quietEnd
+        case resetHours, resetMinimumPercent
+    }
 
     func normalized() -> Self {
         var result = self
         if !(0...23).contains(quietStart) { result.quietStart = 22 }
         if !(0...23).contains(quietEnd) { result.quietEnd = 8 }
+        if !Self.resetHourOptions.contains(resetHours) { result.resetHours = 24 }
+        if !Self.resetMinimumPercentRange.contains(resetMinimumPercent) || resetMinimumPercent % 10 != 0 {
+            result.resetMinimumPercent = 20
+        }
         return result
     }
 
@@ -31,6 +45,23 @@ struct NoticePreferences: Codable, Equatable {
         case .resetCardExpiry: return resetCardExpiry
         case .needsLogin: return needsLogin
         }
+    }
+}
+
+extension NoticePreferences {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try values.decode(Bool.self, forKey: .enabled)
+        useBeforeReset = try values.decode(Bool.self, forKey: .useBeforeReset)
+        lowBalance = try values.decode(Bool.self, forKey: .lowBalance)
+        newCycle = try values.decode(Bool.self, forKey: .newCycle)
+        resetCardExpiry = try values.decode(Bool.self, forKey: .resetCardExpiry)
+        needsLogin = try values.decode(Bool.self, forKey: .needsLogin)
+        quietStart = try values.decode(Int.self, forKey: .quietStart)
+        quietEnd = try values.decode(Int.self, forKey: .quietEnd)
+        // Additive fields preserve every existing switch and quiet hour on upgrade.
+        resetHours = try values.decodeIfPresent(Int.self, forKey: .resetHours) ?? 24
+        resetMinimumPercent = try values.decodeIfPresent(Int.self, forKey: .resetMinimumPercent) ?? 20
     }
 }
 
@@ -146,7 +177,8 @@ final class NoticeCenter {
             for account in active {
                 guard let reading = readings[account.id], reading.isFresh(at: now) else { continue }
                 for window in reading.visibleWindows {
-                    guard !window.unlimited, window.alert(at: now) == "即将重置",
+                    guard !window.unlimited, window.alert(at: now, resetHours: preferences.resetHours,
+                          resetMinimumPercent: preferences.resetMinimumPercent) == "即将重置",
                           let remaining = window.remainingPercent, remaining.isFinite, (0...100).contains(remaining),
                           let reset = window.resetsAt else { continue }
                     let expiry = ExpiryNotice(id: account.id.uuidString + "/" + window.id + "@" + String(reset.timeIntervalSince1970),

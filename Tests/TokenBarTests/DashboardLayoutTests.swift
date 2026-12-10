@@ -444,6 +444,8 @@ final class DashboardLayoutTests: XCTestCase {
         XCTAssertNotNil(find("已关闭账号"))
         XCTAssertNotNil(find("菜单栏提醒"))
         XCTAssertNotNil(find("临近重置且仍有余量"))
+        XCTAssertNotNil(find("重置前提醒"))
+        XCTAssertNotNil(find("剩余至少 20%"))
         XCTAssertNil(find("显示 Agent 前缀"))
         try press("重新启用 " + identity)
         XCTAssertEqual(store.accountRegistry.enabledAccounts.map(\.id), [account.id])
