@@ -108,12 +108,20 @@ struct QuotaInsightState: Codable, Equatable {
         let cutoff = now.addingTimeInterval(-45 * 86_400)
         seen = seen.filter { $0.value >= cutoff && $0.value <= now.addingTimeInterval(ObservationClock.futureTolerance) }
         let configuredIDs = Set(accounts.map(\.id))
-        let disabledPrefixes = accounts.filter { !$0.enabled }.map { $0.id.uuidString + "/" }
+        let disabledPrefixes = Set(accounts.filter { !$0.enabled }.map { $0.id.uuidString + "/" })
         identities = identities.filter { configuredIDs.contains($0.key) }
         sourceIdentities = sourceIdentities.filter { configuredIDs.contains($0.key) }
         verifiedEmails = verifiedEmails.filter { configuredIDs.contains($0.key) }
-        // Disabling hides observations without turning it into account deletion.
-        var next = previous.filter { key, _ in disabledPrefixes.contains(where: key.hasPrefix) }
+        // Keep literal prefixes and traversal order, including unusual window suffixes.
+        var previousByPrefix: [String: [(key: String, value: Observation)]] = [:]
+        var next: [String: Observation] = [:]
+        for (key, value) in previous {
+            guard let separator = key.firstIndex(of: "/") else { continue }
+            let prefix = String(key[...separator])
+            previousByPrefix[prefix, default: []].append((key, value))
+            // Disabling hides observations without turning it into account deletion.
+            if disabledPrefixes.contains(prefix) { next[key] = value }
+        }
         var eventIDs = Set(events.map(\.id))
         for account in accounts.prefix(1000) where account.enabled {
             guard let reading = readings[account.id] else { continue }
@@ -123,7 +131,8 @@ struct QuotaInsightState: Codable, Equatable {
             if let email = AccountEmail.validated(reading.email) { verifiedEmails[account.id] = Self.digest(email.lowercased()) }
             let who = Self.digest(base + "|" + (verifiedEmails[account.id] ?? "unknown"))
             identities[account.id] = who
-            let authKey = account.id.uuidString + "/auth", oldAuth = previous[authKey]
+            let prefix = account.id.uuidString + "/"
+            let authKey = prefix + "auth", oldAuth = previous[authKey]
             if reading.status == .needsAuth && (oldAuth?.identity != who || oldAuth?.status != .needsAuth) {
                 emit(account, who, window: nil, kind: .authentication,
                      key: "auth|" + who + "|" + String(now.timeIntervalSince1970), now: now, eventIDs: &eventIDs)
@@ -131,7 +140,7 @@ struct QuotaInsightState: Codable, Equatable {
             let authStatus: ReadingStatus = reading.status == .needsAuth ? .needsAuth : reading.isFresh(at: now) ? .connected : oldAuth?.identity == who && oldAuth?.status == .needsAuth ? .needsAuth : reading.status
             next[authKey] = Observation(identity: who, status: authStatus)
             guard reading.isFresh(at: now), let observed = reading.lastSuccessAt, observed <= now.addingTimeInterval(ObservationClock.futureTolerance) else {
-                for (key, value) in previous where key.hasPrefix(account.id.uuidString + "/") && key != authKey && value.identity == who && next.count < 2048 { next[key] = value }
+                for (key, value) in previousByPrefix[prefix] ?? [] where key != authKey && value.identity == who && next.count < 2048 { next[key] = value }
                 continue
             }
             for window in reading.visibleWindows.prefix(16) where !window.unlimited && window.unit == "percent" {
