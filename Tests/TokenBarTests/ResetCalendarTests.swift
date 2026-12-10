@@ -124,6 +124,46 @@ final class ResetCalendarTests: XCTestCase {
         XCTAssertEqual(Set(days).count, 42)
     }
 
+    func testGridGroupingIncludesOnlyVisibleDaysWithCalendarBoundariesAndDailyOrder() throws {
+        for zone in ["Asia/Singapore", "America/Los_Angeles", "Pacific/Auckland"] {
+            let cal = calendar(zone)
+            // Cover both DST transitions, as well as grids with leading and trailing month days.
+            for month in ["2026-02-15T12:00:00Z", "2026-03-15T12:00:00Z", "2026-10-15T12:00:00Z",
+                          "2026-11-15T12:00:00Z", "2021-10-15T12:00:00Z"] {
+                let selected = date(month)
+                let days = ResetCalendarDates.monthDays(containing: selected, calendar: cal)
+                let start = try XCTUnwrap(days.first)
+                let last = try XCTUnwrap(days.last)
+                let end = try XCTUnwrap(cal.date(byAdding: .day, value: 1, to: last))
+                let resets = [start.addingTimeInterval(-1), start, start.addingTimeInterval(1),
+                              days[20].addingTimeInterval(3600), last, end.addingTimeInterval(-1), end,
+                              start.addingTimeInterval(-366 * 86_400), end.addingTimeInterval(366 * 86_400)]
+                let first = account(), second = account("second@example.test")
+                let windows = resets.enumerated().map { window("reset-\($0.offset)", reset: $0.element) }
+                let result = model([second, first], [first.id: reading(windows), second.id: reading(windows)])
+
+                let grouped = result.eventsByDay(inGrid: days, calendar: cal)
+
+                XCTAssertTrue(Set(grouped.keys).isSubset(of: Set(days)), "\(zone), \(month)")
+                XCTAssertEqual(grouped.values.reduce(0) { $0 + $1.count }, 10, "\(zone), \(month)")
+                XCTAssertEqual(grouped[start]?.count, 4)
+                XCTAssertEqual(grouped[last]?.count, 4)
+                for day in days {
+                    XCTAssertEqual(grouped[day] ?? [], result.events(on: day, calendar: cal), "\(zone), \(day)")
+                }
+                XCTAssertTrue(grouped.keys.contains { !cal.isDate($0, equalTo: selected, toGranularity: .month) },
+                              "Adjacent-month grid days must retain their events.")
+                XCTAssertEqual(result.events.count, resets.count * 2, "Grid grouping must not trim model history.")
+            }
+        }
+    }
+
+    func testEmptyGridDoesNotGroupHistory() {
+        let first = account()
+        let result = model([first], [first.id: reading([window(reset: now)])])
+        XCTAssertTrue(result.eventsByDay(inGrid: [], calendar: calendar()).isEmpty)
+    }
+
     func testDSTMonthsKeepEveryLocalDayExactlyOnce() {
         let cal = calendar("America/Los_Angeles")
         for instant in ["2026-03-15T12:00:00Z", "2026-11-15T12:00:00Z"] {

@@ -17,7 +17,8 @@ struct ResetCalendarView: View {
     var body: some View {
         let model = model
         let monthEvents = model.events(inMonth: selectedDate, calendar: calendar)
-        let eventsByDay = Dictionary(grouping: model.events) { calendar.startOfDay(for: $0.resetsAt) }
+        let days = ResetCalendarDates.monthDays(containing: selectedDate, calendar: calendar)
+        let eventsByDay = model.eventsByDay(inGrid: days, calendar: calendar)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(monthTitle(selectedDate)).font(.headline)
@@ -61,7 +62,6 @@ struct ResetCalendarView: View {
                         Text(day).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
                     }
                 }.accessibilityHidden(true)
-                let days = ResetCalendarDates.monthDays(containing: selectedDate, calendar: calendar)
                 ForEach(0..<6, id: \.self) { week in
                     GridRow(alignment: .top) {
                         ForEach(Array(days.dropFirst(week * 7).prefix(7)), id: \.self) { day in

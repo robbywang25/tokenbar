@@ -129,6 +129,14 @@ struct ResetCalendarModel {
         events.filter { calendar.isDate($0.resetsAt, inSameDayAs: day) }
     }
 
+    func eventsByDay(inGrid days: [Date], calendar: Calendar) -> [Date: [ResetCalendarEvent]] {
+        guard let first = days.first, let last = days.last,
+              let end = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: last)) else { return [:] }
+        let start = calendar.startOfDay(for: first)
+        let visibleEvents = events.lazy.filter { $0.resetsAt >= start && $0.resetsAt < end }
+        return Dictionary(grouping: visibleEvents) { calendar.startOfDay(for: $0.resetsAt) }
+    }
+
     func events(inMonth month: Date, calendar: Calendar) -> [ResetCalendarEvent] {
         guard let interval = calendar.dateInterval(of: .month, for: month) else { return [] }
         return events.filter { $0.resetsAt >= interval.start && $0.resetsAt < interval.end }
