@@ -10,11 +10,24 @@ struct SnapshotProvider: QuotaProvider {
         let root = try ProviderClient.object(data)
         let now = client.now()
         let reading = try ProviderClient.parseSnapshot(object: root, sourceAccountID: config.sourceAccountID, source: source, at: now)
+        return try await rangedReading(reading, catalog: selectedCatalog(reading, config: config, root: root),
+            config: config, root: root, source: source, range: range)
+    }
+
+    private func selectedCatalog(_ reading: AccountReading, config: AccountConfig, root: [String: Any]) -> SnapshotCatalog? {
         let row = (root["accounts"] as? [[String: Any]])?.first(where: {
             config.sourceAccountID.isEmpty || ProviderClient.accountID($0) == config.sourceAccountID
         }) ?? root
-        guard let id = ProviderClient.accountID(row) else { return reading }
-        let selected = SnapshotCatalog(entries: [.init(id: id, serviceLabel: config.displayService, reading: reading)])
+        guard let id = ProviderClient.accountID(row) else { return nil }
+        return SnapshotCatalog(entries: [.init(id: id, serviceLabel: config.displayService, reading: reading)])
+    }
+
+    func rangedReading(_ reading: AccountReading, catalog: @autoclosure () -> SnapshotCatalog?,
+                       config: AccountConfig, root: [String: Any], source: String,
+                       range: QuotaHistoryRange) async throws -> AccountReading {
+        // Hourly reads already contain their history; do not prepare a catalog or rescan accounts.
+        guard range != .hour else { return reading }
+        guard let selected = catalog() else { return reading }
         return try await rangedHistory(selected, config: config, root: root, source: source, range: range).entries[0].reading
     }
 

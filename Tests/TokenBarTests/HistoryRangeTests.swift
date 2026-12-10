@@ -18,6 +18,53 @@ final class HistoryRangeTests: XCTestCase {
     }
     private func write(_ object: Any, to file: URL) throws { try JSONSerialization.data(withJSONObject: object).write(to: file, options: .atomic) }
 
+    func testHourReadingSkipsHistoryCatalogPreparation() async throws {
+        let root = document(.hour, advertises: false)
+        let config = AccountConfig(provider: .snapshot, name: "Fixture", method: .snapshotFile,
+            location: "/unused/snapshot.json", sourceAccountID: "codex-one")
+        let reading = try ProviderClient.parseSnapshot(object: root, sourceAccountID: config.sourceAccountID, at: now)
+        let provider = SnapshotProvider(client: ProviderClient(now: { self.now }))
+        for range in [QuotaHistoryRange.hour, .day, .week] {
+            var preparations = 0
+            func catalog() -> SnapshotCatalog {
+                preparations += 1
+                return SnapshotCatalog(entries: [.init(id: config.sourceAccountID, serviceLabel: config.displayService, reading: reading)])
+            }
+            let result = try await provider.rangedReading(reading, catalog: catalog(),
+                config: config, root: root, source: "snapshot", range: range)
+            XCTAssertEqual(result, reading, range.rawValue)
+            XCTAssertEqual(preparations, range == .hour ? 0 : 1,
+                "Hourly reads must skip the account lookup and history catalog construction")
+        }
+    }
+
+    func testDefaultHourFetchPreservesSelectedReadingInLargeSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("snapshot.json")
+        var root = document(.hour)
+        let selected = try XCTUnwrap((root["accounts"] as? [[String: Any]])?.first)
+        // Unselected rows deliberately lack valid readings; only the selected account is parsed.
+        root["accounts"] = (0..<999).map { ["id": "unselected-\($0)"] as [String: Any] } + [selected]
+        try write(root, to: file)
+        try write(document(.day), to: directory.appendingPathComponent("snapshot.json.range-24h.json"))
+        let client = ProviderClient(now: { self.now })
+        for sourceID in ["codex-one", ""] {
+            if sourceID.isEmpty {
+                root["accounts"] = [selected]
+                try write(root, to: file)
+            }
+            let config = AccountConfig(provider: .snapshot, name: "Fixture", method: .snapshotFile,
+                location: file.path, sourceAccountID: sourceID)
+            let expected = try ProviderClient.parseSnapshot(object: root, sourceAccountID: sourceID,
+                source: SnapshotSource.locationKey(config), at: now)
+            let result = try await client.fetch(config)
+            XCTAssertEqual(result, expected)
+            XCTAssertEqual(result.windows.first?.usageTrend?.range, .hour)
+        }
+    }
+
     func testAdvertisedFixedSiblingProvidesOnlyMatchingWindowHistory() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

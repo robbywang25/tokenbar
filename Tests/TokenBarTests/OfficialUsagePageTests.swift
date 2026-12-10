@@ -38,6 +38,29 @@ final class OfficialUsagePageTests: XCTestCase {
         }
     }
 
+    func testLongNumericSourceSuffixesUseTheExactProductDestination() throws {
+        for product in ["codex", "chatgpt-dots", "chatgpt-chat", "claude", "grok", "grok-bot", "cursor",
+                        "gemini-cli", "gemini-web", "gemini-api", "antigravity", "today-cn", "today-global"] {
+            let expected = try XCTUnwrap(OfficialUsagePage.destination(for: snapshot(), reading: reading(product)))
+            for suffix in ["1000", "123456789012345678901234567890"] {
+                for prefix in ["", "god:"] {
+                    let source = prefix + product + "-" + suffix
+                    XCTAssertEqual(OfficialUsagePage.destination(for: snapshot(source: source), reading: nil)?.url,
+                        expected.url, source)
+                }
+            }
+        }
+    }
+
+    func testSourceSuffixesRejectNonnumericAndSimilarProductPrefixes() {
+        for source in ["codex-1000x", "codex-x1000", "codex-1.000", "codex-1000-2", "codex-", "codex--1000",
+                       "codexlike-1000", "other-codex-1000", "gemini-webextra-1000", "grok-botextra-1000"] {
+            for prefix in ["", "god:"] {
+                XCTAssertNil(OfficialUsagePage.destination(for: snapshot(source: prefix + source), reading: nil), prefix + source)
+            }
+        }
+    }
+
     func testKnownServiceAliasesAndNumberedLabelsHaveLinks() {
         for service in ["OpenAI Codex 2", "ChatGPT", "Claude Code", "Anthropic", "Grok Build", "Grok Bot", "xAI", "Cursor", "Google", "Gemini Web 3", "Gemini CLI", "Gemini API 2", "Antigravity", "TodayAI 中国版", "TodayAI 全球版"] {
             XCTAssertNotNil(OfficialUsagePage.destination(for: snapshot(service: service), reading: nil), service)
