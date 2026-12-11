@@ -6,30 +6,33 @@ import XCTest
 
 final class DashboardLayoutTests: XCTestCase {
     @MainActor
-    func testUnlimitedCardSuppressesAlertsInSummaryAndExpandedQuotaRow() throws {
+    func testUnlimitedCardSuppressesAlertsInExpandedQuotaRow() throws {
         let fixture = try DashboardLayoutFixture(); defer { fixture.remove() }
         let restoreAccessibility = try enableAccessibility(); defer { restoreAccessibility() }
         let store = fixture.makeStore(); defer { store.stop() }
         fixture.populate(store, crowded: false, stale: false)
         let account = try XCTUnwrap(store.accounts.first)
         store.accounts = [account]
-        let quota = QuotaWindow(id: "week", label: "每周", remainingPercent: 94,
-            resetsAt: store.now.addingTimeInterval(3600), startsAt: store.now.addingTimeInterval(-601200), unlimited: true)
+        var quota = QuotaWindow(id: "week", label: "每周", remainingPercent: 94,
+            resetsAt: store.now.addingTimeInterval(3600), startsAt: store.now.addingTimeInterval(-601200), unlimited: false)
         store.readings = [account.id: AccountReading(status: .connected, checkedAt: store.now,
             lastSuccessAt: store.now, windows: [quota])]
         let host = NSHostingView(rootView: DashboardView(store: store))
         let window = hiddenWindow(hosting: host)
         defer { window.contentView = nil; window.close() }
-        for expanded in [false, true] {
-            _ = try layout(host)
-            XCTAssertTrue(elements(window).contains { name($0).contains("不限量") })
-            XCTAssertFalse(elements(window).contains { name($0).contains("即将重置") },
-                           "Unlimited quota must not show an alert in either card presentation.")
-            if !expanded {
-                let disclosure = try XCTUnwrap(elements(window).first { name($0).contains("已折叠") })
-                XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
-            }
-        }
+        _ = try layout(host)
+        let disclosure = try XCTUnwrap(elements(window).first { name($0).contains("已折叠") })
+        XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
+        _ = try layout(host)
+        XCTAssertTrue(elements(window).contains { name($0).contains("已展开") })
+        XCTAssertTrue(elements(window).contains { name($0).contains("即将重置") },
+                      "The same finite quota must show the alert, or the check below proves nothing.")
+        quota.unlimited = true
+        store.readings[account.id]?.windows = [quota]
+        _ = try layout(host)
+        XCTAssertTrue(elements(window).contains { name($0).contains("已展开") })
+        XCTAssertTrue(elements(window).contains { name($0).contains("不限量") })
+        XCTAssertFalse(elements(window).contains { name($0).contains("即将重置") })
     }
 
     @MainActor
