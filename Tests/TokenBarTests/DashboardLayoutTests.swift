@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Foundation
 import SwiftUI
 import XCTest
@@ -30,76 +29,6 @@ final class DashboardLayoutTests: XCTestCase {
                 let disclosure = try XCTUnwrap(elements(window).first { name($0).contains("已折叠") })
                 XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
             }
-        }
-    }
-
-    @MainActor
-    func testLargeAccountListCreatesOnlyNearbyCardsAndKeepsProviderJumps() throws {
-        let fixture = try DashboardLayoutFixture(); defer { fixture.remove() }
-        let restoreAccessibility = try enableAccessibility(); defer { restoreAccessibility() }
-        let store = fixture.makeStore(); defer { store.stop() }
-        fixture.populate(store, crowded: false, stale: false)
-        let services = ["Codex", "Claude Code", "Grok Build"]
-        let sample = try XCTUnwrap(store.readings.values.first)
-        store.accounts = (0..<240).map { index in
-            AccountConfig(provider: .snapshot, name: "Synthetic \(index)", method: .snapshotFile,
-                location: fixture.state.appendingPathComponent("unused-\(index).json").path,
-                sourceAccountID: "large-\(index)", serviceLabel: services[index / 80])
-        }
-        store.readings = Dictionary(uniqueKeysWithValues: store.accounts.enumerated().map { index, account in
-            var reading = sample
-            reading.email = index.isMultiple(of: 2) ? fixture.longEmail(index: index) : "account-\(index)@example.test"
-            return (account.id, reading)
-        })
-        let jumps = PassthroughSubject<String, Never>()
-        let panel = DashboardPanelState()
-        // Exercise the production provider IDs with a test-owned reader; this
-        // avoids opening a tracking NSMenu in the hidden AppKit test window.
-        let host = NSHostingView(rootView: ScrollViewReader { proxy in
-            DashboardView(store: store, panel: panel)
-                .onReceive(jumps) { proxy.scrollTo($0, anchor: .top) }
-        })
-        let window = hiddenWindow(hosting: host)
-        defer { window.contentView = nil; window.close() }
-        _ = try layout(host)
-        let initialCards = elements(window).filter { name($0).contains("已折叠") }
-        XCTAssertFalse(initialCards.isEmpty, "The initial viewport must contain account cards.")
-        XCTAssertLessThan(initialCards.count, 40, "Initial layout must defer accounts outside the viewport, including rows in the first provider.")
-        let groups = store.dashboardAccountList.groups
-        XCTAssertEqual(groups.count, 3)
-        func jump(to group: DashboardAccountGroup, line: UInt = #line) throws {
-            jumps.send(group.id)
-            for _ in 0..<5 { _ = try layout(host) }
-            let header = try XCTUnwrap(elements(window).first {
-                name($0).contains("\(group.title)，\(group.accounts.count) 个账号")
-            } as? NSObject, line: line)
-            let frame = try XCTUnwrap(header.value(forKey: "accessibilityFrame") as? NSValue, line: line).rectValue
-            let scroll = try XCTUnwrap(descendants(of: host).compactMap { $0 as? NSScrollView }.first, line: line)
-            let viewport = window.convertToScreen(scroll.contentView.convert(scroll.contentView.bounds, to: nil))
-            XCTAssertTrue(viewport.contains(frame), "The requested provider header must be fully visible.", line: line)
-            XCTAssertGreaterThan(frame.minY, viewport.midY,
-                                 "Provider jumps must reach the upper viewport, including after card-height changes.", line: line)
-        }
-        let first = try XCTUnwrap(groups.first), last = try XCTUnwrap(groups.last)
-        try jump(to: groups[1])
-        try jump(to: last)
-        let lastAccount = try XCTUnwrap(last.accounts.first)
-        let identity = store.accountRegistry.accountIdentityLabel(lastAccount)
-        for expanded in [true, false] {
-            let disclosure = try XCTUnwrap(elements(window).first {
-                name($0).contains(identity) && name($0).contains(expanded ? "已折叠" : "已展开")
-            })
-            XCTAssertEqual(disclosure.accessibilityPerformPress?(), true)
-            _ = try layout(host)
-            XCTAssertEqual(panel.expandedAccounts.contains(lastAccount.id), expanded)
-            // Change wrapping while the far-away provider is mounted. The
-            // return jump must still find its header after the row is resized.
-            var resized = try XCTUnwrap(store.readings[lastAccount.id])
-            resized.windows[0].label = expanded ? String(repeating: "较长的模型每周额度", count: 4) : "每周"
-            store.readings[lastAccount.id] = resized
-            _ = try layout(host)
-            try jump(to: first)
-            try jump(to: last)
         }
     }
 
@@ -657,10 +586,7 @@ final class DashboardLayoutTests: XCTestCase {
             fixture.populate(store, crowded: isCrowded, stale: isStale)
             let updated = try layout(host)
             let expected = isStale ? stale : isCrowded ? crowded : compact
-            // Lazy layout retains measurements of previously visited rows, so
-            // its total-height estimate can change across content transitions.
-            // The viewport must match, and unchanged content must still settle.
-            assertSameGeometry(expected, updated, compareDocumentHeight: false)
+            assertSameGeometry(expected, updated)
             host.needsLayout = true
             assertSameGeometry(updated, try layout(host))
             if ProcessInfo.processInfo.systemUptime - started > 30 {
@@ -752,7 +678,7 @@ final class DashboardLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func hiddenWindow<Content: View>(hosting host: NSHostingView<Content>, size: CGSize = CGSize(width: 440, height: 620)) -> NSWindow {
+    private func hiddenWindow(hosting host: NSHostingView<DashboardView>, size: CGSize = CGSize(width: 440, height: 620)) -> NSWindow {
         // AppKit does not finish ScrollView document layout without a window.
         // This test-owned window is never ordered front or activated.
         _ = NSApplication.shared
@@ -766,7 +692,7 @@ final class DashboardLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func layout<Content: View>(_ host: NSHostingView<Content>, expectedSize: CGSize = CGSize(width: 440, height: 620),
+    private func layout(_ host: NSHostingView<DashboardView>, expectedSize: CGSize = CGSize(width: 440, height: 620),
                         file: StaticString = #filePath, line: UInt = #line) throws -> Geometry {
         // Drive a local, hidden AppKit view tree. No window is shown and no
         // button action, provider refresh, or real application's UI is invoked.
@@ -810,14 +736,12 @@ final class DashboardLayoutTests: XCTestCase {
         view.subviews.flatMap { [$0] + descendants(of: $0) }
     }
 
-    private func assertSameGeometry(_ expected: Geometry, _ actual: Geometry, compareDocumentHeight: Bool = true,
+    private func assertSameGeometry(_ expected: Geometry, _ actual: Geometry,
                                     file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(actual.fittingSize.width, expected.fittingSize.width, accuracy: 0.5, file: file, line: line)
         XCTAssertEqual(actual.fittingSize.height, expected.fittingSize.height, accuracy: 0.5, file: file, line: line)
         XCTAssertEqual(actual.documentSize.width, expected.documentSize.width, accuracy: 0.5, file: file, line: line)
-        if compareDocumentHeight {
-            XCTAssertEqual(actual.documentSize.height, expected.documentSize.height, accuracy: 0.5, file: file, line: line)
-        }
+        XCTAssertEqual(actual.documentSize.height, expected.documentSize.height, accuracy: 0.5, file: file, line: line)
     }
 }
 
