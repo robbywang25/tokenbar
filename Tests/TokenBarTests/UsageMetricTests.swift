@@ -24,9 +24,32 @@ final class UsageMetricTests: XCTestCase {
         let metricRows = source[rows.lowerBound...]
         XCTAssertEqual(source.components(separatedBy: "presentation.observation()").count - 1, 1)
         XCTAssertTrue(beforeRows.contains("let observation = presentation.observation()"))
+        XCTAssertEqual(source.components(separatedBy: "AccountReadingPresentation(reading:").count - 1, 1)
+        XCTAssertTrue(beforeRows.contains("let presentation = AccountReadingPresentation(reading: reading, at: now)"))
+        XCTAssertTrue(metricRows.contains("presentation.value(metric.displayValue)"))
+        XCTAssertFalse(metricRows.contains("displayText(reading:"))
+        XCTAssertFalse(metricRows.contains("AccountReadingPresentation("))
         XCTAssertFalse(metricRows.contains("presentation.observation()"))
         XCTAssertTrue(metricRows.contains(".help(observation ?? metric.label)"))
         XCTAssertTrue(metricRows.contains("else if let observation {"))
+    }
+
+    func testReusedPresentationPreservesFreshStaleAndUnobservedMetricText() throws {
+        let reading = try parse([metric(), metric(id: "other")])
+        var unobserved = reading
+        unobserved.lastSuccessAt = nil
+        unobserved.sourceCollectedAt = nil
+        let cases = [(reading, now, "42 requests"),
+                     (reading, now.addingTimeInterval(121), "~42 requests"),
+                     (unobserved, now, "—")]
+        for (reading, time, expectedValue) in cases {
+            let presentation = AccountReadingPresentation(reading: reading, at: time)
+            for metric in try XCTUnwrap(reading.usageMetrics) {
+                let reused = metric.label + " 已用 " + presentation.value(metric.displayValue)
+                XCTAssertEqual(reused, metric.label + " 已用 " + expectedValue)
+                XCTAssertEqual(reused, metric.displayText(reading: reading, at: time))
+            }
+        }
     }
 
     func testObservationReusePreservesFreshStaleCrossDayAndUnobservedText() throws {
