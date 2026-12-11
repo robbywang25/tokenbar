@@ -162,6 +162,17 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(primary.alert(at: now), "即将重置")
     }
 
+    func testUnlimitedWindowCannotProduceResetOrPacingAlert() {
+        for (secondsToReset, expected): (Double, String) in [(3600, "即将重置"), (172800, "使用偏慢")] {
+            var window = QuotaWindow(id: "unlimited", label: "每周", remainingPercent: 94,
+                resetsAt: now.addingTimeInterval(secondsToReset), startsAt: now.addingTimeInterval(-601200))
+            XCTAssertEqual(window.alert(at: now), expected, "The finite control must qualify for the alert.")
+            window.unlimited = true
+            XCTAssertEqual(window.displayValue, "不限量")
+            XCTAssertNil(window.alert(at: now), "Unlimited windows have no remaining-quota cycle to alert about.")
+        }
+    }
+
     func testUnknownAndZeroAreDistinct() {
         let unknown = QuotaWindow(id: "a", label: "额度", remainingPercent: nil)
         let zero = QuotaWindow(id: "b", label: "额度", remainingPercent: 0)
