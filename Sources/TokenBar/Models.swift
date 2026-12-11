@@ -130,7 +130,7 @@ struct QuotaWindow: Codable, Identifiable, Equatable {
         return "未提供"
     }
     func alert(at now: Date, resetHours: Int = 24, resetMinimumPercent: Int = 20) -> String? {
-        guard isVisibleInUI, let start = startsAt, let reset = resetsAt, reset > now, let percent = remainingPercent else { return nil }
+        guard isVisibleInUI, !unlimited, let start = startsAt, let reset = resetsAt, reset > now, let percent = remainingPercent else { return nil }
         let duration = reset.timeIntervalSince(start), elapsed = now.timeIntervalSince(start)
         guard duration >= 86400, elapsed >= min(86400, duration / 4), elapsed >= 0 else { return nil }
         if reset.timeIntervalSince(now) <= Double(resetHours) * 3600 && percent >= Double(resetMinimumPercent) {

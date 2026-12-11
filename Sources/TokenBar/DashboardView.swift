@@ -408,9 +408,9 @@ private struct ProfileDashboardView: View {
                     Divider()
                 }
                 ScrollView {
-                    // Eager layout gives each service a stable scroll target, including
-                    // when individual account cards wrap or expand.
-                    VStack(alignment: .leading, spacing: 12) {
+                    // Sections expose headers and rows to the same lazy stack,
+                    // so provider anchors do not depend on a nested stack's estimate.
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         notices
                         if store.accountRegistry.enabledAccounts.isEmpty {
                             emptyState
@@ -427,21 +427,23 @@ private struct ProfileDashboardView: View {
                             .frame(maxWidth: .infinity, minHeight: 130)
                         } else {
                             ForEach(list.groups) { group in
-                                VStack(alignment: .leading, spacing: 8) {
+                                Section {
+                                    ForEach(group.accounts) { account in
+                                        accountCard(account, menuMetrics: menuMetrics[account.id] ?? [], pinnedIDs: pinnedIDs)
+                                    }
+                                } header: {
                                     HStack(spacing: 7) {
                                         Text(group.title).font(.subheadline.weight(.semibold))
                                         Text(group.accounts.count.formatted()).font(.caption.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                         Rectangle().fill(.separator).frame(height: 0.5)
                                     }
+                                    .padding(.top, group.id == list.groups.first?.id ? 0 : 4)
                                     .accessibilityElement(children: .ignore)
                                     .accessibilityLabel("\(group.title)，\(group.accounts.count) 个账号")
                                     .accessibilityAddTraits(.isHeader)
-                                    ForEach(group.accounts) { account in
-                                        accountCard(account, menuMetrics: menuMetrics[account.id] ?? [], pinnedIDs: pinnedIDs)
-                                    }
+                                    .id(group.id)
                                 }
-                                .id(group.id)
                             }
                         }
                     }
