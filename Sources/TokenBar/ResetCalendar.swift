@@ -88,7 +88,7 @@ struct ResetCalendarModel {
             // Identity checks can involve hashing the account's source and
             // email. Share them across the account's entire recorded history.
             lazy var accountName = identity(account)
-            lazy var service = account.menuAgentPrefix
+            lazy var service = Self.calendarService(account)
             lazy var historyObservation = history.lastObservation(for: account, reading: reading)
             let rememberedStarts = Dictionary(remembered.compactMap { record -> (QuotaResetRecord.DedupeKey, Date)? in
                 guard let start = record.startsAt, ResetCalendarInstant.isValid(start), start < record.resetsAt else { return nil }
@@ -143,6 +143,13 @@ struct ResetCalendarModel {
     func summary(in events: [ResetCalendarEvent]) -> String {
         guard !events.isEmpty else { return hidesExpired ? "本月暂无未过期重置" : "本月暂无已知重置" }
         return "本月 \(events.count) 项重置"
+    }
+
+    private static func calendarService(_ account: AccountConfig) -> String {
+        let compact = account.menuAgentPrefix
+        let parts = ProviderCatalog.splitNumberedLabel(compact)
+        guard parts.base == "Grok" else { return compact }
+        return ProviderKind.grok.title + parts.suffix
     }
 
     private static func displayLabel(group: String, label: String, model: String?) -> String {

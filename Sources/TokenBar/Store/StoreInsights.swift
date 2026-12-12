@@ -9,7 +9,10 @@ final class StoreInsights {
 
     func updateInsightPreferences(_ value: QuotaInsightPreferences) {
         let old = store.insightPreferences
-        store.insightPreferences = value.normalized()
+        let updated = value.normalized()
+        guard old != updated else { return }
+        store.insightPreferences = updated
+        let previousNotices = store.noticePreferences
         if let noticeCenter = store.noticeCenter {
             var notices = store.noticePreferences
             if old.passiveNotices != store.insightPreferences.passiveNotices {
@@ -24,6 +27,10 @@ final class StoreInsights {
         }
         guard !store.isDemo else { return }
         if let data = try? JSONEncoder().encode(store.insightPreferences) { store.defaults.set(data, forKey: "quotaInsightPreferences.v1") }
+        if previousNotices == store.noticePreferences,
+           old.thresholds != updated.thresholds || old.expiryHours != updated.expiryHours {
+            store.onSavedStateChange?()
+        }
     }
     func toggleFavorite(_ account: AccountConfig) {
         var value = store.insightPreferences
@@ -75,6 +82,7 @@ final class StoreInsights {
         else { store.clearIssue(.noticeReceiptsWriteFailed) }
     }
     func updateNoticePreferences(_ value: NoticePreferences) {
+        guard store.noticePreferences != value.normalized() else { return }
         store.noticeCenter.updatePreferences(value, persist: !store.isDemo)
         store.noticePreferences = store.noticeCenter.preferences
         store.expiryAlertsEnabled = store.noticePreferences.useBeforeReset
@@ -90,7 +98,12 @@ final class StoreInsights {
         let old = store.insightState
         // An empty list only proves deletion after a successful account file read or save.
         if !store.accounts.isEmpty || store.storePersistence.hasCompleteAccountList {
-            store.insightState.update(accounts: store.accounts, readings: store.readings, preferences: store.insightPreferences, now: store.now)
+            let full = store.insightState.update(accounts: store.accounts, readings: store.readings,
+                                                 preferences: store.insightPreferences, now: store.now)
+            if full != store.issues.contains(where: { $0.key == .insightCapacity }) {
+                if full { store.setIssue(.insightCapacity, "提醒记录已达上限，部分窗口的提醒可能延后。") }
+                else { store.clearIssue(.insightCapacity) }
+            }
         }
         if !store.insightsPrimed {
             if store.noticeCenter.primeExisting(state: store.insightState, now: store.now) { store.insightState.notified.removeAll(); store.insightsPrimed = true }

@@ -3,6 +3,44 @@ import XCTest
 @testable import TokenBar
 
 final class NoticeRegressionTests: XCTestCase {
+    func testEverySupportedWindowCanReportLowBalanceAndNewCycle() throws {
+        var state = QuotaInsightState()
+        let ranges = (1...64).map { i in
+            QuotaWindow(id: "w\(i)", label: "窗口 \(i)", remainingPercent: i == 17 || i == 64 ? 9 : 80,
+                        resetsAt: now.addingTimeInterval(i == 17 || i == 64 ? 60 : 3600))
+        }
+        var current = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: ranges)
+        state.update(accounts: [account], readings: [account.id: current], preferences: preferences, now: now)
+        XCTAssertEqual(state.events.compactMap(\.windowID), ["w17", "w64"])
+        let time = now.addingTimeInterval(61)
+        current.lastSuccessAt = time
+        for i in [16, 63] {
+            current.windows[i].resetsAt = time.addingTimeInterval(600)
+            current.windows[i].remainingPercent = 100
+        }
+        state.update(accounts: [account], readings: [account.id: current], preferences: preferences, now: time)
+        XCTAssertEqual(state.events.filter { $0.kind == .reset }.compactMap(\.windowID), ["w17", "w64"])
+        XCTAssertEqual(state.previous.count, 65)
+        try state.validate()
+    }
+
+    func testSaturatedCatalogDoesNotCycleUnchangedWarningsThroughTheInbox() throws {
+        let many = (0..<140).map { index in
+            AccountConfig(provider: .snapshot, name: "Slot \(index)", method: .snapshotFile, location: "/fixture")
+        }
+        let windows = (1...16).map { QuotaWindow(id: "w\($0)", label: "窗口", remainingPercent: 0) }
+        let reading = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: windows)
+        let inputs = Dictionary(uniqueKeysWithValues: many.map { ($0.id, reading) })
+        var state = QuotaInsightState()
+        state.update(accounts: many, readings: inputs, preferences: preferences, now: now)
+        try state.validate()
+        let original = state.events.map(\.id)
+        XCTAssertEqual(original.count, 100)
+        state.update(accounts: many, readings: inputs, preferences: preferences, now: now.addingTimeInterval(10))
+        XCTAssertTrue(state.events.map(\.id) == original, "Unchanged observations must not replace the inbox again at capacity")
+        try state.validate()
+    }
+
     private let account = AccountConfig(provider: .snapshot, name: "Fixture", method: .snapshotFile, location: "/fixture.json")
     private let preferences = QuotaInsightPreferences()
     private let now = Date(timeIntervalSince1970: 1_793_145_600)

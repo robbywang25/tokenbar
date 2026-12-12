@@ -13,6 +13,27 @@ final class CalendarRedesignTests: XCTestCase {
                       location: "/fixture/unused.json", serviceLabel: service)
     }
 
+    func testCalendarUsesFullGrokBuildNameWithoutChangingGrokBotOrMenuPrefix() throws {
+        let native = AccountConfig(provider: .grok, name: "Local", method: .grokCLI, location: "/fixture/grok")
+        let now = instant("2026-12-12T03:00:00Z")
+        let cases = [(native, "Grok Build"), (account("Grok"), "Grok Build"),
+                     (account("Grok Build"), "Grok Build"), (account("grok build 2"), "Grok Build 2"),
+                     (account("Grok Bot"), "GrokBot"), (account("GrokBot 3"), "GrokBot 3"),
+                     (account("Claude Code"), "Claude")]
+        for (config, expected) in cases {
+            let reading = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
+                windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: 63,
+                                      resetsAt: now.addingTimeInterval(3_600))],
+                resetHistory: [QuotaResetRecord(id: "weekly", label: "每周", group: "default",
+                                                resetsAt: now.addingTimeInterval(-3_600))])
+            let model = ResetCalendarModel(accounts: [config], readings: [config.id: reading], now: now, identity: { $0.name })
+            XCTAssertEqual(model.events.map(\.service), [expected, expected])
+            XCTAssertEqual(model.upcomingDays(calendar: calendar("UTC")).flatMap(\.events).map(\.service), [expected])
+        }
+        XCTAssertEqual(native.menuAgentPrefix, "Grok")
+        XCTAssertEqual(account("Grok Build 2").menuAgentPrefix, "Grok 2")
+    }
+
     func testAgendaCrossesMonthAndYearAndGroupsBySelectedTimeZone() throws {
         let config = account("Codex")
         let now = instant("2026-12-31T12:00:00Z")

@@ -3,6 +3,239 @@ import XCTest
 @testable import TokenBar
 
 final class GodSyncTests: XCTestCase {
+    func testBoundedSyncBatchesKeepLayoutTogetherAndNeverLoseAnOversizedRecord() throws {
+        let settings = ["s:menuPresets", "s:menuQuotaSelection", "p:calendarTimeZone"]
+        var changes = Dictionary(uniqueKeysWithValues: settings.map { ($0, SyncJSON.object(["value": .string($0)])) })
+        for index in 0...5 {
+            changes["h:local:\(index)"] = .object(["payload": .string(String(repeating: "x", count: index == 3 ? 5_000 : 700))])
+        }
+        var journal = GodSyncJournal(pending: changes, initialized: true)
+        var document = GodSyncDocument()
+        var batches = 0
+        while !journal.pending.isEmpty && batches < 10 {
+            let patch = journal.patch(targetBytes: 1800)
+            XCTAssertFalse(patch.operations.isEmpty)
+            if batches == 0 { XCTAssertTrue(Set(settings).isSubset(of: Set(patch.operations.map(\.key)))) }
+            if try JSONEncoder().encode(patch).count > 1800 {
+                XCTAssertEqual(patch.operations.map(\.key), ["h:local:3"])
+            }
+            for op in patch.operations {
+                XCTAssertNil(document.records[op.key])
+                document.records[op.key] = op.value
+            }
+            document.revision += 1
+            XCTAssertTrue(journal.acknowledge(patch, document: document))
+            batches += 1
+        }
+        XCTAssertGreaterThan(batches, 1)
+        XCTAssertEqual(document.records, changes)
+        XCTAssertTrue(journal.pending.isEmpty)
+    }
+
+    func testAuthoritativeReadbackRetiresLostResponseButPreservesUnconfirmedEdits() {
+        let key = "a:god:fixture"
+        let observed = syncAccount(enabled: true, observed: 200)
+        var journal = GodSyncJournal(pending: [key: observed, "a:local:deleted": .null,
+            "p:refreshSeconds": preference("refreshSeconds", .number(30))], initialized: true)
+        journal.rebase(GodSyncDocument(revision: 3, records: [key: observed,
+            "p:refreshSeconds": preference("refreshSeconds", .number(15))]), switches: true)
+        journal.reconcileConfirmedRecords(switches: true)
+        XCTAssertNil(journal.pending[key])
+        XCTAssertEqual(journal.pending["a:local:deleted"], .null)
+        XCTAssertEqual(journal.pending["p:refreshSeconds"]?["value"], .number(30))
+    }
+
+    @MainActor
+    func testConflictUsesReturnedRevisionInsteadOfRefetchingIt() async throws {
+        let backend = SyncBackend()
+        SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture()
+        defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        backend.injectConflict = true
+        let reads = backend.syncReads
+        workspace.store.updateRefreshInterval(30)
+        await workspace.synchronize()
+        XCTAssertEqual(backend.syncReads - reads, 1, "The 409 already returned the authoritative document")
+        XCTAssertEqual(workspace.pendingRecordCount, 0)
+        XCTAssertEqual(backend.documents[fixture.userID]?.records["p:refreshSeconds"]?["value"], .number(30))
+        XCTAssertNil(workspace.syncMessage)
+    }
+
+    func testSyncProgressDistinguishesPendingEditsBackoffAndConfirmedSuccess() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-12T23:59:50Z"))
+        let retry = now.addingTimeInterval(30)
+        let blocked = GodSyncProgress(syncing: false, pending: 28, lastSynced: now, retryAt: retry, now: now, calendar: calendar)
+        XCTAssertEqual(blocked.title, "待同步 28 项")
+        XCTAssertEqual(blocked.nextAttempt, "下次尝试 12/13 00:00:20")
+        XCTAssertTrue(blocked.retryPending)
+        let active = GodSyncProgress(syncing: true, pending: 28, lastSynced: now, retryAt: retry, now: retry, calendar: calendar)
+        XCTAssertFalse(active.retryPending)
+        XCTAssertNil(active.nextAttempt)
+        XCTAssertEqual(active.title, "正在同步…")
+        let synced = GodSyncProgress(syncing: false, pending: 0, lastSynced: retry, retryAt: nil, now: retry, calendar: calendar)
+        XCTAssertEqual(synced.title, "上次同步 00:00:20")
+    }
+
+    @MainActor
+    func testQuotaReadAndSyncFailuresAreIndependentAndQueueSurvivesRestart() async throws {
+        let backend = SyncBackend()
+        SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture()
+        defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let first = fixture.workspace()
+        await first.authentication.restore()
+        XCTAssertEqual(first.pendingRecordCount, 0)
+        backend.rejectSyncData = true
+        first.store.setCalendarTimeZone("Asia/Tokyo")
+        await first.synchronize()
+        XCTAssertGreaterThan(first.pendingRecordCount, 0)
+        XCTAssertEqual(first.syncMessage, GodError.syncRejected.localizedDescription)
+        backend.quotaStatus = 502
+        await first.store.refreshScheduler.refresh()
+        XCTAssertNotNil(first.quotaMessage)
+        XCTAssertEqual(first.syncMessage, GodError.syncRejected.localizedDescription)
+        first.stop()
+        backend.rejectSyncData = false
+        let restarted = fixture.workspace()
+        defer { restarted.stop() }
+        await restarted.authentication.restore()
+        XCTAssertEqual(restarted.pendingRecordCount, 0)
+        XCTAssertEqual(backend.documents[fixture.userID]?.records["p:calendarTimeZone"]?["value"], .string("Asia/Tokyo"))
+        XCTAssertNotNil(restarted.quotaMessage)
+        XCTAssertNil(restarted.syncMessage)
+        backend.quotaStatus = 200
+        await restarted.store.refreshScheduler.refresh()
+        XCTAssertNil(restarted.quotaMessage)
+        restarted.authentication.signOut()
+        XCTAssertFalse(restarted.syncIsAvailable)
+        XCTAssertEqual(restarted.pendingRecordCount, 0)
+        XCTAssertNil(restarted.syncRetryAt)
+    }
+
+    @MainActor
+    func testOldNoticePayloadRetainsThresholdsAndMalformedRulesCannotPartiallyApply() throws {
+        let fixture = try SyncFixture()
+        defer { fixture.remove() }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        let store = workspace.store
+        var local = store.insightPreferences
+        local.thresholds = [46, 8]
+        local.expiryHours = 6
+        store.storeInsights.updateInsightPreferences(local)
+        var old = NoticePreferences()
+        old.resetHours = 2
+        let payload = try SyncJSON.encode(old)
+        let records: [String: SyncJSON] = [
+            "s:menuBarNoticePreferences": .object(["value": payload]),
+            "s:quotaInsightPreferences": .object(["value": try SyncJSON.encode(QuotaInsightPreferences())])
+        ]
+        try store.storeCloudSync.applyCloudRecords(records, switches: true)
+        XCTAssertEqual(store.insightPreferences, local)
+        XCTAssertEqual(store.noticePreferences, old)
+        var broken = try XCTUnwrap(payload.object)
+        broken["thresholds"] = .array([.number(74), .number(74)])
+        broken["newCycle"] = .bool(true)
+        XCTAssertThrowsError(try store.storeCloudSync.applyCloudRecords([
+            "s:menuBarNoticePreferences": .object(["value": .object(broken)])
+        ], switches: true))
+        XCTAssertEqual(store.noticePreferences, old)
+        XCTAssertEqual(store.insightPreferences, local)
+    }
+
+    func testAcknowledgementMustMatchPersistedProjectionAndRetainsNewerEdits() {
+        let key = "a:god:fixture"
+        let accepted = syncAccount(enabled: true, observed: 100)
+        var object = accepted.object!
+        var reading = object["reading"]!.object!
+        reading["category"] = .string("coding")
+        object["reading"] = .object(reading)
+        var journal = GodSyncJournal(pending: [key: .object(object)], initialized: true)
+        let patch = journal.patch()
+        XCTAssertEqual(patch.operations.first?.value, accepted)
+        journal.acknowledge(patch, document: GodSyncDocument(revision: 1, records: [key: accepted]))
+        XCTAssertTrue(journal.pending.isEmpty, "A trimmed legacy projection must not be sent forever")
+
+        journal.pending[key] = accepted
+        let next = journal.patch()
+        journal.acknowledge(next, document: GodSyncDocument(revision: 2, records: [:]))
+        XCTAssertEqual(journal.pending[key], accepted, "An empty success response cannot acknowledge a missing record")
+        journal.pending[key] = syncAccount(enabled: false, observed: 110)
+        journal.acknowledge(next, document: GodSyncDocument(revision: 2, records: [key: accepted]))
+        XCTAssertEqual(journal.pending[key]?["enabled"], .bool(false))
+    }
+
+    @MainActor
+    func testServerReturning200WithoutRecordKeepsQueueAndDoesNotReportSuccess() async throws {
+        let backend = SyncBackend()
+        SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture()
+        defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        let synced = try XCTUnwrap(workspace.lastSynced)
+        workspace.now = { synced.addingTimeInterval(30) }
+        workspace.store.updateRefreshInterval(60)
+        backend.ignorePatch = true
+        await workspace.synchronize()
+        XCTAssertEqual(workspace.lastSynced, synced)
+        XCTAssertNotNil(workspace.syncMessage)
+        let retry = try XCTUnwrap(workspace.syncRetryAt)
+        workspace.now = { retry }
+        backend.ignorePatch = false
+        await workspace.synchronize()
+        XCTAssertEqual(backend.documents[fixture.userID]?.records["p:refreshSeconds"]?["value"], .number(60))
+        XCTAssertNil(workspace.syncMessage)
+    }
+
+    @MainActor
+    func testNoticeRulesSyncAcrossClientsAndLocalFilteringStaysPrivate() async throws {
+        let backend = SyncBackend()
+        SyncURLProtocol.handler = { backend.respond($0) }
+        let a = try SyncFixture(), b = try SyncFixture()
+        defer { a.remove(); b.remove(); SyncURLProtocol.handler = nil }
+        let source = a.workspace(), target = b.workspace()
+        defer { source.stop(); target.stop() }
+        await source.authentication.restore()
+        await target.authentication.restore()
+        var recipient = target.store.insightPreferences
+        recipient.codingOnly = true
+        recipient.filter = .favorites
+        recipient.favorites = [try XCTUnwrap(target.store.accounts.first).id]
+        let writes = target.journalWriteCount
+        target.store.storeInsights.updateInsightPreferences(recipient)
+        XCTAssertEqual(target.journalWriteCount, writes)
+        let original = source.journalWriteCount
+        var rules = source.store.insightPreferences
+        rules.thresholds = [35, 15, 5]
+        rules.expiryHours = 48
+        source.store.storeInsights.updateInsightPreferences(rules)
+        XCTAssertGreaterThan(source.journalWriteCount, original, "Save an intent before the next scheduled sync")
+        await source.synchronize()
+        let payload = try XCTUnwrap(backend.documents[a.userID]?.records["s:menuBarNoticePreferences"]?["value"])
+        XCTAssertEqual(payload["thresholds"], .array([.number(35), .number(15), .number(5)]))
+        XCTAssertEqual(payload["expiryHours"], .number(48))
+        for key in ["favorites", "filter", "codingOnly", "localQuotaHistoryEnabled", "readAt"] {
+            XCTAssertNil(payload[key], key)
+        }
+        await target.synchronize()
+        recipient.thresholds = [35, 15, 5]
+        recipient.expiryHours = 48
+        XCTAssertEqual(target.store.insightPreferences, recipient)
+        target.setSyncSwitches(false)
+        rules.thresholds = [11]
+        source.store.storeInsights.updateInsightPreferences(rules)
+        await source.synchronize()
+        await target.synchronize()
+        XCTAssertEqual(target.store.insightPreferences, recipient)
+    }
+
     @MainActor
     func testMissingAccountFileCannotImplicitlyDeleteLocalReplicasDuringCatalogRediscovery() async throws {
         let backend = SyncBackend()
@@ -890,7 +1123,9 @@ private final class SyncBackend: @unchecked Sendable {
     let lock = NSLock()
     var documents: [String: GodSyncDocument] = [:]
     var injectConflict = false
+    private(set) var syncReads = 0
     var rejectSyncData = false
+    var ignorePatch = false
     var refreshCount = 0
     var tokenDelay: TimeInterval = 0
     var onRefresh: (() -> Void)?
@@ -931,11 +1166,16 @@ private final class SyncBackend: @unchecked Sendable {
             return user == SyncFixture.ownerID ? (200, json(quotas())) : (403, json(["error": "quotas_not_configured"]))
         case "/api/tokenbar/v1/sync":
             var document = documents[user] ?? GodSyncDocument()
+            if request.httpMethod == "GET" { syncReads += 1 }
             if request.httpMethod == "PATCH" {
+                if ignorePatch { return (200, try! JSONEncoder().encode(document)) }
                 if rejectSyncData { return (400, json(["error": "invalid_sync_data"])) }
                 let patch = try! JSONDecoder().decode(GodSyncPatch.self, from: request.httpBody ?? Data(reading: request.httpBodyStream!))
                 if injectConflict { injectConflict = false; document.revision += 1; documents[user] = document }
-                if patch.baseRevision != document.revision { return (409, json(["error": "conflict"])) }
+                if patch.baseRevision != document.revision {
+                    let state = try! SyncJSON.encode(document)
+                    return (409, try! JSONEncoder().encode(SyncJSON.object(["error": .string("conflict"), "state": state])))
+                }
                 for operation in patch.operations { document.records[operation.key] = operation.value }
                 document.revision += 1; documents[user] = document
             }

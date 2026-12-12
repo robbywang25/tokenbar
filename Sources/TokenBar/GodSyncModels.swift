@@ -50,6 +50,17 @@ struct GodSyncDocument: Codable, Equatable, Sendable {
                     (value == .null || value.object != nil)
               }) else { throw GodError.invalidResponse }
     }
+
+    static func conflictState(_ data: Data, newerThan revision: Int) -> GodSyncDocument? {
+        struct Conflict: Decodable {
+            let error: String
+            let state: GodSyncDocument
+        }
+        guard let conflict = try? JSONDecoder().decode(Conflict.self, from: data),
+              conflict.error == "conflict", conflict.state.revision > revision,
+              (try? conflict.state.validate()) != nil else { return nil }
+        return conflict.state
+    }
 }
 struct GodSyncOperation: Codable, Equatable { var key: String; var value: SyncJSON }
 struct GodSyncPatch: Codable { var baseRevision: Int; var operations: [GodSyncOperation] }
@@ -168,9 +179,34 @@ struct GodSyncJournal: Codable, Equatable, Sendable {
             if let old = document.records[key] { pending[key] = Self.mergeHistory(local: value, remote: old) }
         }
     }
-    func patch(switches: Bool = true) -> GodSyncPatch {
-        let operations = pending.keys.filter { switches || !$0.hasPrefix("s:") }.sorted().prefix(200).map { key in
-            GodSyncOperation(key: key, value: Self.sanitizedPendingValue(accountSwitchPolicy(pending[key]!, key: key, switches: switches), key: key))
+    /// A lost response may have committed some or all of a previous attempt.
+    /// Only the authoritative readback can retire those exact pending values.
+    mutating func reconcileConfirmedRecords(switches: Bool) {
+        for (key, value) in pending {
+            let allowed = accountSwitchPolicy(value, key: key, switches: switches)
+            guard remote.records[key] == Self.sanitizedPendingValue(allowed, key: key) else { continue }
+            pending.removeValue(forKey: key)
+            enabledEdits.remove(key)
+        }
+    }
+
+    func patch(switches: Bool = true, targetBytes: Int = 32 * 1024) -> GodSyncPatch {
+        // Large archives must not keep a user's switch or menu edit waiting.
+        // Never split a record, including a history exceeding the soft target.
+        let eligible = pending.keys.filter { switches || !$0.hasPrefix("s:") }.sorted()
+        let settings = eligible.filter { $0.hasPrefix("p:") || $0.hasPrefix("s:") }
+        let records = eligible.filter { $0.hasPrefix("a:") || $0.hasPrefix("h:") }
+        let encoder = JSONEncoder()
+        var bytes = 64 // envelope and maximum decimal revision
+        var operations: [GodSyncOperation] = []
+        for key in (settings + records).prefix(200) {
+            guard let pendingValue = pending[key] else { continue }
+            let value = accountSwitchPolicy(pendingValue, key: key, switches: switches)
+            let operation = GodSyncOperation(key: key, value: Self.sanitizedPendingValue(value, key: key))
+            let length = (try? encoder.encode(operation).count) ?? targetBytes
+            if !operations.isEmpty && operations.count >= settings.count && bytes + length > targetBytes { break }
+            operations.append(operation)
+            bytes += length + 1
         }
         return GodSyncPatch(baseRevision: remote.revision, operations: operations)
     }
@@ -180,11 +216,19 @@ struct GodSyncJournal: Codable, Equatable, Sendable {
         record["reading"] = .object(reading)
         return .object(record)
     }
-    mutating func acknowledge(_ patch: GodSyncPatch, document: GodSyncDocument) {
+    @discardableResult
+    mutating func acknowledge(_ patch: GodSyncPatch, document: GodSyncDocument) -> Bool {
+        // The server returns the committed document even for a no-op. A 200
+        // without the submitted values must leave the entire batch retryable.
+        guard document.revision >= patch.baseRevision,
+              patch.operations.allSatisfy({ document.records[$0.key] == $0.value }) else { return false }
         remote = document
-        for operation in patch.operations where pending[operation.key] == operation.value {
+        for operation in patch.operations {
+            guard let current = pending[operation.key],
+                  Self.sanitizedPendingValue(current, key: operation.key) == operation.value else { continue }
             pending.removeValue(forKey: operation.key); enabledEdits.remove(operation.key)
         }
+        return true
     }
     static func mergeHistory(local: SyncJSON, remote: SyncJSON) -> SyncJSON {
         guard var own = local.object, let other = remote.object,

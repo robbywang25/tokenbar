@@ -5,8 +5,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${TOKENBAR_DIST_DIR:-$ROOT_DIR/dist}"
 SIGN_IDENTITY="${TOKENBAR_SIGN_IDENTITY:--}"
-VERSION="${TOKENBAR_VERSION:-0.6.3}"
-BUILD_NUMBER="${TOKENBAR_BUILD_NUMBER:-36}"
+VERSION="${TOKENBAR_VERSION:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT_DIR/Resources/Info.plist")}"
+BUILD_NUMBER="${TOKENBAR_BUILD_NUMBER:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$ROOT_DIR/Resources/Info.plist")}"
 ARCHS=()
 WITH_WIDGET=false
 
@@ -20,8 +20,8 @@ The default builds for this Mac and signs ad hoc for local use.
 Developer ID Application signing identity. Ad-hoc builds stay menu-bar-only.
 
 Optional environment variables:
-  TOKENBAR_VERSION          Marketing version (default: 0.6.3)
-  TOKENBAR_BUILD_NUMBER     Bundle build number (default: 36)
+  TOKENBAR_VERSION          Marketing version (default: Resources/Info.plist)
+  TOKENBAR_BUILD_NUMBER     Bundle build number (default: Resources/Info.plist)
   TOKENBAR_DIST_DIR         Output directory (default: ./dist)
   TOKENBAR_SIGN_IDENTITY    Apple Development / Developer ID Application; default: -
 

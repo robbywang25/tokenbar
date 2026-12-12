@@ -69,6 +69,7 @@ struct QuotaInsightEvent: Codable, Identifiable, Equatable {
 
 struct QuotaInsightState: Codable, Equatable {
     private static let observationLimit = 2048
+    private static let receiptLimit = 4096
     struct Observation: Codable, Equatable {
         var identity: String
         var status: ReadingStatus
@@ -85,8 +86,10 @@ struct QuotaInsightState: Codable, Equatable {
     var readAt: Date? = nil
 
     func validate() throws {
-        func hash(_ value: String) -> Bool { value.range(of: "\\A[a-f0-9]{64}\\z", options: .regularExpression) != nil }
-        guard seen.count <= 4096, previous.count <= Self.observationLimit, events.count <= 100, notified.count <= 100,
+        func hash(_ value: String) -> Bool {
+            value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }
+        guard seen.count <= Self.receiptLimit, previous.count <= Self.observationLimit, events.count <= 100, notified.count <= 100,
               identities.count <= 1000, sourceIdentities.count <= 1000, verifiedEmails.count <= 1000,
               identities.values.allSatisfy(hash), sourceIdentities.values.allSatisfy(hash), verifiedEmails.values.allSatisfy(hash),
               seen.allSatisfy({ hash($0.key) && ResetCalendarInstant.isValid($0.value) }),
@@ -102,10 +105,12 @@ struct QuotaInsightState: Codable, Equatable {
         return fallback ?? digest(account.id.uuidString + "|" + AccountEmail.sourceSignature(account))
     }
     private static func digest(_ value: String) -> String {
-        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: Data(value.utf8)).hexString
     }
 
-    mutating func update(accounts: [AccountConfig], readings: [UUID: AccountReading], preferences: QuotaInsightPreferences, now: Date) {
+    @discardableResult
+    mutating func update(accounts: [AccountConfig], readings: [UUID: AccountReading], preferences: QuotaInsightPreferences, now: Date) -> Bool {
+        var capacityReached = false
         let cutoff = now.addingTimeInterval(-45 * 86_400)
         seen = seen.filter { $0.value >= cutoff && $0.value <= now.addingTimeInterval(ObservationClock.futureTolerance) }
         let configuredIDs = Set(accounts.map(\.id))
@@ -121,7 +126,7 @@ struct QuotaInsightState: Codable, Equatable {
         var remainingSlots = Self.observationLimit - activeIDs.count
         func retain(_ key: String, _ value: Observation) {
             if next[key] == nil {
-                guard remainingSlots > 0 else { return }
+                guard remainingSlots > 0 else { capacityReached = true; return }
                 remainingSlots -= 1
             }
             next[key] = value
@@ -155,9 +160,9 @@ struct QuotaInsightState: Codable, Equatable {
                 for (key, value) in previousByPrefix[prefix] ?? [] where key != authKey && value.identity == who { retain(key, value) }
                 continue
             }
-            for window in reading.visibleWindows.prefix(16) {
+            for window in reading.visibleWindows.prefix(64) {
                 guard let remaining = Self.insightPercent(window) else { continue }
-                let key = account.id.uuidString + "/" + (QuotaWindowSemantics(window)?.selectionKey ?? window.id)
+                let key = prefix + (QuotaWindowSemantics(window)?.selectionKey ?? window.id)
                 let old = previous[key].flatMap { $0.identity == who ? $0 : nil }
                 let reset = window.resetsAt
                 // A freshly fetched envelope can still contain a pre-reset sample.
@@ -181,7 +186,11 @@ struct QuotaInsightState: Codable, Equatable {
                     if remaining > Double(threshold + 2) { seen.removeValue(forKey: id) }
                     else if remaining <= Double(threshold) && seen[id] == nil { crossed.append((threshold, id)) }
                 }
-                if let severe = crossed.min(by: { $0.0 < $1.0 }) {
+                // Keep active latches instead of truncating by date after emission.
+                // Otherwise a full catalog replays the discarded warnings every poll.
+                if seen.count + crossed.count > Self.receiptLimit {
+                    capacityReached = true
+                } else if let severe = crossed.min(by: { $0.0 < $1.0 }) {
                     let eventID = Self.digest(severe.1 + "|" + String(now.timeIntervalSince1970))
                     if eventIDs.insert(eventID).inserted {
                         events.append(QuotaInsightEvent(id: eventID, accountID: account.id, identity: who, windowID: window.id,
@@ -201,7 +210,7 @@ struct QuotaInsightState: Codable, Equatable {
         previous = next
         events = Array(events.filter { configuredIDs.contains($0.accountID) && identities[$0.accountID] == $0.identity && $0.createdAt >= cutoff }.suffix(100))
         let retainedIDs = Set(events.map(\.id)); notified.formIntersection(retainedIDs)
-        if seen.count > 4096 { seen = Dictionary(uniqueKeysWithValues: seen.sorted { $0.value > $1.value }.prefix(4096).map { ($0.key, $0.value) }) }
+        return capacityReached || seen.count == Self.receiptLimit
     }
 
     private static func insightPercent(_ window: QuotaWindow) -> Double? {
@@ -251,7 +260,8 @@ struct QuotaInsightState: Codable, Equatable {
                                key: String, now: Date, deadline: Date? = nil, eventIDs: inout Set<String>) {
         let id = Self.digest(key)
         guard seen[id] == nil else { return }
-        seen[id] = now
+        if seen.count < Self.receiptLimit { seen[id] = now }
+        else if kind != .authentication { return }
         eventIDs.insert(id)
         events.append(QuotaInsightEvent(id: id, accountID: account.id, identity: who, windowID: window, kind: kind,
             createdAt: now, remaining: nil, threshold: nil, deadline: deadline))

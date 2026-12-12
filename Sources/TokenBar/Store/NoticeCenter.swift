@@ -237,7 +237,7 @@ final class NoticeCenter {
         var value: String = accountID.uuidString + "/" + (window ?? "")
         value += "@" + String(cycle.timeIntervalSince1970) + "|" + kind.rawValue
         if let threshold { value += "|" + String(threshold) }
-        return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        return SHA256.hash(data: Data(value.utf8)).hexString
     }
 
     private func migrateReceipts(insightState: QuotaInsightState) {

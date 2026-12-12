@@ -4,6 +4,39 @@ import XCTest
 @testable import TokenBar
 
 final class GodRetryAfterTests: XCTestCase {
+    @MainActor
+    func testSyncTimeoutAfterCommitIsRecoveredFromReadbackWithoutResubmission() async throws {
+        let backend = GodRetryBackend()
+        GodRetryURLProtocol.handler = { backend.respond($0) }
+        let fixture = try GodRetryFixture()
+        defer { fixture.remove(); GodRetryURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        let last = workspace.lastSynced
+        workspace.store.updateRefreshInterval(120)
+        var writes = 0
+        GodRetryURLProtocol.handler = { request in
+            let result = backend.respond(request)
+            if request.httpMethod == "PATCH" {
+                writes += 1
+                throw URLError(.timedOut)
+            }
+            return result
+        }
+        await workspace.synchronize()
+        XCTAssertEqual(workspace.syncMessage, GodError.timedOut.localizedDescription)
+        XCTAssertGreaterThan(workspace.pendingRecordCount, 0)
+        XCTAssertEqual(workspace.lastSynced, last)
+        let retry = try XCTUnwrap(workspace.syncRetryAt)
+        workspace.now = { retry }
+        await workspace.synchronize()
+        XCTAssertNil(workspace.syncMessage)
+        XCTAssertEqual(workspace.lastSynced, retry)
+        XCTAssertEqual(workspace.pendingRecordCount, 0)
+        XCTAssertEqual(writes, 1)
+    }
+
     func testGodHTTPPreservesRetryDeadlineForDeltaAndHTTPDate() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [GodRetryURLProtocol.self]

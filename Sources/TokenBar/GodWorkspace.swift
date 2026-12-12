@@ -8,9 +8,16 @@ final class GodWorkspace: ObservableObject {
     @Published private(set) var syncSwitches = true
     @Published private(set) var isSyncing = false
     @Published private(set) var syncMessage: String?
+    @Published private(set) var quotaMessage: String?
+    @Published private(set) var pendingRecordCount = 0
     @Published private(set) var lastSynced: Date?
     @Published private(set) var catalogMetadata: ServerTokenCatalog?
     let authentication: GodAuthentication
+
+    var syncIsAvailable: Bool {
+        !store.isDemo && !store.isStopped && !isSyncing && !preparing && !journalReadFailed &&
+            profile != nil && authentication.hasSession
+    }
 
     var accountWebURL: URL {
         authentication.token?.configuration.resolvedAccountWebURL ?? URL(string: "https://account.robby.wang/")!
@@ -24,11 +31,15 @@ final class GodWorkspace: ObservableObject {
     private var applying = false
     private var preparing = false
     private var journalReadFailed = false
-    private var journal = GodSyncJournal()
+    private var journal = GodSyncJournal() {
+        didSet {
+            if pendingRecordCount != journal.pending.count { pendingRecordCount = journal.pending.count }
+        }
+    }
     private var persistedJournal: GodSyncJournal?
     private(set) var journalWriteCount = 0
     private(set) var syncFailures = 0
-    private(set) var syncRetryAt: Date?
+    @Published private(set) var syncRetryAt: Date?
     var now: () -> Date = Date.init
     private var canonicalAccounts: [String: SyncJSON] = [:]
     private var sharedAccounts: [String: SyncJSON] = [:]
@@ -101,7 +112,7 @@ final class GodWorkspace: ObservableObject {
         persistedJournal = loaded.existed && !loaded.failed ? loaded.journal : nil
         syncFailures = 0; syncRetryAt = nil
         profile = directory; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
-        isSyncing = false; applying = false; lastSynced = nil; syncMessage = nil
+        isSyncing = false; applying = false; lastSynced = nil; syncMessage = nil; quotaMessage = nil
         if journal.initialized, !journalReadFailed,
            !FileManager.default.fileExists(atPath: directory.appendingPathComponent("accounts.json").path) {
             // Catalog discovery may recreate accounts.json before the first sync.
@@ -221,6 +232,7 @@ final class GodWorkspace: ObservableObject {
         do {
             let response = try await authentication.request(path: range.godPath, limit: ProviderClient.maximumBytes)
             if response.status == 429 || response.status == 503 {
+                quotaMessage = response.status == 429 ? "工作台暂时限制读取频率，稍后自动刷新。" : "工作台额度暂不可用，稍后自动刷新。"
                 return .rateLimited(retryAfter: response.retryAt.map { max(0, $0.timeIntervalSinceNow) })
             }
             guard response.status == 200 else { throw response.status == 403 ? GodError.denied : .unavailable }
@@ -243,13 +255,15 @@ final class GodWorkspace: ObservableObject {
             if let source = store.snapshotSources.first(where: { $0.id == Self.godID }) {
                 try store.storeCloudSync.promoteSyncedGodAccounts(Set(records.keys.map { String($0.dropFirst(2)) }), source: source.connection)
             }
+            if quotaMessage != nil { quotaMessage = nil }
             return nil
         } catch is CancellationError { return .unavailable }
         catch {
             guard epoch == run else { return nil }
             if error as? GodError == .signedOut { authentication.signOut() }
             else if error as? GodError == .denied { quarantineQuotas() }
-            else { syncMessage = GodError.unavailable.localizedDescription }
+            else if error as? GodError == .timedOut { quotaMessage = "工作台额度刷新超时，旧读数保留原采集时间。" }
+            else { quotaMessage = "工作台额度暂时无法刷新，旧读数保留原采集时间。" }
             return error as? GodError == .signedOut || error as? GodError == .denied ? .needsAuth : .unavailable
         }
     }
@@ -258,7 +272,7 @@ final class GodWorkspace: ObservableObject {
         canonicalAccounts = [:]
         store.accountRegistry.setQuotaSourceAuthorization(Self.godID, allowed: false)
         store.setCloudCatalog(nil, sourceID: Self.godID)
-        syncMessage = "额度授权暂不可用，稍后刷新会重新验证。"
+        quotaMessage = "额度授权暂不可用，稍后刷新会重新验证。"
     }
 
     private func localRecords() throws -> [String: SyncJSON] {
@@ -313,22 +327,36 @@ final class GodWorkspace: ObservableObject {
     }
 
     func synchronize(seeds: [String: SyncJSON] = [:]) async {
-        guard !store.isDemo, !isSyncing, !preparing, !journalReadFailed, profile != nil, authentication.hasSession else { return }
+        guard syncIsAvailable else { return }
         guard syncRetryAt.map({ $0 <= now() }) ?? true else { return }
         let run = epoch
         var serverRetryAt: Date?
         isSyncing = true
         defer { if epoch == run { isSyncing = false } }
         do {
-            if journal.initialized { journal.capture(try localRecords(), switches: syncSwitches) }
+            if journal.initialized {
+                if !store.storePersistence.hasCompleteAccountList { journal.forgetMissingLocalBindings() }
+                journal.capture(try localRecords(), switches: syncSwitches)
+                // Persist intent even if the first GET fails or the app exits during it.
+                try persistJournal()
+            }
+            var nextDocument: GodSyncDocument?
             for attempt in 0..<4 {
                 serverRetryAt = nil
-                let response = try await authentication.request(path: "/sync")
-                guard epoch == run, !store.isDemo else { return }
-                serverRetryAt = response.retryAt
-                guard response.status == 200 else { throw GodError.unavailable }
-                let remote = try JSONDecoder().decode(GodSyncDocument.self, from: response.data); try remote.validate()
+                let remote: GodSyncDocument
+                if let newest = nextDocument {
+                    remote = newest
+                    nextDocument = nil
+                } else {
+                    let response = try await authentication.request(path: "/sync")
+                    guard epoch == run, !store.isDemo else { return }
+                    serverRetryAt = response.retryAt
+                    guard response.status == 200 else { throw GodError.unavailable }
+                    remote = try JSONDecoder().decode(GodSyncDocument.self, from: response.data)
+                    try remote.validate()
+                }
                 journal.rebase(remote, switches: syncSwitches)
+                journal.reconcileConfirmedRecords(switches: syncSwitches)
                 if !journal.initialized {
                     if remote.revision == 0 {
                         journal.pending = seeds.filter { syncSwitches || !$0.key.hasPrefix("s:") }
@@ -352,6 +380,9 @@ final class GodWorkspace: ObservableObject {
                 serverRetryAt = result.retryAt
                 if result.status == 409 {
                     if attempt == 3 { throw GodError.unavailable }
+                    // Current servers already send the authoritative revision. Older
+                    // servers with an empty conflict envelope still need another GET.
+                    nextDocument = GodSyncDocument.conflictState(result.data, newerThan: patch.baseRevision)
                     continue
                 }
                 if result.status == 400,
@@ -361,11 +392,12 @@ final class GodWorkspace: ObservableObject {
                 }
                 guard result.status == 200 else { throw GodError.unavailable }
                 let accepted = try JSONDecoder().decode(GodSyncDocument.self, from: result.data); try accepted.validate()
-                journal.acknowledge(patch, document: accepted)
+                guard journal.acknowledge(patch, document: accepted) else { throw GodError.invalidResponse }
                 try applyRemote(accepted.records.filter { journal.pending[$0.key] == nil }, run: run)
                 journal.baseline = try localRecords(); try persistJournal()
-                syncSucceeded()
-                if journal.pending.isEmpty { return }
+                if journal.pending.isEmpty { syncSucceeded(); return }
+                // The complete response is also the base of the next batch.
+                nextDocument = accepted
             }
             syncMessage = "剩余内容将在下次同步继续。"
         } catch is CancellationError { }
@@ -421,7 +453,7 @@ final class GodWorkspace: ObservableObject {
         epoch += 1; stopSyncSchedule(); editTask?.cancel(); editTask = nil
         persistedJournal = nil; syncFailures = 0; syncRetryAt = nil
         profile = nil; journal = GodSyncJournal(); journalReadFailed = false; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
-        isSyncing = false; preparing = false; applying = false; lastSynced = nil; syncMessage = nil; syncSwitches = true
+        isSyncing = false; preparing = false; applying = false; lastSynced = nil; syncMessage = nil; quotaMessage = nil; syncSwitches = true
         store.reloadProfile(StoreProfile(directory: base, defaults: localDefaults))
         if startTimers {
             let run = epoch

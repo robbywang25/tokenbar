@@ -40,7 +40,12 @@ final class StoreCloudSync {
         func preference(_ name: String, _ value: SyncJSON) { records["p:" + name] = .object(["kind": .string("preference"), "name": .string(name), "value": value]) }
         func setting(_ name: String, _ value: SyncJSON) { records["s:" + name] = .object(["kind": .string("switch"), "name": .string(name), "value": value]) }
         preference("refreshSeconds", .number(store.refreshSeconds)); preference("calendarTimeZone", .string(store.calendarTimeZoneID))
-        setting("menuBarNoticePreferences", try SyncJSON.encode(store.noticePreferences))
+        // Only the two rules live outside NoticePreferences. Never serialize
+        // the entire insight preferences, which include local account UUIDs.
+        guard var notices = try SyncJSON.encode(store.noticePreferences).object else { throw GodError.storage }
+        notices["thresholds"] = try SyncJSON.encode(store.insightPreferences.thresholds)
+        notices["expiryHours"] = .number(Double(store.insightPreferences.expiryHours))
+        setting("menuBarNoticePreferences", .object(notices))
         setting("showsAgentPrefix", .bool(store.showsAgentPrefix)); setting("expiryAlertsEnabled", .bool(store.expiryAlertsEnabled))
         setting("menuQuotaSelection", try MenuPresetsSync.encodeMenuSelection(store: store))
         try store.menuPresetsController.requireReadable()
@@ -87,15 +92,7 @@ final class StoreCloudSync {
         store.storePersistence.persistResetCalendarHistoryIfNeeded()
         guard switches else { store.menuPresetsController.completeInitialCloudApply(); store.publishWidgetSnapshot(); return }
         if let value = records["s:showsAgentPrefix"]?["value"]?.bool { store.menuBarPresenter.setShowsAgentPrefix(value) }
-        if let value = records["s:expiryAlertsEnabled"]?["value"]?.bool { store.storeInsights.setExpiryAlertsEnabled(value) }
-        if let value = records["s:quotaInsightPreferences"]?["value"], let preferences = try? value.decode(QuotaInsightPreferences.self) {
-            var local = store.insightPreferences
-            local.passiveNotices = preferences.passiveNotices
-            local.quietStart = preferences.quietStart; local.quietEnd = preferences.quietEnd
-            local.thresholds = preferences.thresholds; local.expiryHours = preferences.expiryHours
-            store.storeInsights.updateInsightPreferences(local)
-        }
-        if let value = records["s:menuBarNoticePreferences"]?["value"], let preferences = try? value.decode(NoticePreferences.self) { store.storeInsights.updateNoticePreferences(preferences) }
+        try applyNoticeRules(records)
         var updated = store.accounts
         let legacyEnabled = records["s:enabledAccounts"]?["value"]?.object ?? [:]
         for index in updated.indices {
@@ -136,6 +133,31 @@ final class StoreCloudSync {
         store.menuPresetsController.completeInitialCloudApply()
         store.publishWidgetSnapshot()
     }
+    private func applyNoticeRules(_ records: [String: SyncJSON]) throws {
+        var local = store.insightPreferences
+        if let payload = records["s:menuBarNoticePreferences"]?["value"] {
+            let notices = try payload.decode(NoticePreferences.self)
+            // Older unified records do not carry either rule. Keep this Mac's
+            // values until an explicit choice arrives from a newer client.
+            if let levels = payload["thresholds"] { local.thresholds = try levels.decode([Int].self) }
+            if let advance = payload["expiryHours"] { local.expiryHours = try advance.decode(Int.self) }
+            let normalized = local.normalized()
+            guard local.thresholds.count == normalized.thresholds.count,
+                  local.expiryHours == normalized.expiryHours, notices == notices.normalized() else { throw GodError.invalidResponse }
+            store.storeInsights.updateInsightPreferences(normalized)
+            store.storeInsights.updateNoticePreferences(notices)
+        } else {
+            if let flag = records["s:expiryAlertsEnabled"]?["value"]?.bool { store.storeInsights.setExpiryAlertsEnabled(flag) }
+            if let payload = records["s:quotaInsightPreferences"]?["value"] {
+                let legacy = try payload.decode(QuotaInsightPreferences.self)
+                local.passiveNotices = legacy.passiveNotices
+                local.quietStart = legacy.quietStart; local.quietEnd = legacy.quietEnd
+                local.thresholds = legacy.thresholds; local.expiryHours = legacy.expiryHours
+                store.storeInsights.updateInsightPreferences(local)
+            }
+        }
+    }
+
     func promoteSyncedGodAccounts(_ known: Set<String>, source: AccountConfig) throws {
         try store.storePersistence.requireWritableAccounts()
         var changed = false

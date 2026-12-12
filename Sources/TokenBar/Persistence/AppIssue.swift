@@ -8,7 +8,7 @@ struct AppIssue: Identifiable, Equatable {
         case readingCacheUnreadable, readingCacheWriteFailed
         case legacyReadingsUnreadable, legacyMenuReadingsUnreadable, legacyAccountEmailsUnreadable
         case resetHistoryUnreadable, resetHistoryWriteFailed
-        case insightsUnreadable, insightsWriteFailed
+        case insightsUnreadable, insightsWriteFailed, insightCapacity
         case noticeReceiptsUnreadable, noticeReceiptsWriteFailed
         case localHistoryUnreadable, localHistoryWriteFailed
         case launchAtLoginFailed, localConnectionFailed

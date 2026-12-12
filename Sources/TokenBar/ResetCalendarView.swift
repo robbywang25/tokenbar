@@ -197,10 +197,14 @@ struct ResetCalendarView: View {
         let observation = event.observationText(at: store.now, calendar: calendar)
         return VStack(alignment: .leading, spacing: 2) {
             let time = Text(event.resetTime(calendar: calendar)).monospacedDigit()
-            let service = Text(event.service).lineLimit(1).minimumScaleFactor(0.8)
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 5) { time; service }
-                VStack(alignment: .leading, spacing: 2) { time; service }
+                HStack(spacing: 5) { time; Text(event.service) }
+                    .fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 2) {
+                    time
+                    Text(event.service).lineLimit(event.service.count > 8 ? 2 : 1).minimumScaleFactor(0.8)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .foregroundStyle(live ? PanelStyle.tint : .secondary)
             .font(.system(size: 11, weight: .semibold))

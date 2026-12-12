@@ -1,11 +1,12 @@
 import Foundation
 
 enum GodError: Error, LocalizedError, Equatable {
-    case invalidResponse, unavailable, signedOut, denied, expired, conflict, storage, syncRejected
+    case invalidResponse, unavailable, timedOut, signedOut, denied, expired, conflict, storage, syncRejected
     var errorDescription: String? {
         switch self {
         case .invalidResponse: return "工作台返回的数据未通过校验。"
         case .unavailable: return "暂时无法连接工作台，稍后会重试。"
+        case .timedOut: return "工作台响应超时，稍后会自动重试。"
         case .signedOut: return "请重新登录 God 工作台。"
         case .denied: return "此次登录未获授权。"
         case .expired: return "登录确认已过期，请重新开始。"
@@ -101,7 +102,12 @@ private final class GodHTTPRequest: NSObject, PooledHTTPTaskHandler, @unchecked 
     }
     func didComplete(error: Error?, task: URLSessionTask) {
         lock.lock(); let response = GodHTTPResponse(status: status, data: data, retryAt: retryAt); lock.unlock()
-        finish(error == nil ? .success(response) : .failure(GodError.unavailable), abortTask: false)
+        if let error {
+            let failure: GodError = (error as? URLError)?.code == .timedOut ? .timedOut : .unavailable
+            finish(.failure(failure), abortTask: false)
+        } else {
+            finish(.success(response), abortTask: false)
+        }
     }
     func willRedirect(task: URLSessionTask, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil); finish(.failure(GodError.invalidResponse), abortTask: true)

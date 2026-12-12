@@ -1,6 +1,32 @@
 import AppKit
 import SwiftUI
 
+struct GodSyncProgress: Equatable {
+    let title: String
+    let nextAttempt: String?
+    let retryPending: Bool
+
+    init(syncing: Bool, pending: Int, lastSynced: Date?, retryAt: Date?, now: Date, calendar: Calendar = .current) {
+        func time(_ date: Date) -> String {
+            let parts = calendar.dateComponents([.month, .day, .hour, .minute, .second], from: date)
+            let prefix = calendar.isDate(date, inSameDayAs: now) ? "" : "\(parts.month ?? 0)/\(parts.day ?? 0) "
+            return prefix + String(format: "%02d:%02d:%02d", parts.hour ?? 0, parts.minute ?? 0, parts.second ?? 0)
+        }
+        if let retryAt, retryAt > now, !syncing {
+            nextAttempt = "下次尝试 " + time(retryAt)
+            retryPending = true
+        } else {
+            nextAttempt = nil
+            retryPending = false
+        }
+        if syncing { title = "正在同步…" }
+        else if pending > 0 { title = "待同步 \(pending) 项" }
+        else if retryPending { title = "等待重试" }
+        else if let lastSynced { title = "上次同步 " + time(lastSynced) }
+        else { title = "等待同步" }
+    }
+}
+
 struct GodAccountView: View {
     @ObservedObject var cloud: GodWorkspace
     @ObservedObject var authentication: GodAuthentication
@@ -24,20 +50,17 @@ struct GodAccountView: View {
                 }
             }
             if authentication.user != nil {
-                Toggle("同步菜单栏开关状态", isOn: Binding(get: { cloud.syncSwitches }, set: { cloud.setSyncSwitches($0) }))
-                    .controlSize(.small)
-                HStack {
-                    if cloud.isSyncing { ProgressView().controlSize(.mini); Text("正在同步").font(.caption) }
-                    else if let time = cloud.lastSynced { Text("已同步 · " + time.formatted(.dateTime.hour().minute())).font(.caption).foregroundStyle(.secondary) }
-                    else { Text("等待同步").font(.caption).foregroundStyle(.secondary) }
-                    Spacer()
-                    Button("立即同步") {
-                        Task {
-                            guard cloud.store.profileGeneration == generation, !cloud.store.isStopped else { return }
-                            await cloud.synchronize()
-                        }
-                    }.disabled(cloud.isSyncing)
-                    Button("退出登录") { authentication.signOut() }.buttonStyle(.link)
+                Toggle("同步账号开关、菜单栏与提醒", isOn: Binding(get: { cloud.syncSwitches }, set: {
+                    guard cloud.store.profileGeneration == generation, !cloud.store.isStopped else { return }
+                    cloud.setSyncSwitches($0)
+                }))
+                .controlSize(.small)
+                if let retry = cloud.syncRetryAt {
+                    TimelineView(.explicit([Date(), retry].sorted())) { context in
+                        syncControls(at: context.date, generation: generation)
+                    }
+                } else {
+                    syncControls(at: Date(), generation: generation)
                 }
                 if !cloud.syncSwitches {
                     Text("账号资料和历史仍会同步，开关布局保留在此设备。")
@@ -93,12 +116,43 @@ struct GodAccountView: View {
                 } label: { Label("使用 God Passkey 登录", systemImage: "person.badge.key.fill") }
                 .buttonStyle(.borderedProminent)
             }
-            if let message = configurationError ?? authentication.message ?? cloud.syncMessage {
+            if let message = configurationError ?? authentication.message {
                 Text(message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let problem = cloud.syncMessage {
+                Text(problem).font(.caption).foregroundStyle(PanelStyle.caution).fixedSize(horizontal: false, vertical: true)
+            }
+            if let problem = cloud.quotaMessage {
+                Text(problem).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
         .onChange(of: authentication.connection?.origin) { _, saved in
             if let saved, !saved.isEmpty { origin = saved }
+        }
+    }
+
+    private func syncControls(at date: Date, generation: Int) -> some View {
+        let progress = GodSyncProgress(syncing: cloud.isSyncing, pending: cloud.pendingRecordCount,
+                                       lastSynced: cloud.lastSynced, retryAt: cloud.syncRetryAt, now: date)
+        return HStack(spacing: 10) {
+            if cloud.isSyncing { ProgressView().controlSize(.mini) }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(progress.title).font(.caption).foregroundStyle(.secondary)
+                if let retry = progress.nextAttempt {
+                    Text(retry).font(.caption2).foregroundStyle(PanelStyle.caution)
+                }
+            }
+            .monospacedDigit()
+            Spacer(minLength: 0)
+            Button("立即同步") {
+                Task {
+                    guard cloud.store.profileGeneration == generation, !cloud.store.isStopped else { return }
+                    await cloud.synchronize()
+                }
+            }
+            .disabled(!cloud.syncIsAvailable || progress.retryPending)
+            .help(progress.nextAttempt ?? "立即同步此工作台的改动")
+            Button("退出登录") { authentication.signOut() }.buttonStyle(.link)
         }
     }
 
