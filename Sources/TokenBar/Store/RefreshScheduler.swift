@@ -346,6 +346,7 @@ final class RefreshScheduler {
         store.accountRegistry.rememberAccountEmails()
         store.menuBarPresenter.rememberMenuChoices()
         store.storePersistence.persistReadings()
+        store.flushLocalHistory(ifDue: true)
         store.storePersistence.persistResetCalendarHistoryIfNeeded()
         guard store.revision == currentRevision, store.profileGeneration == generation else { return }
         store.now = Date()

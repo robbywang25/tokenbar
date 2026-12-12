@@ -10,6 +10,7 @@ struct AppIssue: Identifiable, Equatable {
         case resetHistoryUnreadable, resetHistoryWriteFailed
         case insightsUnreadable, insightsWriteFailed
         case noticeReceiptsUnreadable, noticeReceiptsWriteFailed
+        case localHistoryUnreadable, localHistoryWriteFailed
         case launchAtLoginFailed, localConnectionFailed
     }
     let key: Key

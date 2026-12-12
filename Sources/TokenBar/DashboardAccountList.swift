@@ -4,6 +4,7 @@ import TokenBarWidgetShared
 struct DashboardAccountGroup: Identifiable {
     let id: String
     var accounts: [AccountConfig]
+    var freshCount = 0
 
     var title: String { ProviderDisplayMetadata.groupTitle(id) }
 }
@@ -49,6 +50,7 @@ struct DashboardAccountList {
                 groups.append(DashboardAccountGroup(id: provider, accounts: []))
             }
             groups[groups.count - 1].accounts.append(account)
+            if reading?.isFresh(at: now) == true { groups[groups.count - 1].freshCount += 1 }
         }
     }
 

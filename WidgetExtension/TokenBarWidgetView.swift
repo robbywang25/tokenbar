@@ -8,16 +8,18 @@ struct TokenBarWidgetView: View {
     let entry: TokenBarWidgetEntry
     var familyOverride: WidgetFamily? = nil
     @Environment(\.widgetFamily) private var widgetFamily
+    @Environment(\.colorScheme) private var colorScheme
     private var family: WidgetFamily { familyOverride ?? widgetFamily }
 
     var body: some View {
+        let visible = accounts
         Group {
-            if accounts.isEmpty {
+            if visible.isEmpty {
                 emptyState
-            } else if family == .systemSmall, let account = accounts.first {
+            } else if family == .systemSmall, let account = visible.first {
                 smallAccount(account)
             } else {
-                accountList
+                accountList(visible)
             }
         }
         .privacySensitive()
@@ -30,62 +32,54 @@ struct TokenBarWidgetView: View {
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text("TokenBar").font(.system(size: 12, weight: .semibold, design: .rounded))
-            Spacer(minLength: 0)
-            Text("—").font(.system(size: 28, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
-            Text("打开 TokenBar\n查看账号状态")
-                .font(.system(size: 12, weight: .medium)).lineSpacing(2)
-            Spacer(minLength: 0)
+            heading
+            VStack(spacing: 5) {
+                Text("—").font(.system(size: 28, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
+                Text("打开 TokenBar\n查看账号状态")
+                    .font(.system(size: 12, weight: .medium)).lineSpacing(2)
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 
     private var heading: some View {
-        HStack {
-            Text("TokenBar").font(.system(size: 10, weight: .semibold, design: .rounded))
-            Spacer(minLength: 4)
-            if entry.snapshot.accountCount > accounts.count {
-                Text("另 \(entry.snapshot.accountCount - accounts.count) 个")
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
+        HStack(spacing: 4) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                Capsule().frame(width: 10, height: 2)
+                Capsule().frame(width: 6, height: 2)
+                Capsule().frame(width: 8, height: 2)
             }
+            .foregroundStyle(accent).accessibilityHidden(true)
+            Text("TokenBar").font(.system(size: 10, weight: .bold, design: .rounded))
         }
     }
 
     private func smallAccount(_ account: TokenBarWidgetAccount) -> some View {
-        let metrics = account.displayMetrics(limit: family == .systemLarge ? 3 : 2)
+        let metrics = account.displayMetrics(limit: 2)
         return VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 4) {
-                Text("TokenBar").font(.system(size: 10, weight: .semibold, design: .rounded))
+                heading
                 Spacer(minLength: 0)
-                Text(service(account)).font(.system(size: 8)).foregroundStyle(.secondary).lineLimit(1)
+                Text(service(account)).font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.8)
             }
-            Text(identity(account)).font(.system(size: 12, weight: .semibold))
-                .lineLimit(2).truncationMode(.middle)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 2)
+            identityLabel(account, size: 12).padding(.top, 2)
             urgencyLine(account, fontSize: 9)
             Spacer(minLength: 0)
             if let primary = metrics.first {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(primary.label).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    metricValue(primary, account: account, prominent: true)
-                }
-                quotaProgress(primary, account: account)
-                    .padding(.vertical, 2)
-                resetTime(primary, account: account, fontSize: 8, compact: false)
-                if metrics.count > 1 {
+                ForEach(metrics) { metric in
+                    let prominent = metric.id == primary.id
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(metrics[1].label).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
-                            .fixedSize(horizontal: false, vertical: true)
+                        Text(metric.label).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                            .minimumScaleFactor(0.85).foregroundStyle(.secondary)
                         Spacer(minLength: 0)
-                        metricValue(metrics[1], account: account, prominent: false)
+                        metricValue(metric, account: account, prominent: prominent)
                     }
-                    quotaProgress(metrics[1], account: account)
-                        .padding(.vertical, 2)
-                    resetTime(metrics[1], account: account, fontSize: 8, compact: false)
+                    quotaProgress(metric, account: account).padding(.vertical, 1)
+                    resetTime(metric, account: account, fontSize: 8.5, compact: false)
                 }
             } else {
                 Text("—").font(.system(size: 26, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
@@ -102,24 +96,38 @@ struct TokenBarWidgetView: View {
         .accessibilityLabel(accessibilitySummary(account))
     }
 
-    private var accountList: some View {
-        VStack(alignment: .leading, spacing: family == .systemLarge ? 6 : 2) {
-            heading
-            ForEach(accounts) { account in
-                accountRow(account, compact: family == .systemMedium)
+    private func accountList(_ accounts: [TokenBarWidgetAccount]) -> some View {
+        let compact = family == .systemMedium
+        let spacing: CGFloat = compact ? 3 : 8
+        return VStack(alignment: .leading, spacing: spacing) {
+            HStack {
+                heading
+                Spacer(minLength: 4)
+                if entry.snapshot.accountCount > accounts.count {
+                    Text("另 \(entry.snapshot.accountCount - accounts.count) 个")
+                        .font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+                }
             }
-            Spacer(minLength: 0)
+            ForEach(accounts) { account in
+                accountRow(account, compact: compact)
+                    .overlay(alignment: .bottom) {
+                        if account.id != accounts.last?.id {
+                            Rectangle().fill(Color.primary.opacity(0.1)).frame(height: 0.5)
+                                .offset(y: spacing / 2).accessibilityHidden(true)
+                        }
+                    }
+            }
         }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     private func accountRow(_ account: TokenBarWidgetAccount, compact: Bool) -> some View {
         let metrics = account.displayMetrics(limit: family == .systemLarge ? 3 : 2)
-        return VStack(alignment: .leading, spacing: 1) {
+        return VStack(alignment: .leading, spacing: compact ? 0 : 1) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(identity(account)).font(.system(size: compact ? 11 : 12, weight: .semibold))
-                        .lineLimit(1).truncationMode(.middle)
-                    Text(service(account)).font(.system(size: compact ? 8 : 9))
+                    identityLabel(account, size: compact ? 11.5 : 12)
+                    Text(service(account)).font(.system(size: compact ? 8.5 : 9.5, weight: .medium))
                         .foregroundStyle(.secondary).lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -128,13 +136,13 @@ struct TokenBarWidgetView: View {
                         Text("—").font(.system(size: 20, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
                     } else {
                         ForEach(metrics) { metric in
-                            VStack(alignment: .trailing, spacing: 1) {
+                            VStack(alignment: .trailing, spacing: compact ? 0 : 1) {
                                 if metric.id == "credits" {
                                     metricValue(metric, account: account, prominent: false)
                                     Text(metric.label).font(.system(size: 8)).foregroundStyle(.secondary).lineLimit(1)
                                 } else {
                                     HStack(alignment: .firstTextBaseline, spacing: 3) {
-                                        Text(metric.label).font(.system(size: 8)).foregroundStyle(.secondary)
+                                        Text(metric.label).font(.system(size: compact ? 8 : 9, weight: .medium)).foregroundStyle(.secondary)
                                             .lineLimit(1).minimumScaleFactor(0.8)
                                         metricValue(metric, account: account, prominent: false)
                                     }
@@ -178,16 +186,25 @@ struct TokenBarWidgetView: View {
                     }
                 }
             }
-            .frame(height: family == .systemSmall ? 5 : 4)
+            .frame(height: family == .systemSmall ? 5 : family == .systemMedium ? 3 : 4)
             .accessibilityHidden(true) // The account summary already reads the precise value and freshness.
         }
     }
 
+    // The extension is compiled without the host's AppKit panel views.
+    private func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
+        let rgb = colorScheme == .dark ? dark : light
+        return Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+                     blue: Double(rgb & 255) / 255)
+    }
+
+    private var accent: Color { adaptive(0x007663, 0x61DEC2) }
+
     private func progressColor(_ tone: TokenBarWidgetQuotaProgress.Tone) -> Color {
         switch tone {
-        case .healthy: return .green
-        case .warning: return .orange
-        case .low: return .red
+        case .healthy: return adaptive(0x13834B, 0x59D893)
+        case .warning: return adaptive(0xAF5A00, 0xFFB452)
+        case .low: return adaptive(0xC43741, 0xFF737A)
         case .historical: return .secondary
         }
     }
@@ -198,16 +215,25 @@ struct TokenBarWidgetView: View {
         // Points have no declared reset cycle. Never borrow the account's
         // urgency window or another displayed metric's reset timestamp.
         if metric.id != "credits" {
-            HStack(spacing: 2) {
-                if compact {
-                    Image(systemName: "arrow.clockwise").font(.system(size: fontSize - 1))
-                } else {
-                    Text("重置")
+            let date = Text(account.freshnessLevel(at: entry.date).formattedValue(resetDate(metric.resetsAt),
+                                                                                observedAt: account.observedAt))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 2) {
+                    if compact {
+                        Image(systemName: "arrow.clockwise").font(.system(size: fontSize - 1))
+                    } else {
+                        Text("重置")
+                    }
+                    date
                 }
-                Text(account.freshnessLevel(at: entry.date).formattedValue(resetDate(metric.resetsAt), observedAt: account.observedAt))
+                if compact {
+                    // At three metrics per row, preserve cross-year times
+                    // before reserving space for the decorative reset icon.
+                    date.minimumScaleFactor(0.75)
+                }
             }
             .font(.system(size: fontSize)).monospacedDigit().foregroundStyle(.secondary)
-            .lineLimit(1).minimumScaleFactor(compact ? 0.85 : 1)
+            .lineLimit(1)
             .accessibilityLabel(resetAccessibility(metric, account: account))
         }
     }
@@ -226,7 +252,8 @@ struct TokenBarWidgetView: View {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .autoupdatingCurrent
         let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
-        let tzName = calendar.timeZone.localizedName(for: .standard, locale: Locale(identifier: "zh_CN")) ?? calendar.timeZone.identifier
+        let style: TimeZone.NameStyle = calendar.timeZone.isDaylightSavingTime(for: date) ? .daylightSaving : .standard
+        let tzName = calendar.timeZone.localizedName(for: style, locale: Locale(identifier: "zh_CN")) ?? calendar.timeZone.identifier
         guard let formatted = WidgetResetTime.accessibilityText(components: parts, timeZoneName: tzName) else {
             return metric.label + "，重置时间未知"
         }
@@ -255,8 +282,8 @@ struct TokenBarWidgetView: View {
     private func urgencyColor(_ level: QuotaUrgencyLevel) -> Color {
         switch level {
         case .normal: return .secondary
-        case .priority: return .orange
-        case .urgent: return .red
+        case .priority: return progressColor(.warning)
+        case .urgent: return progressColor(.low)
         }
     }
 
@@ -277,12 +304,29 @@ struct TokenBarWidgetView: View {
         let fresh = account.freshnessLevel(at: entry.date) == .fresh
         let progress = TokenBarWidgetQuotaProgress(metric: metric, account: account, at: entry.date)
         return Text(account.displayValue(metric, at: entry.date))
-            .font(.system(size: prominent ? 23 : 13, weight: .semibold, design: .rounded))
+            .font(.system(size: prominent ? 21 : family == .systemMedium ? 11.5 : 13, weight: .semibold, design: .rounded))
             .foregroundColor(fresh ? progress.map { progressColor($0.tone) } ?? .primary : .secondary)
             .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
     }
 
     private func identity(_ account: TokenBarWidgetAccount) -> String { account.email ?? "邮箱待确认" }
+
+    private func identityLabel(_ account: TokenBarWidgetAccount, size: CGFloat) -> some View {
+        let address = identity(account)
+        return ViewThatFits(in: .horizontal) {
+            Text(address).font(.system(size: size, weight: .semibold))
+            if let separator = address.firstIndex(of: "@") {
+                // Preserve the end of the local part (often an account
+                // number) even when a long email needs an ellipsis.
+                HStack(spacing: 0) {
+                    Text(String(address[..<separator]))
+                    Text(String(address[separator...]))
+                }
+                .font(.system(size: size * 0.8, weight: .semibold))
+            }
+        }
+        .lineLimit(1).truncationMode(.middle)
+    }
 
     private func service(_ account: TokenBarWidgetAccount) -> String {
         guard let plan = account.plan, !plan.isEmpty else { return account.provider }

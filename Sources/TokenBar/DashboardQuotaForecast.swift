@@ -34,6 +34,8 @@ final class DashboardForecastCache {
     private var entries: [UUID: Entry] = [:]
     private(set) var analysisCount = 0
 
+    func reset() { entries.removeAll() }
+
     func invalidate(previous: [UUID: ReadingCache], current: [UUID: ReadingCache]) {
         // Revisions change on reading writes, including same-timestamp corrections.
         // Menu/email writes retain the revision and never deep-compare history.

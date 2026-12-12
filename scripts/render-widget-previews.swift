@@ -1,7 +1,9 @@
 // Synthetic visual QA, using the exact shipped WidgetKit view. No account files or network.
+// preview_dir="$(mktemp -d)"
+// cp Shared/providers.json "$preview_dir/"
 // xcrun swiftc -D TOKENBAR_WIDGET_PREVIEW -parse-as-library Shared/*.swift \
-//   WidgetExtension/*.swift scripts/render-widget-previews.swift -o /tmp/tokenbar-widget-preview
-// /tmp/tokenbar-widget-preview /absolute/output/directory
+//   WidgetExtension/*.swift scripts/render-widget-previews.swift -o "$preview_dir/preview"
+// "$preview_dir/preview" /absolute/output/directory
 import AppKit
 import SwiftUI
 import WidgetKit
@@ -27,7 +29,13 @@ enum RenderWidgetPreviews {
             long.accounts[i].email = "long-account-label-\(i)@example.com"
             long.accounts[i].metrics[0].label = "每周 · Claude Sonnet"
         }
+        var triple = fresh.snapshot
+        for i in triple.accounts.indices {
+            triple.accounts[i].metrics.append(.init(id: "additional", label: "附加", value: "99.9%",
+                remainingPercent: 99.9, resetsAt: date.addingTimeInterval(90 * 86_400)))
+        }
         let entries = [("fresh", fresh), ("stale", stale),
+                       ("triple", TokenBarWidgetEntry(date: date, snapshot: triple)),
                        ("edges", TokenBarWidgetEntry(date: date, snapshot: edges)),
                        ("long", TokenBarWidgetEntry(date: date, snapshot: long)),
                        ("empty", TokenBarWidgetEntry(date: date, snapshot: .init(generatedAt: date, accounts: [])))]
@@ -53,6 +61,6 @@ enum RenderWidgetPreviews {
                 }
             }
         }
-        print("Rendered 30 synthetic widget previews to \(output.path)")
+        print("Rendered \(entries.count * families.count * 2) synthetic widget previews to \(output.path)")
     }
 }

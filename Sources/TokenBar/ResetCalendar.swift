@@ -44,6 +44,22 @@ struct ResetCalendarEvent: Identifiable, Equatable {
         guard status != .expired, freshnessLevel == .stale else { return nil }
         return freshnessLevel.observationText(observedAt: observedAt, at: now, calendar: calendar)
     }
+
+    /// Count elapsed minutes, not civil hours. A repeated or skipped hour does
+    /// not change how much time is left before the observed instant.
+    func agendaDetail(at now: Date, calendar: Calendar) -> String {
+        guard resetsAt > now else { return "已过期" }
+        guard status == .scheduled else { return observationText(at: now, calendar: calendar) ?? "待更新" }
+        let minutes = Int((resetsAt.timeIntervalSince(now) / 60).rounded(.up))
+        if minutes <= 1 { return "1 分钟内" }
+        if minutes < 60 { return "\(minutes) 分钟后" }
+        if minutes < 1_440 {
+            let remainder = minutes % 60
+            return "\(minutes / 60) 小时" + (remainder == 0 ? "" : " \(remainder) 分钟") + "后"
+        }
+        let hours = minutes / 60 % 24
+        return "\(minutes / 1_440) 天" + (hours == 0 ? "" : " \(hours) 小时") + "后"
+    }
 }
 
 /// A projection of the current readings, never a prediction or a reset action.
@@ -64,8 +80,16 @@ struct ResetCalendarModel {
             let reading = readings[account.id]
             if reading?.calendarEligible == false || (reading?.calendarEligible == nil && reading?.category == "api") { continue }
             if codingOnly && !account.isCoding(reading: reading) { continue }
-            if reading?.visibleWindows.isEmpty ?? true { missingAccounts += 1 }
-            let remembered = history.records(for: account, reading: reading) + (reading?.resetHistory ?? []).filter { $0.resetsAt <= now }
+            let windows = reading?.visibleWindows ?? []
+            if windows.isEmpty { missingAccounts += 1 }
+            let records = history.records(for: account, reading: reading)
+            let remembered = hideExpired ? records.filter { $0.resetsAt > now }
+                : records + (reading?.resetHistory ?? []).filter { $0.resetsAt <= now }
+            // Identity checks can involve hashing the account's source and
+            // email. Share them across the account's entire recorded history.
+            lazy var accountName = identity(account)
+            lazy var service = account.menuAgentPrefix
+            lazy var historyObservation = history.lastObservation(for: account, reading: reading)
             let rememberedStarts = Dictionary(remembered.compactMap { record -> (QuotaResetRecord.DedupeKey, Date)? in
                 guard let start = record.startsAt, ResetCalendarInstant.isValid(start), start < record.resetsAt else { return nil }
                 return (record.dedupeKey, start)
@@ -75,19 +99,21 @@ struct ResetCalendarModel {
                         observedAt: Date?, freshness: FreshnessLevel, fiveHour: Bool) {
                 guard seen.insert(id).inserted else { return }
                 guard (showFiveHour || !fiveHour) && (!hideExpired || reset > now) else { return }
-                events.append(ResetCalendarEvent(id: id, accountName: identity(account), service: account.menuAgentPrefix,
+                events.append(ResetCalendarEvent(id: id, accountName: accountName, service: service,
                     windowLabel: label, resetsAt: reset, status: status, observedAt: observedAt, freshnessLevel: freshness, fiveHour: fiveHour))
             }
             if let reading {
-                for window in reading.visibleWindows {
+                let freshness = reading.freshnessLevel(at: now)
+                let observedAt = reading.observationTime
+                for window in windows {
                     guard let reset = window.resetsAt, ResetCalendarInstant.isValid(reset) else {
                         missingWindows += 1
                         continue
                     }
                     append(ResetCalendarEvent.ID(accountID: account.id, windowID: window.id, group: window.group, model: window.model, resetsAt: reset),
                            label: window.title + (window.model.map { " · " + $0 } ?? ""), reset: reset,
-                           status: reset <= now ? .expired : reading.freshnessLevel(at: now) == .fresh ? .scheduled : .stale,
-                           observedAt: reading.observationTime, freshness: reading.freshnessLevel(at: now),
+                           status: reset <= now ? .expired : freshness == .fresh ? .scheduled : .stale,
+                           observedAt: observedAt, freshness: freshness,
                            fiveHour: ResetCalendarFilter.isFiveHour(id: window.id, label: window.label,
                                startsAt: window.startsAt ?? rememberedStarts[.init(id: window.id, group: window.group, model: window.model, resetsAt: reset)],
                                resetsAt: reset))
@@ -97,7 +123,7 @@ struct ResetCalendarModel {
                 append(ResetCalendarEvent.ID(accountID: account.id, windowID: record.id, group: record.group, model: record.model, resetsAt: record.resetsAt),
                        label: Self.displayLabel(group: record.group, label: record.label, model: record.model), reset: record.resetsAt,
                        status: record.resetsAt <= now ? .expired : .stale,
-                       observedAt: history.lastObservation(for: account, reading: reading), freshness: .stale,
+                       observedAt: historyObservation, freshness: .stale,
                        fiveHour: ResetCalendarFilter.isFiveHour(id: record.id, label: record.label,
                                                               startsAt: record.startsAt, resetsAt: record.resetsAt))
             }
@@ -127,6 +153,20 @@ struct ResetCalendarModel {
 
     func events(on day: Date, calendar: Calendar) -> [ResetCalendarEvent] {
         events.filter { calendar.isDate($0.resetsAt, inSameDayAs: day) }
+    }
+
+    struct AgendaDay: Identifiable {
+        let id: Date
+        let events: [ResetCalendarEvent]
+    }
+
+    /// Include all known future dates, independent of the month being browsed.
+    /// Dictionary grouping preserves the model's absolute chronological order.
+    func upcomingDays(calendar: Calendar) -> [AgendaDay] {
+        let days = Dictionary(grouping: events.lazy.filter { $0.status != .expired }) {
+            calendar.startOfDay(for: $0.resetsAt)
+        }
+        return days.map { AgendaDay(id: $0.key, events: $0.value) }.sorted { $0.id < $1.id }
     }
 
     func eventsByDay(inGrid days: [Date], calendar: Calendar) -> [Date: [ResetCalendarEvent]] {

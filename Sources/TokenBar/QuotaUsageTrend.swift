@@ -151,7 +151,9 @@ struct QuotaUsageTrend: Codable, Equatable {
 
     func analysis(window: QuotaWindow, reading: AccountReading, now: Date) -> QuotaUsageAnalysis {
         let pace = QuotaUsageAnalysis.cyclePace(window: window, reading: reading, now: now)
-        guard [.connected, .stale].contains(reading.status), status != "unavailable",
+        let retained = status == "stale" && [.unavailable, .awaitingClientRefresh].contains(reading.status)
+            && !MenuReadingCache.blocksFallback(reading) && reading.trustedObservation(at: now) != nil
+        guard (retained || [.connected, .stale].contains(reading.status)), status != "unavailable",
               window.isVisibleInUI, !window.unlimited, window.unit == "percent",
               to <= now.addingTimeInterval(ObservationClock.futureTolerance), balancePoints.allSatisfy({ $0.at <= now.addingTimeInterval(ObservationClock.futureTolerance) }) else {
             return QuotaUsageAnalysis(status: "unavailable", points: [], used: nil, coveragePercent: 0, forecast: nil, pace: pace)

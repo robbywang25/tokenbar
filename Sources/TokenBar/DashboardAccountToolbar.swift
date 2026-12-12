@@ -81,7 +81,7 @@ struct DashboardAccountToolbar: View {
                     }
                 }
             } label: {
-                Text((active?.name ?? "组合") + (modified ? " • 已修改" : ""))
+                Label((active?.name ?? "菜单栏组合") + (modified ? " • 已修改" : ""), systemImage: "menubar.rectangle")
                     .lineLimit(1)
             }
             .menuStyle(.borderlessButton)
@@ -98,17 +98,25 @@ struct DashboardAccountToolbar: View {
             }
             if store.accounts.contains(where: \.enabled) {
                 Button { accountSearch = "" } label: {
-                    Image(systemName: "magnifyingglass").frame(width: 22, height: 18)
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                        Text("搜索账号")
+                        Spacer(minLength: 8)
+                        Text("⌘F").font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .padding(.horizontal, 8).frame(width: 138, height: 24)
+                    .background(PanelStyle.secondarySurface, in: RoundedRectangle(cornerRadius: 7))
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .keyboardShortcut("f")
                 .accessibilityLabel("搜索账号").help("搜索账号 (⌘F)")
             }
         }
         .font(.caption)
         .controlSize(.small)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 14)
+        .frame(height: 36)
         .alert(editingPresetID == nil ? "新建组合" : "重命名组合", isPresented: $showingPresetName) {
             TextField("组合名称（最多 80 字）", text: $presetName)
             Button("取消", role: .cancel) { }
@@ -161,7 +169,7 @@ private struct DashboardAccountSearch: View {
         }
         .font(.callout)
         .controlSize(.small)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 14)
+        .frame(height: 36)
     }
 }

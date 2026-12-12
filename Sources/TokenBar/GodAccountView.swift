@@ -14,14 +14,18 @@ struct GodAccountView: View {
     var body: some View {
         let generation = cloud.store.profileGeneration
         VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Label("God 工作台", systemImage: "person.crop.circle").font(.subheadline.weight(.medium))
+            HStack(spacing: 7) {
+                Image(systemName: "person.crop.circle").foregroundStyle(PanelStyle.tint).frame(width: 15)
+                Text("God 工作台").font(.system(size: 13, weight: .semibold))
                 Spacer()
-                if let user = authentication.user { Text(user.label).font(.caption).foregroundStyle(.secondary) }
+                if let user = authentication.user {
+                    Text(user.label).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(user.label)
+                }
             }
             if authentication.user != nil {
                 Toggle("同步菜单栏开关状态", isOn: Binding(get: { cloud.syncSwitches }, set: { cloud.setSyncSwitches($0) }))
-                    .toggleStyle(.switch).controlSize(.small)
+                    .controlSize(.small)
                 HStack {
                     if cloud.isSyncing { ProgressView().controlSize(.mini); Text("正在同步").font(.caption) }
                     else if let time = cloud.lastSynced { Text("已同步 · " + time.formatted(.dateTime.hour().minute())).font(.caption).foregroundStyle(.secondary) }
@@ -33,7 +37,7 @@ struct GodAccountView: View {
                             await cloud.synchronize()
                         }
                     }.disabled(cloud.isSyncing)
-                    Button("退出登录") { authentication.signOut() }
+                    Button("退出登录") { authentication.signOut() }.buttonStyle(.link)
                 }
                 if !cloud.syncSwitches {
                     Text("账号资料和历史仍会同步，开关布局保留在此设备。")
@@ -52,7 +56,9 @@ struct GodAccountView: View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let code = authentication.userCode {
                     HStack {
-                        Text(code).font(.system(.body, design: .monospaced).weight(.semibold)).textSelection(.enabled)
+                        Text(code).font(.system(.body, design: .monospaced).weight(.semibold))
+                            .textSelection(.enabled).padding(.horizontal, 9).padding(.vertical, 5)
+                            .background(PanelStyle.secondarySurface, in: RoundedRectangle(cornerRadius: 6))
                         Button("复制确认码") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(code, forType: .string) }
                         Spacer()
                     }
@@ -63,6 +69,8 @@ struct GodAccountView: View {
                     Spacer(); Button("取消") { authentication.cancelSignIn() }
                 }
             } else if authentication.user == nil {
+                Text("登录后可在不同 Mac 间同步账号、额度和重置历史。")
+                    .font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 6) {
                     TextField("工作台 HTTPS 地址", text: $origin)
                         .textFieldStyle(.roundedBorder)

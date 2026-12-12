@@ -34,20 +34,22 @@ struct QuotaAnalysisView: View {
     var body: some View {
         let session = exportSession
         let projection = QuotaAnalysisProjection(store: store, selection: selection, didBuild: projectionDidBuild)
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 10) {
             controls(projection)
             if let selected = projection.selected {
                 analysis(selected, comparison: projection.comparison, events: projection.events)
+            } else if !selection.accountID.isEmpty {
+                placeholder("这个账号或额度窗口当前未提供读数", detail: "保留当前选择，等待数据恢复。也可在下方选择其他窗口。")
             } else {
-                Text(selection.accountID.isEmpty ? "选择账号和额度窗口查看历史。" : "这个账号或额度窗口当前未提供读数。")
-                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 100, alignment: .center)
+                placeholder(projection.rows.isEmpty ? "暂无可分析的额度窗口" : "选择账号和额度窗口",
+                            detail: projection.rows.isEmpty ? "需要启用的账号和可用的百分比额度窗口。不限量、点数和请求次数不参与对比。" : "可在下方复盘表中选择一个窗口查看历史。")
             }
-            Divider()
-            recap(projection.rows)
+            if !projection.rows.isEmpty { recap(projection.rows) }
             if let exportMessage { Text(exportMessage).font(.caption).foregroundStyle(.secondary) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onAppear { restoreInitialSelection(rows: projection.rows) }
+        .tint(PanelStyle.tint)
+        .onChange(of: projection.rows.first?.id, initial: true) { _, _ in restoreInitialSelection(rows: projection.rows) }
         .onDisappear { exporting = false }
         .onChange(of: store.profileGeneration) { _, _ in exporting = false }
         .onChange(of: store.trendRange) { _, _ in inspectionAt = nil }
@@ -80,25 +82,14 @@ struct QuotaAnalysisView: View {
     }
 
     private func controls(_ projection: QuotaAnalysisProjection) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .bottom, spacing: 14) {
-                accountPicker(projection).frame(minWidth: 250, maxWidth: .infinity, alignment: .leading)
-                windowPicker(projection.windowChoices).frame(minWidth: 110, maxWidth: 175, alignment: .leading)
-                rangePicker.fixedSize()
-                comparisonPicker(projection).frame(minWidth: 165, maxWidth: 220, alignment: .leading)
-            }
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
-                GridRow { accountPicker(projection); windowPicker(projection.windowChoices) }
-                GridRow { rangePicker; comparisonPicker(projection) }
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                accountPicker(projection)
-                windowPicker(projection.windowChoices)
-                rangePicker
-                comparisonPicker(projection)
-            }
+        AnalysisColumns(controls: true) {
+            accountPicker(projection)
+            windowPicker(projection.windowChoices)
+            comparisonPicker(projection)
+            rangePicker
         }
         .controlSize(.regular)
+        .tokenSurface()
     }
 
     private func accountPicker(_ projection: QuotaAnalysisProjection) -> some View {
@@ -147,68 +138,72 @@ struct QuotaAnalysisView: View {
 
     private func comparisonPicker(_ projection: QuotaAnalysisProjection) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("对比同产品、同窗口账号").font(.caption).foregroundStyle(.secondary)
+            Text("对比账号").font(.caption).foregroundStyle(.secondary)
             Picker("对比账号", selection: Binding(get: { projection.comparison?.account.id.uuidString ?? "" }, set: { id in
                 var next = selection
                 next.comparisonID = id
                 select(next, resetInspection: false)
             })) {
-                Text("不对比").tag("")
+                Text(projection.comparisonCandidates.isEmpty ? "无可对比账号" : "不对比").tag("")
                 ForEach(projection.comparisonCandidates) { row in
                     Text(row.accountLabel).lineLimit(1).truncationMode(.middle).tag(row.account.id.uuidString)
                 }
             }
             .labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
             .disabled(projection.comparisonCandidates.isEmpty)
+            .help("仅对比同产品、同额度窗口的其他账号")
         }
     }
 
     @ViewBuilder
     private func analysis(_ row: QuotaAnalysisRow, comparison: QuotaAnalysisRow?, events: [ResetCalendarEvent]) -> some View {
-        if let trend = row.trend(for: store.trendRange) {
-            let result = trend.analysis(window: row.window, reading: row.reading, now: store.now)
-            if !result.points.isEmpty {
-                summary(row, value: row.summary(for: store.trendRange, now: store.now))
-                plot(row, trend: trend, result: result, comparison: comparison, events: events)
-                if let other = comparison {
-                    let otherResult = other.summary(for: store.trendRange, now: store.now)
-                    HStack(spacing: 16) {
-                        Label(row.accountLabel + " · 实线", systemImage: "minus").foregroundStyle(Color.accentColor)
-                        Label(other.accountLabel + " · 虚线", systemImage: "minus").foregroundStyle(Color.orange)
-                    }
-                    .font(.caption).lineLimit(2)
-                    Text("百分比相对于各自套餐；对比账号" + (otherResult.observedAt == nil ? "暂无该时段记录。" : "最新采样于 " + dateText(otherResult.observedAt!) + "。"))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            } else {
-                unavailableHistory
-            }
+        let range = store.trendRange
+        let trend = row.trend(for: range)
+        let result = trend?.analysis(window: row.window, reading: row.reading, now: store.now)
+        let hasHistory = result.map { $0.status != "unavailable" } ?? false
+        let fresh = row.reading.isFresh(at: store.now)
+        let remaining = AnalysisText.remaining(row.window, reading: row.reading, at: store.now)
+        AnalysisColumns {
+            metric(fresh ? "当前剩余" : "上次剩余", remaining, color: fresh && remaining != "—" ? PanelStyle.tint : .secondary)
+            metric("消耗（百分点）", AnalysisText.number(hasHistory ? result?.used : nil))
+            metric("有效时长", AnalysisText.duration(hasHistory ? trend?.coverageSeconds : nil))
+            metric("数据覆盖", AnalysisText.percent(hasHistory ? result?.coveragePercent : nil))
+        }
+        if let trend, let result, !result.points.isEmpty {
+            plot(row, trend: trend, result: result, comparison: comparison, events: events)
         } else {
-            unavailableHistory
+            let canSample = !store.localHistoryBlocked && row.window.usageTrend == nil &&
+                LocalQuotaHistory.canRecord(account: row.account, reading: row.reading)
+            placeholder("近 " + range.title + " 暂无趋势", detail: AnalysisText.guidance(
+                direct: canSample, recording: store.localHistoryEnabled,
+                loading: store.isRefreshing, demo: store.isDemo))
         }
     }
 
-    private var unavailableHistory: some View {
-        Text(store.isRefreshing ? "正在读取所选时段…" : "此来源暂未提供所选时段的历史。")
-            .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 120)
-    }
-
-    private func summary(_ row: QuotaAnalysisRow, value: QuotaRecapSummary) -> some View {
-        HStack(alignment: .top, spacing: 24) {
-            metric("已观测消耗", value.used.map { number($0) + " 个百分点" } ?? "未提供")
-            metric("有效记录", value.coverageSeconds.map { number($0 / 60, digits: 0) + " 分钟" } ?? "未提供")
-            metric("数据覆盖", value.coveragePercent.map { number($0, digits: 0) + "%" } ?? "未提供")
-            Spacer(minLength: 0)
-            Text(QuotaRecapCSV.statusLabel(value.status)).font(.caption).foregroundStyle(.secondary)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func metric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func metric(_ title: String, _ value: String, color: Color = .primary) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
             Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.system(size: 16, weight: .semibold, design: .rounded)).monospacedDigit()
+            Text(value).font(.system(size: 21, weight: .semibold, design: .rounded)).monospacedDigit()
+                .foregroundStyle(color)
+                .lineLimit(1).minimumScaleFactor(0.68)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tokenSurface()
+        .accessibilityElement(children: .combine)
+    }
+
+    private func placeholder(_ title: String, detail: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "chart.xyaxis.line").font(.system(size: 20)).foregroundStyle(PanelStyle.tint)
+                .padding(10).background(PanelStyle.tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(.headline)
+                Text(detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
+        .tokenSurface(padding: 16)
     }
 
     private func plot(_ row: QuotaAnalysisRow, trend: QuotaUsageTrend, result: QuotaUsageAnalysis,
@@ -217,78 +212,77 @@ struct QuotaAnalysisView: View {
             guard let otherTrend = other.trend(for: store.trendRange) else { return nil }
             return otherTrend.analysis(window: other.window, reading: other.reading, now: store.now)
         }
-        let otherPoints: [QuotaBalancePoint] = secondary?.points.filter { $0.at >= trend.from && $0.at <= trend.to } ?? []
-        let markers = row.resetMarkers(in: events,
-            from: trend.from, to: trend.to, now: store.now)
-        let chartLabel = "\(row.displayWindowTitle)，\(store.trendRange.title)剩余额度趋势，\(result.points.count) 个真实采样点，缺口保持断线。"
+        let otherPoints = secondary?.points.filter { $0.at >= trend.from && $0.at <= trend.to } ?? []
+        let markers = row.resetMarkers(in: events, from: trend.from, to: trend.to, now: store.now)
         let comparisonResets = comparison?.resetMarkers(in: events, from: trend.from, to: trend.to, now: store.now) ?? []
+        let rawWindow = store.readingCache[row.account.id]?.reading?.windows.first { $0.id == row.window.id }
+        let local = store.localHistoryEnabled && rawWindow?.usageTrend == nil && LocalQuotaHistory.canRecord(account: row.account, reading: row.reading)
+        let chartLabel = "\(row.displayWindowTitle)，\(store.trendRange.title)剩余额度趋势，\(result.points.count) 个采样点，缺口保持断线。"
         return QuotaAnalysisChart(primary: QuotaSampleLookup.splitAtResets(result.points, resets: markers),
             secondary: QuotaSampleLookup.splitAtResets(otherPoints, resets: comparisonResets), resetDates: markers,
             from: trend.from, to: trend.to, primaryStale: result.status == "stale",
             secondaryStale: secondary?.status == "stale", chartLabel: chartLabel,
+            primaryName: row.accountLabel, secondaryName: comparison?.accountLabel,
+            origin: store.isDemo ? .demo : (local ? .local : .source),
             dateText: dateText, inspectionAt: $inspectionAt)
             .id(row.id + store.trendRange.rawValue)
     }
 
     private func recap(_ rows: [QuotaAnalysisRow]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 10) {
                 Text("用量复盘").font(.headline)
-                Spacer()
-                Button("导出 CSV") { prepareExport(rows: rows) }.disabled(rows.isEmpty || exporting)
+                Picker("复盘分组", selection: $grouping) {
+                    ForEach(QuotaAnalysisGrouping.allCases) { value in Text(value.title).tag(value) }
+                }
+                .pickerStyle(.segmented).labelsHidden().controlSize(.small).frame(maxWidth: 145)
+                Spacer(minLength: 0)
+                Button { prepareExport(rows: rows) } label: {
+                    Label("导出 CSV", systemImage: "square.and.arrow.up")
+                }
+                .disabled(rows.isEmpty || exporting)
+                .help("导出当前时段的全部账号与窗口")
             }
-            Picker("复盘分组", selection: $grouping) {
-                ForEach(QuotaAnalysisGrouping.allCases) { value in Text(value.title).tag(value) }
-            }
-            .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 200)
             if grouping == .email {
                 ForEach(QuotaAnalysisEmailGroup.make(rows: rows)) { group in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(group.title).font(.subheadline.weight(.semibold))
-                            .textSelection(.enabled).lineLimit(2).truncationMode(.middle)
-                        recapGrid(group.rows)
-                    }
+                    Text(group.title).font(.subheadline.weight(.semibold)).padding(.top, 4)
+                        .textSelection(.enabled).lineLimit(2).truncationMode(.middle)
+                    recapTable(group.rows)
                 }
             } else {
-                recapGrid(rows)
+                recapTable(rows)
             }
-            Text("仅统计已有连续采样；不同账号、窗口和单位分别记录。").font(.caption).foregroundStyle(.secondary)
+            Text("仅统计连续采样。各窗口独立计算，空缺以 — 表示。")
+                .font(.caption).foregroundStyle(.secondary)
         }
+        .tokenSurface()
     }
 
-    private func recapGrid(_ rows: [QuotaAnalysisRow]) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 10) {
-            ForEach(rows) { row in recapRow(row) }
-        }
-    }
-
-    private func recapRow(_ row: QuotaAnalysisRow) -> some View {
-        let value = row.summary(for: store.trendRange, now: store.now)
-        return Button {
-            select(QuotaAnalysisSelection(accountID: row.account.id.uuidString, windowKey: row.semantics.selectionKey))
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(row.account.displayService + " · " + row.displayWindowTitle).font(.system(size: 12, weight: .semibold))
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                Text(row.accountLabel).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
-                HStack {
-                    Text("消耗 " + (value.used.map { number($0) + " 个百分点" } ?? "未提供"))
-                    Spacer(minLength: 8)
-                    Text("覆盖 " + (value.coveragePercent.map { number($0, digits: 0) + "%" } ?? "未提供"))
-                }.font(.caption).monospacedDigit()
-                Text(value.observedAt.map { "最近采样 " + dateText($0) } ?? "暂无所选时段采样")
-                    .font(.caption2).foregroundStyle(.secondary)
+    private func recapTable(_ rows: [QuotaAnalysisRow]) -> some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            AnalysisTableHeader()
+            ForEach(rows) { row in
+                let value = row.summary(for: store.trendRange, now: store.now)
+                let selected = row.account.id.uuidString == selection.accountID && row.semantics.selectionKey == selection.windowKey
+                let rowLabel = "\(row.accountLabel)，\(row.displayWindowTitle)，查看用量分析"
+                let rowValue = "消耗 \(AnalysisText.number(value.used))，覆盖 \(AnalysisText.percent(value.coveragePercent))，\(QuotaRecapCSV.statusLabel(value.status))"
+                Button {
+                    select(QuotaAnalysisSelection(accountID: row.account.id.uuidString, windowKey: row.semantics.selectionKey))
+                } label: {
+                    AnalysisTableRow(row: row, summary: value, selected: selected,
+                                     date: value.observedAt.map(dateText) ?? "—")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(rowLabel))
+                .accessibilityValue(Text(rowValue))
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.primary.opacity(0.06), lineWidth: 1))
         }
-        .buttonStyle(.plain).accessibilityLabel(row.accountLabel + "，" + row.displayWindowTitle + "，查看用量分析")
     }
 
     private func restoreInitialSelection(rows: [QuotaAnalysisRow]) {
         guard store.profileGeneration == generation else { return }
-        guard !hasStoredSelection else { return }
+        guard !hasStoredSelection, !rows.isEmpty else { return }
         hasStoredSelection = true
         if let row = rows.first {
             selection.accountID = row.account.id.uuidString; selection.windowKey = row.semantics.selectionKey
@@ -302,6 +296,7 @@ struct QuotaAnalysisView: View {
 
     private func select(_ next: QuotaAnalysisSelection, resetInspection: Bool = true) {
         guard store.profileGeneration == generation else { return }
+        hasStoredSelection = true
         selection = next
         if resetInspection { inspectionAt = nil }
         if !store.isDemo { next.save(to: store.preferences) }
@@ -313,7 +308,7 @@ struct QuotaAnalysisView: View {
         exportDocument = QuotaCSVDocument(text: QuotaRecapCSV.make(rows: snapshot, range: range, now: now))
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = timeZone; formatter.dateFormat = "yyyy-MM-dd"
-        exportFilename = "TokenBar-" + range.rawValue + "-" + formatter.string(from: now) + ".csv"
+        exportFilename = (store.isDemo ? "TokenBar-Demo-" : "TokenBar-") + range.rawValue + "-" + formatter.string(from: now) + ".csv"
         exportMessage = nil
         exporting = true
     }
@@ -327,9 +322,6 @@ struct QuotaAnalysisView: View {
         formatter.timeZone = timeZone
         formatter.dateFormat = store.trendRange == .hour ? "HH:mm" : "MM/dd HH:mm"
         return formatter.string(from: date)
-    }
-    private func number(_ value: Double, digits: Int = 1) -> String {
-        value.formatted(.number.precision(.fractionLength(0...digits)))
     }
 }
 

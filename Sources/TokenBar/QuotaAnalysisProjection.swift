@@ -20,7 +20,7 @@ struct QuotaAnalysisProjection {
         for account in accounts {
             let label = store.accountRegistry.accountIdentityLabel(account)
             labels[account.id] = label
-            guard let reading = store.readings[account.id] else { continue }
+            guard let reading = store.presentationReading(for: account) else { continue }
             let product = store.quotaProduct(for: account, reading: reading)
             let email = store.accountRegistry.accountEmail(account)
             rows += reading.visibleWindows.compactMap { window in

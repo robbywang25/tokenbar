@@ -4,18 +4,93 @@ import XCTest
 @testable import TokenBar
 
 final class QuotaAnalysisLayoutTests: XCTestCase {
+    func testAnalysisPreservesZeroUnknownAndStaleReadings() {
+        XCTAssertEqual(AnalysisText.percent(0), "0%")
+        XCTAssertEqual(AnalysisText.percent(0, stale: true), "~0%")
+        XCTAssertEqual(AnalysisText.percent(nil, stale: true), "—")
+        XCTAssertEqual(AnalysisText.percent(101), "—")
+        XCTAssertEqual(AnalysisText.number(nil), "—")
+        XCTAssertEqual(AnalysisText.number(.nan), "—")
+        XCTAssertEqual(AnalysisText.duration(0), "0 分钟")
+        XCTAssertEqual(AnalysisText.duration(30), "不足 1 分钟")
+        XCTAssertEqual(AnalysisText.duration(3_660), "1 小时 1 分")
+        XCTAssertEqual(AnalysisText.duration(nil), "—")
+        XCTAssertFalse(AnalysisText.guidance(direct: false, recording: false, loading: false, demo: false).contains("开启"))
+        XCTAssertTrue(AnalysisText.guidance(direct: true, recording: false, loading: false, demo: false).contains("开启"))
+        let now = Date()
+        let window = QuotaWindow(id: "weekly", label: "周额度", remainingPercent: 42)
+        var reading = AccountReading(status: .needsAuth, checkedAt: now, lastSuccessAt: now, windows: [window])
+        XCTAssertEqual(AnalysisText.remaining(window, reading: reading, at: now), "—")
+        reading.status = .stale
+        XCTAssertEqual(AnalysisText.remaining(window, reading: reading, at: now), "~42%")
+        reading.lastSuccessAt = nil
+        XCTAssertEqual(AnalysisText.remaining(window, reading: reading, at: now), "—")
+    }
+
+    @MainActor
+    func testProjectedLocalHistorySupportsAnalysisWithoutChangingOriginalReading() throws {
+        let suite = "TokenBar.AnalysisHistory." + UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let store = AppStore(directory: directory, startTimers: false, defaults: preferences)
+        defer {
+            store.stop()
+            preferences.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let account = AccountConfig(provider: .codex, name: "Synthetic", method: .localFile, location: "/unused")
+        let window = QuotaWindow(id: "weekly", label: "周额度", remainingPercent: 71)
+        let selection = QuotaAnalysisSelection(accountID: account.id.uuidString,
+            windowKey: try XCTUnwrap(QuotaWindowSemantics(window)).selectionKey)
+        store.accounts = [account]
+        store.setLocalHistoryEnabled(true)
+        let key = AccountIdentity.verifiedKey(provider: "codex", accountID: "synthetic")
+        var reading = AccountReading(status: .connected, checkedAt: store.now, lastSuccessAt: store.now,
+                                     windows: [window], identityKey: key)
+        store.setReading(reading, for: account)
+        let first = try XCTUnwrap(QuotaAnalysisProjection(store: store, selection: selection).selected)
+        XCTAssertEqual(first.summary(for: .hour, now: store.now).status, "collecting")
+        XCTAssertNil(first.summary(for: .hour, now: store.now).used)
+        store.now = store.now.addingTimeInterval(120)
+        reading.checkedAt = store.now
+        reading.lastSuccessAt = store.now
+        reading.windows[0].remainingPercent = 66
+        store.setReading(reading, for: account)
+        let next = try XCTUnwrap(QuotaAnalysisProjection(store: store, selection: selection).selected)
+        XCTAssertEqual(next.summary(for: .hour, now: store.now).used, 5)
+        XCTAssertEqual(next.summary(for: .week, now: store.now), .missing)
+        XCTAssertNil(store.readings[account.id]?.windows.first?.usageTrend)
+        store.setLocalHistoryEnabled(false)
+        XCTAssertNil(QuotaAnalysisProjection(store: store, selection: selection).selected?.window.usageTrend)
+    }
+
+    func testChartAreaDoesNotBridgeGapsAndComparisonNeedsAnExactSample() {
+        let start = Date(timeIntervalSince1970: 1_793_155_200)
+        let points = [0, 20, 80, 100].enumerated().map { index, seconds in
+            QuotaBalancePoint(at: start.addingTimeInterval(Double(seconds)), remaining: 80, connect: index == 1 || index == 3)
+        }
+        let path = QuotaTrendArea(points: points, from: start, to: start.addingTimeInterval(100))
+            .path(in: CGRect(x: 0, y: 0, width: 100, height: 100))
+        XCTAssertTrue(path.contains(CGPoint(x: 10, y: 50)))
+        XCTAssertFalse(path.contains(CGPoint(x: 50, y: 50)))
+        XCTAssertTrue(path.contains(CGPoint(x: 90, y: 50)))
+        XCTAssertEqual(QuotaSampleLookup.exact(at: points[1].at, in: points), points[1])
+        XCTAssertNil(QuotaSampleLookup.exact(at: points[1].at.addingTimeInterval(0.5), in: points))
+        XCTAssertNil(QuotaSampleLookup.exact(at: start, in: []))
+    }
+
     @MainActor
     func testEachBodyBuildsRowsAndCalendarOnceForThousandAccounts() throws {
         try withLargeAnalysisStore { store, selection in
             var builds: [QuotaAnalysisProjectionStep: Int] = [:]
             let view = QuotaAnalysisView(store: store, initialSelection: selection,
                 projectionDidBuild: { builds[$0, default: 0] += 1 })
-            _ = view.body
+            let host = mountedAnalysis(view)
             XCTAssertEqual(builds[.rows], 1, "Pickers, comparison and recap must share this render's rows.")
             XCTAssertEqual(builds[.calendar], 1, "Both plotted accounts must share this render's calendar events.")
             builds = [:]
             store.readings.removeValue(forKey: store.accounts[0].id)
-            _ = view.body
+            host.layoutSubtreeIfNeeded()
             XCTAssertEqual(builds[.rows], 1, "A new body must rebuild from the current store rather than reuse stale rows.")
         }
     }
@@ -72,8 +147,21 @@ final class QuotaAnalysisLayoutTests: XCTestCase {
     func testMeasureThousandAccountAnalysisBody() throws {
         try withLargeAnalysisStore { store, selection in
             let view = QuotaAnalysisView(store: store, initialSelection: selection)
-            measure { _ = view.body }
+            let host = mountedAnalysis(view)
+            measure {
+                store.now = store.now.addingTimeInterval(1)
+                host.layoutSubtreeIfNeeded()
+            }
         }
+    }
+
+    @MainActor
+    private func mountedAnalysis(_ view: QuotaAnalysisView) -> NSView {
+        let host = NSHostingView(rootView: ScrollView { view }.frame(width: 900, height: 680))
+        host.sizingOptions = []
+        host.setFrameSize(CGSize(width: 900, height: 680))
+        host.layoutSubtreeIfNeeded()
+        return host
     }
 
     @MainActor
@@ -148,39 +236,45 @@ final class QuotaAnalysisLayoutTests: XCTestCase {
             AccountConfig(provider: .codex, name: "Synthetic \(index)", method: .localFile,
                 location: directory.appendingPathComponent("unused-\(index)").path)
         }
-        var points: [QuotaBalancePoint] = []
-        for index in 0...10 {
-            let seconds: Double = Double(index - 10) * 120
-            let at = now.addingTimeInterval(seconds)
-            let remaining = Double(90 - index)
-            points.append(QuotaBalancePoint(at: at, remaining: remaining, connect: index > 0))
-        }
-        let trend = QuotaUsageTrend(status: "ready", from: now.addingTimeInterval(-3_600), to: now, bucketSeconds: 300,
-            balancePoints: points, totalUsed: 10, coverageSeconds: 1200, observedAt: now)
-        let quota = QuotaWindow(id: "weekly", label: "每周独立额度", remainingPercent: 80,
-            resetsAt: now.addingTimeInterval(6 * 86_400), startsAt: now.addingTimeInterval(-86_400), usageTrend: trend)
+        let quota = QuotaWindow(id: "weekly", label: "每周额度", remainingPercent: 62,
+            resetsAt: now.addingTimeInterval(6 * 86_400), startsAt: now.addingTimeInterval(-86_400))
         store.accounts = accounts
         for (index, account) in accounts.enumerated() {
-            var accountQuota = quota
-            if index == 1 {
-                accountQuota.remainingPercent = 60
-                var comparisonTrend = trend
-                comparisonTrend.balancePoints = points.map { point in
-                    QuotaBalancePoint(at: point.at, remaining: point.remaining - 20, connect: point.connect)
-                }
-                accountQuota.usageTrend = comparisonTrend
+            var points: [QuotaBalancePoint] = []
+            for step in 0...30 {
+                if index == 0 && step == 15 { continue }
+                let at = now.addingTimeInterval(Double(step - 30) * 120)
+                let primary = 94 - (step / 4) * 4 - (step >= 18 ? 4 : 0)
+                let secondary = 83 - (step / 3) * 3 - (step >= 8 ? 10 : 0) - (step >= 23 ? 8 : 0)
+                let connected = step > 0 && !(index == 0 && step == 16)
+                points.append(.init(at: at, remaining: Double(index == 0 ? primary : secondary), connect: connected))
             }
+            var accountQuota = quota
+            accountQuota.remainingPercent = points.last?.remaining
+            let used = zip(points, points.dropFirst()).reduce(0.0) { total, pair in
+                total + (pair.1.connect ? pair.0.remaining - pair.1.remaining : 0)
+            }
+            accountQuota.usageTrend = QuotaUsageTrend(status: "ready", from: now.addingTimeInterval(-3_600), to: now,
+                bucketSeconds: 300, balancePoints: points, totalUsed: used,
+                coverageSeconds: Double(points.filter(\.connect).count) * 120, observedAt: now)
+            let email = index == 0 ? "studio@example.test" : "account-1-long-but-valid-display-name@example.test"
             store.readings[account.id] = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now,
-                windows: [accountQuota], email: "account-\(index)-long-but-valid-display-name@example.test", identityKey: account.id.uuidString)
+                windows: [accountQuota], email: email, identityKey: account.id.uuidString)
         }
         let semantics = try XCTUnwrap(QuotaWindowSemantics(quota))
         let selection = QuotaAnalysisSelection(accountID: accounts[0].id.uuidString, windowKey: semantics.selectionKey,
                                                comparisonID: accounts[1].id.uuidString)
         selection.save(to: preferences)
-        for (width, grouping) in [(520.0, QuotaAnalysisGrouping.account), (900.0, .account), (520.0, .email), (900.0, .email)] {
-            let host = NSHostingView(rootView: QuotaAnalysisView(store: store, initialGrouping: grouping).frame(width: width).background(Color(nsColor: .windowBackgroundColor)))
+        let cases: [(CGFloat, QuotaAnalysisGrouping, ColorScheme, String?)] = [
+            (520, .account, .light, nil), (900, .account, .light, ""), (520, .email, .dark, nil),
+            (900, .email, .light, nil), (900, .account, .dark, "-dark"), (388, .account, .light, "-narrow")
+        ]
+        for (width, grouping, scheme, suffix) in cases {
+            let host = NSHostingView(rootView: QuotaAnalysisView(store: store, initialGrouping: grouping)
+                .padding(12).frame(width: width).background(PanelStyle.background).environment(\.colorScheme, scheme))
             let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: width, height: 740),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
             window.isReleasedWhenClosed = false; window.contentView = host
             defer { window.contentView = nil; window.close() }
             host.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.05))
@@ -195,8 +289,10 @@ final class QuotaAnalysisLayoutTests: XCTestCase {
                 XCTAssertEqual(host.fittingSize.height, fitted.height, accuracy: 0.5)
             }
             XCTAssertEqual(QuotaAnalysisSelection.load(from: preferences), selection)
-            if width == 900, grouping == .account, let path = ProcessInfo.processInfo.environment["TOKENBAR_ANALYSIS_PREVIEW_PATH"], !path.isEmpty {
-                let output = URL(fileURLWithPath: path)
+            if let suffix, let path = ProcessInfo.processInfo.environment["TOKENBAR_ANALYSIS_PREVIEW_PATH"], !path.isEmpty {
+                let file = URL(fileURLWithPath: path)
+                let output = file.deletingLastPathComponent()
+                    .appendingPathComponent(file.deletingPathExtension().lastPathComponent + suffix + ".png")
                 try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
                 host.setFrameSize(fitted); host.layoutSubtreeIfNeeded()
                 let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))

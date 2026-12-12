@@ -133,7 +133,7 @@ final class Diagnostics: @unchecked Sendable {
         // Never print arbitrary persistence keys, even if a caller supplied a sensitive filename.
         let knownFiles: Set<String> = ["accounts.json", "snapshot-sources.json", "reading-cache.json",
             "readings.json", "menu-readings.json", "account-emails.json", "reset-calendar-history.json",
-            "notice-receipts.json", "quota-insights.json", "menu-presets.json", "cloud-sources.json",
+            "notice-receipts.json", "quota-insights.json", "local-quota-history.json", "menu-presets.json", "cloud-sources.json",
             "cloud-relay-imports.json", "god-quotas.json", "synced-quotas.json"]
         for (index, name) in persistence.writeCounts.keys.sorted().enumerated() {
             let label = knownFiles.contains(name) ? name : "other-state-\(index + 1)"

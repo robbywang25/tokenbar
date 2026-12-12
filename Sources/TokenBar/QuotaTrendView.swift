@@ -28,7 +28,7 @@ struct QuotaTrendView: View {
 
     private func history(_ trend: QuotaUsageTrend, analysis: QuotaUsageAnalysis) -> some View {
         let stale = analysis.status == "stale" || !reading.isFresh(at: now)
-        let color = stale ? Color.secondary : Color.accentColor
+        let color = stale ? Color.secondary : PanelStyle.tint
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
                 Text(stale ? "历史趋势 · 等待更新" : "\(trend.rangeLabel)剩余额度")
@@ -39,6 +39,8 @@ struct QuotaTrendView: View {
 
             ZStack {
                 QuotaTrendGrid().stroke(.primary.opacity(0.07), lineWidth: 1)
+                QuotaTrendArea(points: analysis.points, from: trend.from, to: trend.to)
+                    .fill(LinearGradient(colors: [color.opacity(0.15), color.opacity(0.01)], startPoint: .top, endPoint: .bottom))
                 QuotaTrendLine(points: analysis.points, from: trend.from, to: trend.to)
                     .stroke(color, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
                 QuotaTrendDots(points: analysis.points, from: trend.from, to: trend.to)
@@ -162,6 +164,32 @@ struct QuotaTrendDots: Shape {
             guard startsSegment || endsSegment else { continue }
             let center = QuotaTrendLine.position(point, from: from, to: to, in: rect)
             path.addEllipse(in: CGRect(x: center.x - 2, y: center.y - 2, width: 4, height: 4))
+        }
+        return path
+    }
+}
+
+/// Each connected span closes to its own baseline. Gaps and resets stay unfilled.
+struct QuotaTrendArea: Shape {
+    let points: [QuotaBalancePoint]
+    let from: Date
+    let to: Date
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard to > from, points.count > 1 else { return path }
+        for index in 1..<points.count where points[index].connect {
+            if index == 1 || !points[index - 1].connect {
+                let start = QuotaTrendLine.position(points[index - 1], from: from, to: to, in: rect)
+                path.move(to: CGPoint(x: start.x, y: rect.maxY))
+                path.addLine(to: start)
+            }
+            let next = QuotaTrendLine.position(points[index], from: from, to: to, in: rect)
+            path.addLine(to: next)
+            if index == points.count - 1 || !points[index + 1].connect {
+                path.addLine(to: CGPoint(x: next.x, y: rect.maxY))
+                path.closeSubpath()
+            }
         }
         return path
     }

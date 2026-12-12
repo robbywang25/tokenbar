@@ -31,6 +31,11 @@ enum QuotaSampleLookup {
         return time.timeIntervalSince(points[lower - 1].at) <= points[lower].at.timeIntervalSince(time) ? lower - 1 : lower
     }
 
+    static func exact(at time: Date, in points: [QuotaBalancePoint]) -> QuotaBalancePoint? {
+        guard let index = closestIndex(to: time, in: points), points[index].at == time else { return nil }
+        return points[index]
+    }
+
     static func hit(x: CGFloat, width: CGFloat, from: Date, to: Date, points: [QuotaBalancePoint]) -> Date? {
         let span = to.timeIntervalSince(from)
         guard width.isFinite, width > 0, x.isFinite, (0...width).contains(x), span > 0 else { return nil }
@@ -46,6 +51,12 @@ enum QuotaSampleLookup {
 }
 
 struct QuotaAnalysisChart: View {
+    enum Origin: String {
+        case source = "采样"
+        case local = "本机采样"
+        case demo = "演示数据"
+    }
+
     let primary: [QuotaBalancePoint]
     let secondary: [QuotaBalancePoint]
     let resetDates: [Date]
@@ -54,6 +65,9 @@ struct QuotaAnalysisChart: View {
     let primaryStale: Bool
     let secondaryStale: Bool
     let chartLabel: String
+    let primaryName: String
+    let secondaryName: String?
+    let origin: Origin
     let dateText: (Date) -> String
     @Binding var inspectionAt: Date?
 
@@ -71,35 +85,39 @@ struct QuotaAnalysisChart: View {
         switch hover {
         case .outside: return selectedIndex.map { primary[$0] }
         case .gap: return nil
-        case .sample(let at): return primary.first { $0.at == at }
+        case .sample(let at): return QuotaSampleLookup.exact(at: at, in: primary)
         }
     }
 
     var body: some View {
         let point = visiblePoint
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("剩余额度").font(.subheadline.weight(.semibold))
-                Spacer()
-                if let point {
-                    Text("采样 " + dateText(point.at) + " · " + percent(point))
-                        .monospacedDigit()
-                } else {
-                    Text("此处没有采样").foregroundStyle(.secondary)
-                }
+        let match = point.flatMap { QuotaSampleLookup.exact(at: $0.at, in: secondary) }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("剩余额度趋势").font(.headline)
+                if primaryStale { Text("历史记录").foregroundStyle(.secondary) }
+                Spacer(minLength: 4)
+                Text(origin.rawValue + " · \(primary.count) 个点")
+                    .monospacedDigit().fontWeight(origin == .demo ? .semibold : .regular)
+                    .foregroundStyle(origin == .demo ? PanelStyle.caution : Color.secondary)
             }
-            HStack(spacing: 6) {
-                VStack(alignment: .trailing) {
-                    Text("100%")
-                    Spacer()
-                    Text("50%")
-                    Spacer()
-                    Text("0%")
+            legend(name: primaryName, color: primaryColor, point: point, stale: primaryStale, dashed: false)
+            if let secondaryName {
+                legend(name: secondaryName, color: secondaryColor, point: match ?? secondary.last, stale: secondaryStale,
+                       dashed: true, showLatest: match == nil)
+            }
+            HStack(spacing: 8) {
+                VStack(alignment: .trailing, spacing: 0) {
+                    ForEach([100, 75, 50, 25, 0], id: \.self) { percent in
+                        if percent != 100 { Spacer() }
+                        Text("\(percent)%")
+                    }
                 }
-                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .trailing)
                 GeometryReader { geometry in
                     QuotaAnalysisPlot(primary: primary, secondary: secondary, resetDates: resetDates,
-                        from: from, to: to, primaryStale: primaryStale, secondaryStale: secondaryStale,
+                        from: from, to: to, primaryColor: primaryColor, secondaryColor: secondaryColor,
                         selectedPoint: point)
                         .contentShape(Rectangle())
                         .onContinuousHover { phase in
@@ -116,32 +134,77 @@ struct QuotaAnalysisChart: View {
                         }
                 }
             }
-            .frame(height: 186)
+            .frame(height: 168)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(chartLabel)
+            .accessibilityLabel(origin.rawValue + "，" + chartLabel)
             .help("移动指针查看采样，点按保留选中的采样点")
             HStack {
                 Text(dateText(from))
                 Spacer()
+                Text(dateText(from.addingTimeInterval(to.timeIntervalSince(from) / 2)))
+                Spacer()
                 Text(dateText(to))
             }
+            .padding(.leading, 42)
             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            Slider(value: Binding(get: { Double(selectedIndex ?? 0) }, set: { value in
-                guard !primary.isEmpty else { return }
-                hover = .outside
-                inspectionAt = primary[min(primary.count - 1, max(0, Int(value.rounded())))].at
-            }), in: 0...Double(max(1, primary.count - 1)), step: 1)
-            .disabled(primary.count < 2)
-            .accessibilityLabel("查看真实采样点")
-            .accessibilityValue(selectedIndex.map { dateText(primary[$0].at) + "，剩余 " + percent(primary[$0]) } ?? "暂无采样")
-            if !resetDates.isEmpty {
-                Text("虚线标出已记录的重置时间").font(.caption2).foregroundStyle(.secondary)
+            if primary.count > 1 {
+                HStack(spacing: 12) {
+                    Slider(value: Binding(get: { Double(selectedIndex ?? 0) }, set: { value in
+                        guard !primary.isEmpty else { return }
+                        hover = .outside
+                        inspectionAt = primary[min(primary.count - 1, max(0, Int(value.rounded())))].at
+                    }), in: 0...Double(max(1, primary.count - 1)), step: 1)
+                    .controlSize(.small)
+                    .accessibilityLabel(origin == .demo ? "查看演示采样点" : "查看真实采样点")
+                    .accessibilityValue(selectedIndex.map { dateText(primary[$0].at) + "，剩余 " + percent(primary[$0]) } ?? "暂无采样")
+                    Button("回到最新") {
+                        inspectionAt = nil
+                        hover = .outside
+                    }
+                    .controlSize(.small)
+                    .disabled(inspectionAt == nil)
+                }
+            }
+            if !primary.dropFirst().contains(where: \.connect) {
+                Label("连续采样不足，暂时只能查看单个采样点。", systemImage: "clock")
+                    .foregroundStyle(.secondary)
+            } else if !resetDates.isEmpty || secondaryName != nil {
+                Text((resetDates.isEmpty ? "" : "竖虚线标出重置时刻。") + (secondaryName == nil ? "" : "对比比例按各自套餐计算，仅对齐同时刻的采样。"))
+                    .foregroundStyle(.secondary)
             }
         }
         .font(.caption)
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.separator, lineWidth: 0.5).allowsHitTesting(false) }
+        .tokenSurface(padding: 14)
+    }
+
+    private var primaryColor: Color { primaryStale ? .secondary : PanelStyle.tint }
+    private var secondaryColor: Color { secondaryStale ? .secondary.opacity(0.7) : PanelStyle.caution }
+
+    private func legend(name: String, color: Color, point: QuotaBalancePoint?, stale: Bool, dashed: Bool,
+                        showLatest: Bool = false) -> some View {
+        HStack(spacing: 8) {
+            Path { path in
+                path.move(to: .init(x: 0, y: 4))
+                path.addLine(to: .init(x: 22, y: 4))
+            }
+            .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: dashed ? [4, 4] : []))
+            .frame(width: 22, height: 8)
+            .accessibilityHidden(true)
+            Text(name).font(.system(size: 12, weight: .medium))
+                .lineLimit(1).truncationMode(.middle).help(name)
+            Spacer(minLength: 4)
+            if let point {
+                Text((showLatest ? "最近 " : "") + dateText(point.at))
+                    .foregroundStyle(.secondary).fixedSize()
+                Text(AnalysisText.percent(point.remaining, stale: stale))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundStyle(color).fixedSize()
+            } else {
+                Text(dashed ? "时段内无采样" : "此处没有采样").foregroundStyle(.secondary)
+            }
+        }
+        .monospacedDigit()
+        .accessibilityElement(children: .combine)
     }
 
     private func sample(at x: CGFloat, width: CGFloat) -> Date? {
@@ -152,7 +215,7 @@ struct QuotaAnalysisChart: View {
     }
 
     private func percent(_ point: QuotaBalancePoint) -> String {
-        point.remaining.formatted(.number.precision(.fractionLength(0...1))) + "%"
+        AnalysisText.percent(point.remaining, stale: primaryStale)
     }
 }
 
@@ -178,8 +241,8 @@ private struct QuotaAnalysisPlot: View {
     let resetDates: [Date]
     let from: Date
     let to: Date
-    let primaryStale: Bool
-    let secondaryStale: Bool
+    let primaryColor: Color
+    let secondaryColor: Color
     let selectedPoint: QuotaBalancePoint?
     var body: some View {
         Canvas { context, size in
@@ -189,8 +252,9 @@ private struct QuotaAnalysisPlot: View {
             context.stroke(grid, with: .color(Color.primary.opacity(0.08)), lineWidth: 1)
             let resets = QuotaAnalysisResetLines(dates: resetDates, from: from, to: to).path(in: rect)
             context.stroke(resets, with: .color(Color.secondary.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [2, 4]))
-            let secondaryColor = secondaryStale ? Color.secondary.opacity(0.65) : Color.orange
-            let primaryColor = primaryStale ? Color.secondary : Color.accentColor
+            let area = QuotaTrendArea(points: primary, from: from, to: to).path(in: rect)
+            context.fill(area, with: .linearGradient(Gradient(colors: [primaryColor.opacity(0.16), primaryColor.opacity(0.01)]),
+                startPoint: .init(x: rect.minX, y: rect.minY), endPoint: .init(x: rect.minX, y: rect.maxY)))
             let secondaryLine = QuotaTrendLine(points: secondary, from: from, to: to).path(in: rect)
             let secondaryDots = QuotaTrendDots(points: secondary, from: from, to: to).path(in: rect)
             context.stroke(secondaryLine, with: .color(secondaryColor), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [5, 4]))

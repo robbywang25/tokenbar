@@ -6,6 +6,95 @@ import XCTest
 
 final class DashboardLayoutTests: XCTestCase {
     @MainActor
+    func testProviderCollapseAndSearchRevealMatchesWithoutChangingAccountState() throws {
+        let fixture = try DashboardLayoutFixture()
+        defer { fixture.remove() }
+        let restore = try enableAccessibility()
+        defer { restore() }
+        let store = fixture.makeStore()
+        defer { store.stop() }
+        fixture.populate(store, crowded: false, stale: false)
+        let before = store.accounts
+        let selection = store.menuBarPresenter.effectiveMenuSelection
+        let panel = DashboardPanelState()
+        let host = NSHostingView(rootView: DashboardView(store: store, panel: panel))
+        let window = hiddenWindow(hosting: host)
+        defer { window.contentView = nil; window.close() }
+        func find(_ text: String) -> AnyObject? { elements(window).first { name($0).contains(text) } }
+        func press(_ label: String) throws {
+            let item = try XCTUnwrap(find(label), label)
+            XCTAssertEqual(item.accessibilityPerformPress?(), true)
+            _ = try layout(host)
+        }
+        _ = try layout(host)
+        try press("OpenAI，15 个账号")
+        XCTAssertNil(find("account-0@example.test"))
+        XCTAssertNotNil(find("account-1@example.test"))
+        try press("搜索账号")
+        let field = try XCTUnwrap(descendants(of: host).compactMap { $0 as? NSTextField }.first(where: \.isEditable))
+        field.stringValue = "account-0@"
+        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field)
+        _ = try layout(host)
+        XCTAssertNotNil(find("account-0@example.test"))
+        XCTAssertEqual(store.accounts, before)
+        XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection, selection)
+        XCTAssertTrue(store.accountRegistry.disabledAccounts.isEmpty)
+    }
+
+    @MainActor
+    func testRedesignedDashboardWithRealPanelControlsAndWideWindow() throws {
+        let fixture = try DashboardLayoutFixture()
+        defer { fixture.remove() }
+        let store = fixture.makeStore()
+        defer { store.stop() }
+        let base = Date(timeIntervalSince1970: 1_797_047_100)
+        store.now = base
+        store.lastRefresh = base
+        let labels = ["Codex 1", "Codex 2", "Claude Code 1", "Claude Code 2", "Gemini", "Grok Build"]
+        let mail = ["studio", "personal", "research", "work", "product", "design"]
+        store.accounts = labels.enumerated().map { i, label in
+            AccountConfig(provider: .snapshot, name: "Fixture", method: .snapshotFile,
+                          location: "/synthetic/unused-\(i)", sourceAccountID: "fixture-\(i)", serviceLabel: label)
+        }
+        let values = [76.0, 24, 8, 82, 69, 42]
+        for (index, account) in store.accounts.enumerated() {
+            let observed = index == 3 ? base.addingTimeInterval(-1800) : base
+            let windows = [
+                QuotaWindow(id: "five", label: "5 小时", remainingPercent: values[index],
+                            resetsAt: base.addingTimeInterval(Double(index + 1) * 2300)),
+                QuotaWindow(id: "week", label: "每周", remainingPercent: Double(90 - index * 12),
+                            resetsAt: base.addingTimeInterval(Double(index + 1) * 86_400))
+            ]
+            store.setReading(AccountReading(status: .connected, checkedAt: base, lastSuccessAt: observed,
+                windows: windows, credits: index == 0 ? 1240 : nil, email: mail[index] + "@example.com",
+                planName: index == 0 ? "ChatGPT Pro 200" : index == 2 ? "Max 5x" : nil), for: account)
+        }
+        store.menuBarPresenter.rememberMenuChoices()
+        store.storeInsights.toggleFavorite(store.accounts[0])
+        XCTAssertEqual(store.dashboardAccountList.groups.first { $0.id == "anthropic" }?.freshCount, 1)
+        XCTAssertEqual(DashboardCardLayout.columnCount(width: 420), 1)
+        XCTAssertEqual(DashboardCardLayout.columnCount(width: 940), 2)
+        XCTAssertEqual(DashboardCardLayout.columnCount(width: 1280), 3)
+        for (title, width, dark) in [("overview", 440, false), ("overview-dark", 440, true), ("overview-wide", 984, false)] {
+            let panel = DashboardPanelState()
+            let size = CGSize(width: width, height: width == 440 ? 620 : 760)
+            let host = NSHostingView(rootView: DashboardView(store: store, panel: panel, fillsWindow: width > 440))
+            let window = hiddenWindow(hosting: host, size: size)
+            defer { window.contentView = nil; window.close() }
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            host.layoutSubtreeIfNeeded()
+            let scroll = try XCTUnwrap(descendants(of: host).compactMap { $0 as? NSScrollView }.first)
+            let document = try XCTUnwrap(scroll.documentView)
+            XCTAssertLessThanOrEqual(document.frame.width, size.width + 0.5)
+            XCTAssertEqual(host.frame.size, size)
+            if width > 440 { XCTAssertLessThan(document.frame.height, 720) }
+            try preview(host, name: title)
+        }
+    }
+
+    @MainActor
     func testSearchOnlyMatchesPresentedFieldsAndUpdatesCountsWithoutChangingOtherSurfaces() throws {
         let fixture = try DashboardLayoutFixture()
         defer { fixture.remove() }

@@ -14,6 +14,14 @@ final class AppStore: ObservableObject {
     @Published var accounts: [AccountConfig] = [] {
         didSet {
             readingsStateGeneration &+= 1
+            if !isDemo, !localHistory.series.isEmpty {
+                let enabled = Set(oldValue.lazy.filter(\.enabled).map(\.id))
+                let paused = accounts.filter { !$0.enabled && enabled.contains($0.id) }
+                if !paused.isEmpty {
+                    for account in paused { localHistory.interrupt(owner: account.id) }
+                    dashboardForecastCache.reset()
+                }
+            }
             guard !readingCache.isEmpty else { return }
             let signatures = Dictionary(accounts.map { ($0.id, AccountEmail.sourceSignature($0)) }, uniquingKeysWith: { first, _ in first })
             let filtered = readingCache.filter { signatures[$0.key] == $0.value.sourceSignature }
@@ -29,6 +37,11 @@ final class AppStore: ObservableObject {
             dashboardForecastCache.invalidate(previous: oldValue, current: readingCache)
         }
     }
+    @Published var localHistoryEnabled = false
+    var localHistory = LocalQuotaHistory()
+    var localHistoryDirty = false
+    var localHistoryLastWrite: Date?
+    var localHistoryBlocked = false
     let dashboardForecastCache = DashboardForecastCache()
     private var readingsStateGeneration = 0
     private var cachedReadings: (stateGen: Int, backoffGen: Int, nowKey: TimeInterval, values: [UUID: AccountReading])?
@@ -75,6 +88,7 @@ final class AppStore: ObservableObject {
         let signature = AccountEmail.sourceSignature(account)
         if readingCache[account.id]?.sourceSignature != signature { readingCache[account.id] = ReadingCache(sourceSignature: signature) }
         readingCache[account.id]?.reading = reading
+        sampleLocalHistory(reading, for: account)
     }
     @Published var isRefreshing = false
     @Published var issues: [AppIssue] = []
@@ -193,6 +207,7 @@ final class AppStore: ObservableObject {
         refreshScheduler.stop()
         beforeRefresh = nil; beforeSourceRefresh = nil; onSavedStateChange = nil
         if !isDemo {
+            flushLocalHistory()
             storePersistence.persistReadings()
             storePersistence.persistResetCalendarHistoryIfNeeded()
             storeInsights.persistInsights()
@@ -222,6 +237,7 @@ final class AppStore: ObservableObject {
     }
 
     private func loadProfileState(cloudSources: [CloudQuotaSource] = [], waitForCloud: Bool = false) {
+        loadLocalHistory()
         menuPresetsController.prepareForProfileLoad()
         blockedQuotaSourceIDs = Set((defaults.stringArray(forKey: "blockedQuotaSourceIDs.v1") ?? []).compactMap(UUID.init(uuidString:)))
         trendRange = QuotaHistoryRange(rawValue: defaults.string(forKey: "trendRange.v1") ?? "") ?? .hour
@@ -396,6 +412,7 @@ final class AppStore: ObservableObject {
     }
 
     func stop() {
+        flushLocalHistory()
         profileGeneration += 1
         isStopped = true
         revision += 1
@@ -405,6 +422,7 @@ final class AppStore: ObservableObject {
 
     func loadDemo() {
         guard canEnterDemo else { return }
+        flushLocalHistory()
         revision += 1; isDemo = true
         insightPreferences = QuotaInsightPreferences()
         noticeCenter = NoticeCenter(persistence: persistence, defaults: preferences, insightPreferences: insightPreferences,
@@ -426,7 +444,7 @@ final class AppStore: ObservableObject {
                           QuotaWindow(id: "reserve", label: "每周", remainingPercent: 100, resetsAt: base.addingTimeInterval(345600), group: "reserve", model: "Luna")],
                 credits: 24150.50, resetCardsAvailable: 2, resetCards: [ResetCard(status: "available", expiresAt: base.addingTimeInterval(864000))], name: "Personal", email: "personal@example.com"),
             claude.id: AccountReading(status: .connected, checkedAt: base, lastSuccessAt: base,
-                windows: [QuotaWindow(id: "five", label: "5 小时", remainingPercent: 76, resetsAt: base.addingTimeInterval(7200)), QuotaWindow(id: "week", label: "每周", remainingPercent: 58, resetsAt: base.addingTimeInterval(259200))], email: "work@example.com"),
+                windows: [QuotaWindow(id: "five", label: "5 小时", remainingPercent: 76, resetsAt: base.addingTimeInterval(7200), startsAt: base.addingTimeInterval(-10800)), QuotaWindow(id: "week", label: "每周", remainingPercent: 58, resetsAt: base.addingTimeInterval(259200), startsAt: base.addingTimeInterval(-345600))], email: "work@example.com"),
             grok.id: AccountReading(status: .connected, checkedAt: base, lastSuccessAt: base,
                 windows: [QuotaWindow(id: "week", label: "每周", remainingPercent: 94, resetsAt: base.addingTimeInterval(36000), startsAt: base.addingTimeInterval(-568800))], email: "builder@example.com")
         ]

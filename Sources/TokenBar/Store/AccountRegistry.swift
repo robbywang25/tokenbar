@@ -280,6 +280,7 @@ final class AccountRegistry {
             store.clearIssue(.localConnectionFailed)
             store.storePersistence.persistReadings()
             store.storePersistence.persistResetCalendarHistoryIfNeeded()
+            store.flushLocalHistory(ifDue: true)
             store.publishWidgetSnapshot()
         } catch {
             if savedSecret { CredentialStore.delete(account: config.id.uuidString) }
@@ -321,6 +322,7 @@ final class AccountRegistry {
                         Task { await OAuthCredentialCoordinator.shared.removeRecovery(kind: config.provider, location: location, keychain: keychain) }
                     }
                 }
+                store.removeLocalHistory(for: config.id)
                 store.resetCalendarHistory.removeAccount(config.id)
                 store.storePersistence.persistReadings()
                 store.storePersistence.persistResetCalendarHistoryIfNeeded()
