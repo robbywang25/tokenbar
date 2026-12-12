@@ -30,9 +30,12 @@ extension AppStore {
         }
         var snapshot = TokenBarWidgetSnapshot(generatedAt: date, accounts: rows, totalAccountCount: eligible.count)
         let ranked = snapshot.rankedAccounts(at: date)
-        snapshot.accounts = Array([TokenWidgetPriority.pinned, .normal, .low].flatMap { priority in
+        let retained = Set([TokenWidgetPriority.pinned, .normal, .low].flatMap { priority in
             ranked.filter { ($0.widgetPriority ?? .normal) == priority }
-        }.prefix(TokenBarWidgetConstants.maximumDisplayedAccounts))
+        }.prefix(TokenBarWidgetConstants.maximumDisplayedAccounts).map(\.id))
+        // Urgency decides who fits. Equal-weight overview rows retain their
+        // original order without sending private source IDs to the extension.
+        snapshot.accounts = rows.filter { retained.contains($0.id) }
         snapshot.accounts = snapshot.displayOrderedAccounts()
         return snapshot
     }
@@ -41,14 +44,10 @@ extension AppStore {
         let observed = reading?.lastSuccessAt.flatMap { value in
             Self.widgetDate(value) && value <= date.addingTimeInterval(FreshnessLevel.futureTolerance) ? value : nil
         }
-        let rankingObserved: Date? = {
-            guard let reading, let observed else { return nil }
-            if reading.sourceCollectedAtPresent == true || reading.sourceCollectedAt != nil {
-                guard let source = reading.sourceCollectedAt, Self.widgetDate(source), source <= date.addingTimeInterval(FreshnessLevel.futureTolerance) else { return nil }
-                return min(observed, source)
-            }
-            return observed
-        }()
+        let rankingObserved = observed == nil ? nil : reading?.trustedObservation(at: date)
+        let valueObserved = observed == nil ? nil : (rankingObserved ?? reading?.observationTime).flatMap {
+            Self.widgetDate($0) && $0 <= date.addingTimeInterval(FreshnessLevel.futureTolerance) ? $0 : nil
+        }
         let provider = Self.widgetText(account.menuAgentPrefix, maximum: 16) ?? "JSON"
         let rawPlan = SubscriptionPlanLabel.displayName(planName: reading?.planName, multiplier: reading?.planMultiplier,
                                                       isCodex: account.isCodexService)
@@ -106,9 +105,6 @@ extension AppStore {
             }
         }
         let ordered = projected.filter(\.selected) + projected.filter { !$0.selected }
-        let valueObserved = observed == nil ? nil : reading?.observationTime.flatMap {
-            Self.widgetDate($0) && $0 <= date.addingTimeInterval(FreshnessLevel.futureTolerance) ? $0 : nil
-        }
         var metrics = Array(ordered.prefix(TokenBarWidgetConstants.maximumMetrics).map(\.metric))
         // Keep the selected quota order, but never lose known points behind three windows.
         if let credits = projected.first(where: { $0.metric.id == "credits" })?.metric,

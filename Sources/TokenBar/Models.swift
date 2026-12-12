@@ -307,6 +307,20 @@ struct AccountReading: Codable, Equatable {
         return earliest
     }
 
+    /// A later fetch can replay an older snapshot. For historical selection, check
+    /// every supplied clock before taking the minimum, without imposing a TTL.
+    func trustedObservation(at now: Date) -> Date? {
+        let latest = now.addingTimeInterval(FreshnessLevel.futureTolerance)
+        func valid(_ date: Date) -> Bool {
+            date.timeIntervalSince1970 >= 1_577_836_800 && date <= latest
+        }
+        guard let lastSuccessAt, valid(lastSuccessAt),
+              sourceCollectedAtPresent != true || sourceCollectedAt != nil,
+              sourceCollectedAt.map(valid) != false,
+              usageMetrics?.allSatisfy({ valid($0.observedAt) }) != false else { return nil }
+        return observationTime
+    }
+
     var freshnessDeadline: Date? {
         FreshnessLevel.deadline(observedAt: lastSuccessAt, sourceObservedAt: sourceCollectedAt,
             sourceTimeRequired: sourceCollectedAtPresent == true, additionalObservations: (usageMetrics ?? []).map(\.observedAt),

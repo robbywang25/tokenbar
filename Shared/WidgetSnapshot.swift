@@ -176,7 +176,9 @@ public struct TokenBarWidgetAccount: Codable, Equatable, Identifiable, Sendable 
               candidate.timeIntervalSince1970.isFinite, observedAt.timeIntervalSince1970.isFinite,
               (1_577_836_800...4_102_444_800).contains(candidate.timeIntervalSince1970),
               candidate <= observedAt else { return nil }
-        return candidate
+        // Older hosts recorded the source time without accounting for earlier
+        // API samples. A later read cannot extend that sample's ranking grace.
+        return min(candidate, valueObservedAt ?? candidate)
     }
 
     public var rankingExpiresAt: Date? {

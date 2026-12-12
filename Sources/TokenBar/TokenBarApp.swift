@@ -57,7 +57,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     private var installedStatusState: (segments: [MenuBarTitle.Segment], accessibilityTitle: String, toolTip: String)?
 
     init(cloud: GodWorkspace? = nil, standaloneWindow: NSWindow? = nil) {
-        self.cloud = cloud ?? GodWorkspace()
+        self.cloud = cloud ?? GodWorkspace(startInDemo: CommandLine.arguments.contains("--demo"))
         self.standaloneWindow = standaloneWindow
         super.init()
     }
@@ -110,9 +110,10 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         }
         observeStore(store)
         Task {
-            if CommandLine.arguments.contains("--demo") { store.loadDemo() }
-            else if CommandLine.arguments.contains("--connect-local") { await store.accountRegistry.connectLocalAccounts() }
-            else { await store.refreshScheduler.refresh() }
+            if !store.isDemo {
+                if CommandLine.arguments.contains("--connect-local") { await store.accountRegistry.connectLocalAccounts() }
+                else { await store.refreshScheduler.refresh() }
+            }
             if CommandLine.arguments.contains("--show"), !popover.isShown { togglePopover() }
         }
     }
@@ -292,7 +293,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             updateAvailableScreenSize()
             NSApp.activate(ignoringOtherApps: true)
             panel.isVisible = true
-            store.refreshScheduler.setVisibility(panel: true, refreshIfNeeded: false)
+            store.refreshScheduler.setVisibility(panel: true)
             setPopoverSize(panel.section.panelSize(available: panel.availableScreenSize))
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if let window = popover.contentViewController?.view.window {
@@ -300,11 +301,6 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
                 // Opening the panel is not keyboard navigation. Start with the
                 // window itself focused, and let Tab enter the normal key loop.
                 window.makeFirstResponder(nil)
-            }
-            let generation = store.profileGeneration
-            Task {
-                guard store.profileGeneration == generation, !store.isStopped else { return }
-                await store.refreshScheduler.refresh()
             }
         }
     }

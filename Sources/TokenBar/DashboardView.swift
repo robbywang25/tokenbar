@@ -63,6 +63,7 @@ struct DashboardView: View {
                              fillsWindow: fillsWindow, onPanelSizeChange: onPanelSizeChange)
             // The store survives sign-in and logout; its drafts must not.
             .id(store.profileGeneration)
+            .id(store.isDemo)
     }
 }
 
@@ -78,13 +79,9 @@ private struct ProfileDashboardView: View {
     @State private var destination: DashboardDestination?
     @FocusState private var focusedWindow: WindowAnalysisTarget?
     @State private var expandedAccounts: Set<UUID> = []
+    @State private var accountSearch: String?
     @State private var selectedTab: DashboardSection
     @State private var calendarDate = Date()
-    @State private var showingPresetName = false
-    @State private var presetName = ""
-    @State private var editingPresetID: UUID?
-    @State private var deletingPresetID: UUID?
-    @State private var showingPresetDeletion = false
     @State private var accountPendingRemoval: AccountConfig?
     @State private var sourcePendingDisconnect: SnapshotSource?
     @State private var thresholdDraftText = ""
@@ -139,32 +136,9 @@ private struct ProfileDashboardView: View {
             if !fillsWindow { onPanelSizeChange(size) }
         }
         .onChange(of: selectedTab) { _, section in panel?.section = section }
-        .onChange(of: store.isDemo) { _, _ in destination = nil }
         .onChange(of: expandedAccounts) { _, _ in panel?.expandedAccounts = expandedAccounts }
         .sheet(isPresented: $showingConnection) {
             ConnectView(store: store)
-        }
-        .alert(editingPresetID == nil ? "新建组合" : "重命名组合", isPresented: $showingPresetName) {
-            TextField("组合名称（最多 80 字）", text: $presetName)
-            Button("取消", role: .cancel) { }
-            Button("保存") {
-                guard store.profileGeneration == generation, !store.isStopped else { return }
-                let trimmed = presetName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard isValidPresetName(trimmed, editingID: editingPresetID) else { return }
-                if let id = editingPresetID { store.menuPresetsController.rename(id: id, name: trimmed) }
-                else { store.menuPresetsController.create(name: trimmed) }
-            }
-            .disabled(!isValidPresetName(presetName.trimmingCharacters(in: .whitespacesAndNewlines), editingID: editingPresetID))
-        }
-        .confirmationDialog("删除组合？", isPresented: $showingPresetDeletion, titleVisibility: .visible) {
-            Button("删除组合", role: .destructive) {
-                guard store.profileGeneration == generation, !store.isStopped,
-                      let id = deletingPresetID else { return }
-                store.menuPresetsController.delete(id: id)
-            }
-            Button("取消", role: .cancel) { }
-        } message: {
-            Text("当前菜单栏选择会保留。")
         }
         .confirmationDialog(
             "移除此账号？",
@@ -209,12 +183,6 @@ private struct ProfileDashboardView: View {
         }
     }
 
-    private func isValidPresetName(_ trimmed: String, editingID: UUID?) -> Bool {
-        guard !trimmed.isEmpty, trimmed.count <= 80,
-              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return false }
-        return !store.menuPresets.contains { $0.id != editingID && $0.name == trimmed }
-    }
-
     private var analysisIsOpen: Bool {
         if case .windowAnalysis = destination { return true }
         return false
@@ -241,7 +209,7 @@ private struct ProfileDashboardView: View {
             header
             Divider()
             if selectedTab == .accounts {
-                presetSwitcher
+                DashboardAccountToolbar(store: store, generation: generation, accountSearch: $accountSearch)
                 Divider()
                 accountList
             } else {
@@ -261,85 +229,6 @@ private struct ProfileDashboardView: View {
             Divider()
             footer
         }
-    }
-
-    private var presetSwitcher: some View {
-        HStack(spacing: 8) {
-            Menu {
-                ForEach(store.menuPresets) { preset in
-                    Button {
-                        guard store.profileGeneration == generation, !store.isStopped else { return }
-                        store.menuPresetsController.select(id: preset.id)
-                    } label: {
-                        if store.activeMenuPresetID == preset.id {
-                            Label(preset.name, systemImage: "checkmark")
-                        } else { Text(preset.name) }
-                    }
-                }
-                if !store.menuPresets.isEmpty { Divider() }
-                Menu("管理组合…") {
-                    Button("新建组合") {
-                        editingPresetID = nil
-                        presetName = ""
-                        showingPresetName = true
-                    }
-                    if store.menuPresetsController.isModified, let active = store.menuPresetsController.active {
-                        Button("放弃未保存修改") {
-                            guard store.profileGeneration == generation, !store.isStopped else { return }
-                            store.menuPresetsController.select(id: active.id)
-                        }
-                    }
-                    if let active = store.menuPresetsController.active {
-                        Divider()
-                        Button("重命名「\(active.name)」") {
-                            editingPresetID = active.id
-                            presetName = active.name
-                            showingPresetName = true
-                        }
-                        Button("删除「\(active.name)」", role: .destructive) {
-                            deletingPresetID = active.id
-                            showingPresetDeletion = true
-                        }
-                    }
-                    let others = store.menuPresets.filter { $0.id != store.activeMenuPresetID }
-                    if !others.isEmpty {
-                        Divider()
-                        ForEach(others) { preset in
-                            Menu(preset.name) {
-                                Button("重命名…") {
-                                    editingPresetID = preset.id
-                                    presetName = preset.name
-                                    showingPresetName = true
-                                }
-                                Button("删除…", role: .destructive) {
-                                    deletingPresetID = preset.id
-                                    showingPresetDeletion = true
-                                }
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Text((store.menuPresetsController.active?.name ?? "组合") + (store.menuPresetsController.isModified ? " • 已修改" : ""))
-                    .lineLimit(1)
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityLabel("菜单栏组合")
-            .accessibilityValue((store.menuPresetsController.active?.name ?? "未选择") + (store.menuPresetsController.isModified ? "，已修改" : ""))
-            Spacer(minLength: 0)
-            if store.menuPresetsController.isModified, let active = store.menuPresetsController.active {
-                Button("保存到\(active.name)") {
-                    guard store.profileGeneration == generation, !store.isStopped else { return }
-                    store.menuPresetsController.saveActive()
-                }
-                .lineLimit(1)
-            }
-        }
-        .font(.caption)
-        .controlSize(.small)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
     }
 
     @ViewBuilder private var notices: some View {
@@ -363,18 +252,20 @@ private struct ProfileDashboardView: View {
     }
 
     private var accountList: some View {
-        let list = store.dashboardAccountList
+        let query = (accountSearch ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let list = store.dashboardAccountList(matching: query)
         let menuMetrics = expandedAccounts.isEmpty ? [:] : Dictionary(grouping: store.menuBarPresenter.availableMenuMetrics, by: \.accountID)
         let pinnedIDs = expandedAccounts.isEmpty ? [] : store.menuBarPresenter.effectiveMenuSelection
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
-                if !store.accountRegistry.enabledAccounts.isEmpty {
+                if list.hasEnabledAccounts {
                     HStack(spacing: 8) {
                         Picker("账号筛选", selection: Binding(get: { store.insightPreferences.filter }, set: { filter in
                             // AppKit can deliver a segmented action inside an active
                             // SwiftUI update. Apply it in the next main-actor turn.
+                            let wasDemo = store.isDemo
                             Task { @MainActor in
-                                guard store.profileGeneration == generation, !store.isStopped else { return }
+                                guard store.profileGeneration == generation, store.isDemo == wasDemo, !store.isStopped else { return }
                                 var value = store.insightPreferences
                                 guard value.filter != filter else { return }
                                 value.filter = filter
@@ -412,8 +303,14 @@ private struct ProfileDashboardView: View {
                     // when individual account cards wrap or expand.
                     VStack(alignment: .leading, spacing: 12) {
                         notices
-                        if store.accountRegistry.enabledAccounts.isEmpty {
+                        if !list.hasEnabledAccounts {
                             emptyState
+                        } else if list.groups.isEmpty, !query.isEmpty {
+                            VStack(spacing: 10) {
+                                Text("当前筛选中没有匹配的账号").foregroundStyle(.secondary)
+                                Button("清除搜索") { accountSearch = "" }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 130)
                         } else if list.groups.isEmpty {
                             VStack(spacing: 10) {
                                 Text(emptyFilteredMessage).foregroundStyle(.secondary)
@@ -448,14 +345,18 @@ private struct ProfileDashboardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
                 }
-                .id(AccountListScope(filter: store.insightPreferences.filter, codingOnly: store.insightPreferences.codingOnly))
+                .id(AccountListScope(filter: store.insightPreferences.filter, codingOnly: store.insightPreferences.codingOnly, query: query))
             }
+        }
+        .onChange(of: list.hasEnabledAccounts) { _, enabled in
+            if !enabled { accountSearch = nil }
         }
     }
 
     private struct AccountListScope: Hashable {
         let filter: QuotaAccountFilter
         let codingOnly: Bool
+        let query: String
     }
 
     private var header: some View {
@@ -515,13 +416,14 @@ private struct ProfileDashboardView: View {
                     Image(systemName: "arrow.clockwise").frame(width: 26, height: 24)
                 }
             }
-            .disabled(store.isRefreshing || (store.accounts.isEmpty && store.snapshotSources.isEmpty))
+            .disabled(store.isRefreshing || !store.accountRegistry.hasRefreshableConnections)
             .help("刷新全部账号").accessibilityLabel("刷新全部账号")
             .keyboardShortcut("r")
             Button { showingConnection = true } label: {
                 Image(systemName: "plus").frame(width: 26, height: 24)
             }
-            .help("添加账号").accessibilityLabel("添加账号")
+            .disabled(store.isDemo || store.accountsReadFailed)
+            .help(store.isDemo ? "退出演示后可添加账号" : "添加账号").accessibilityLabel("添加账号")
         }
         .buttonStyle(.borderless)
         .padding(.horizontal, 16).padding(.vertical, 10)
@@ -556,7 +458,35 @@ private struct ProfileDashboardView: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private var emptyState: some View {
+    @ViewBuilder private var emptyState: some View {
+        if store.accountsReadFailed {
+            ContentUnavailableView("账号配置未能读取", systemImage: "exclamationmark.folder",
+                                   description: Text("原文件已保留，修复后请重新打开 TokenBar。"))
+        } else if !store.accounts.isEmpty {
+            ContentUnavailableView {
+                Label("全部账号已关闭", systemImage: "pause.circle")
+            } description: {
+                Text("账号和历史仍保留，重新启用后恢复采集。")
+            } actions: {
+                Button("管理已关闭账号") { destination = .settings }
+            }
+        } else if store.isDemo {
+            ContentUnavailableView("演示账号已移除", systemImage: "play.rectangle",
+                                   description: Text("退出演示可返回自己的账号。"))
+        } else if !store.snapshotSources.isEmpty || store.snapshotSourcesReadFailed {
+            ContentUnavailableView {
+                Label("暂无可显示的账号", systemImage: "tray")
+            } description: {
+                Text("可在设置中检查数据来源和自动加入选项。")
+            } actions: {
+                Button("管理数据来源") { destination = .settings }
+            }
+        } else {
+            onboarding
+        }
+    }
+
+    private var onboarding: some View {
         VStack(spacing: 15) {
             Image(systemName: "rectangle.stack.badge.plus")
                 .font(.system(size: 36, weight: .light)).foregroundStyle(.secondary)
@@ -572,6 +502,7 @@ private struct ProfileDashboardView: View {
                 .padding(.top, 3)
             Button("先看看演示") { store.loadDemo() }
                 .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                .disabled(!store.canEnterDemo)
             Text("账号由你选择接入，凭据保留在本机。")
                 .font(.caption2).foregroundStyle(.tertiary).padding(.top, 18)
         }
@@ -597,7 +528,7 @@ private struct ProfileDashboardView: View {
         let presentation = accountPresentation(account)
         let identity = store.accountRegistry.accountIdentityLabel(account)
         let identityHelp = store.accountRegistry.accountIdentityHelp(account)
-        let service = serviceSummary(account, reading: reading)
+        let service = account.serviceSummary(reading: reading)
         let status = reading?.displayStatus(at: store.now)
         let usageStage = fresh ? reading?.codexUsageStage : nil
         let statusTitle = usageStage?.title ?? status?.title ?? "等待首次读取"
@@ -792,7 +723,7 @@ private struct ProfileDashboardView: View {
         }
         let value = Text(presentation.value(window.displayValue))
             .font(.system(size: 14, weight: .semibold, design: .rounded)).monospacedDigit()
-            .foregroundStyle(fresh ? quotaColor(window.remainingPercent) : .secondary)
+            .foregroundStyle(fresh ? quotaColor(window.unlimited ? nil : window.remainingPercent) : .secondary)
         let hasBalance = !window.unlimited && (window.remainingPercent != nil || window.remaining != nil)
         let pace = QuotaUsageAnalysis.cyclePace(window: window, reading: reading, now: store.now)
         let spoken = (hasBalance ? "剩余 " : "") + presentation.value(window.displayValue)
@@ -907,7 +838,7 @@ private struct ProfileDashboardView: View {
                 Text(presentation.value(window.displayValue))
                     .font(.system(size: 19, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(fresh ? quotaColor(window.remainingPercent) : .secondary)
+                    .foregroundStyle(fresh ? quotaColor(window.unlimited ? nil : window.remainingPercent) : .secondary)
                     .accessibilityLabel(presentation.value(window.displayValue) + (pace.map { "，" + $0.markerDescription } ?? ""))
                     .help(presentation.observation() ?? window.title)
                 if let target = analysisTarget(for: window, account: account, reading: reading) {
@@ -920,7 +851,7 @@ private struct ProfileDashboardView: View {
                     .help("查看此窗口的用量分析")
                     .accessibilityLabel("分析 " + window.title + (window.model.map { " · " + $0 } ?? ""))
                 }
-                if let menuMetric, window.remainingPercent != nil {
+                if let menuMetric, window.supportsMenuBar {
                     menuPinButton(menuMetric, pinned: pinnedIDs.contains(menuMetric.id))
                 }
             }
@@ -1104,17 +1035,17 @@ private struct ProfileDashboardView: View {
     private var settings: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let cloud, !store.isDemo { GodAccountView(cloud: cloud); Divider() }
-            Toggle("登录时启动", isOn: Binding(get: { store.launchAtLogin }, set: { store.setLaunchAtLogin($0) }))
-                .toggleStyle(.switch).controlSize(.small)
+            if !store.isDemo {
+                Toggle("登录时启动", isOn: Binding(get: { store.launchAtLogin }, set: { store.setLaunchAtLogin($0) }))
+                    .toggleStyle(.switch).controlSize(.small)
+            }
             HStack {
                 Text("自动刷新")
                 Spacer()
                 Picker("自动刷新间隔", selection: Binding(get: { store.refreshSeconds }, set: { store.updateRefreshInterval($0) })) {
-                    Text("10 秒").tag(10.0)
-                    Text("15 秒").tag(15.0)
-                    Text("30 秒").tag(30.0)
-                    Text("60 秒").tag(60.0)
-                    Text("120 秒").tag(120.0)
+                    ForEach(AppStore.refreshIntervals, id: \.self) { seconds in
+                        Text("\(Int(seconds)) 秒").tag(seconds)
+                    }
                 }
                 .labelsHidden().frame(width: 100)
             }
@@ -1164,7 +1095,7 @@ private struct ProfileDashboardView: View {
                     Text("桌面小组件").font(.subheadline.weight(.medium))
                     Text("桌面右键 → 编辑小组件 → TokenBar")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("优先显示菜单栏选中的账号，点按小组件打开详情。")
+                    Text("小号优先显示紧急账号，中号和大号按优先级与服务商排列。")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 Divider()
@@ -1395,8 +1326,12 @@ private struct ProfileDashboardView: View {
     }
 
     private var lastRefreshText: String {
+        if !store.accountRegistry.hasRefreshableConnections {
+            if store.accountsReadFailed { return "账号配置未能读取" }
+            return store.accounts.isEmpty ? "暂无可刷新账号" : "已暂停采集"
+        }
         guard let date = store.lastRefresh else { return "等待首次刷新" }
-        return "更新于 " + date.formatted(date: .omitted, time: .standard)
+        return "上次检查 " + date.formatted(date: .omitted, time: .standard)
     }
 
     private func formatted(_ value: Double?) -> String {
@@ -1435,15 +1370,6 @@ private struct ProfileDashboardView: View {
         case .attention: return "当前没有需要处理的账号。"
         case .all: return store.insightPreferences.codingOnly ? "当前没有 Coding 账号。" : "暂无账号。"
         }
-    }
-
-    private func serviceSummary(_ account: AccountConfig, reading: AccountReading?) -> String {
-        guard let plan = SubscriptionPlanLabel.displayName(planName: reading?.planName,
-                                                          multiplier: reading?.planMultiplier,
-                                                          isCodex: account.isCodexService) else {
-            return account.displayService
-        }
-        return account.displayService + " · " + plan
     }
 
     private func accountPresentation(_ account: AccountConfig) -> (symbol: String, color: Color) {

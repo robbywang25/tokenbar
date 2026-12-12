@@ -33,27 +33,42 @@ final class GodWorkspace: ObservableObject {
     private var canonicalAccounts: [String: SyncJSON] = [:]
     private var sharedAccounts: [String: SyncJSON] = [:]
     private var syncTimer: Timer?
-    private var syncSleepObservers: [NSObjectProtocol] = []
-    private var syncPausedForSleep = false
     private var editTask: Task<Void, Never>?
     private static let godID = CloudQuotaSource.godID
     private static let sharedID = CloudQuotaSource.sharedID
 
     init(directory: URL? = nil, defaults: UserDefaults = .standard, http: GodHTTP = GodHTTP(), storage: GodSessionStorage = .live, startTimers: Bool = true,
+         startInDemo: Bool = false,
          journalLoader: @escaping @Sendable (URL) -> GodSyncJournalLoad = { GodSyncJournalLoader.load($0) }) {
         base = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("TokenBar")
         localDefaults = defaults; self.startTimers = startTimers; self.journalLoader = journalLoader
-        store = AppStore(directory: base, startTimers: startTimers, defaults: defaults)
-        authentication = GodAuthentication(directory: base, http: http, storage: storage)
+        store = AppStore(directory: base, startTimers: startTimers, defaults: defaults, startInDemo: startInDemo)
+        authentication = GodAuthentication(directory: base, http: http, storage: storage, loadConnection: !startInDemo)
         authentication.onSignIn = { [weak self] user, config in try await self?.activate(user, configuration: config) }
         authentication.onSignOut = { [weak self] in self?.returnToLocal() }
-        if startTimers && !CommandLine.arguments.contains("--demo") {
+        store.sessionIsChanging = { [weak self] in
+            self?.preparing == true || self?.authentication.isSigningIn == true
+        }
+        if startInDemo {
+            store.deferredStartup = { [weak self] in
+                guard let self else { return }
+                self.authentication.loadSavedConnection()
+                guard self.startTimers else { return }
+                self.store.initialRestoreTask = Task { [weak self] in
+                    guard let self, !self.store.isStopped else { return }
+                    await self.store.recoverOAuthCredentials()
+                    guard !self.store.isStopped else { return }
+                    await self.authentication.restore()
+                }
+                Task { [weak self] in await self?.store.refreshScheduler.refresh(bypassBackoff: false) }
+            }
+        } else if startTimers {
             store.initialRestoreTask = Task { await authentication.restore() }
         }
     }
 
     private func activate(_ user: GodUser, configuration: GodConfiguration) async throws {
-        guard authentication.user == user, authentication.hasSession else { throw CancellationError() }
+        guard authentication.user == user, authentication.hasSession, !store.isDemo, !store.isStopped else { throw CancellationError() }
         epoch += 1; let run = epoch
         preparing = true
         defer { if run == epoch { preparing = false } }
@@ -87,6 +102,20 @@ final class GodWorkspace: ObservableObject {
         syncFailures = 0; syncRetryAt = nil
         profile = directory; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
         isSyncing = false; applying = false; lastSynced = nil; syncMessage = nil
+        if journal.initialized, !journalReadFailed,
+           !FileManager.default.fileExists(atPath: directory.appendingPathComponent("accounts.json").path) {
+            // Catalog discovery may recreate accounts.json before the first sync.
+            // Persist this distinction first so even an offline restart cannot
+            // turn missing local bindings into deletions of other devices' copies.
+            journal.forgetMissingLocalBindings()
+            do { try persistJournal() }
+            catch {
+                // Do not let callbacks from a still-local store write into this profile.
+                profile = nil
+                syncMessage = GodError.storage.localizedDescription
+                throw GodError.storage
+            }
+        }
         if journalReadFailed { syncMessage = "本机同步记录未能读取，原文件已保留。" }
         syncSwitches = defaults.object(forKey: "syncSwitches.v1") == nil || defaults.bool(forKey: "syncSwitches.v1")
         await store.switchProfile(to: StoreProfile(directory: directory, defaults: defaults,
@@ -112,36 +141,27 @@ final class GodWorkspace: ObservableObject {
 
     private func startSyncSchedule(run: Int) {
         stopSyncSchedule()
-        syncPausedForSleep = false
-        armSyncTimer(run: run)
-        let center = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
-            syncSleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        store.refreshScheduler.onIdleChange = { [weak self] paused in
+            guard let self, self.epoch == run else { return }
+            if paused {
+                self.syncTimer?.invalidate(); self.syncTimer = nil
+            } else {
+                self.armSyncTimer(run: run)
                 Task { @MainActor [weak self] in
-                    guard let self, self.epoch == run else { return }
-                    self.syncPausedForSleep = true
-                    self.syncTimer?.invalidate(); self.syncTimer = nil
-                }
-            })
-        }
-        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-            syncSleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.epoch == run, self.syncPausedForSleep else { return }
-                    self.syncPausedForSleep = false
-                    self.armSyncTimer(run: run)
+                    guard let self, self.epoch == run, !self.store.refreshScheduler.pausedForSleep else { return }
                     await self.synchronize()
                 }
-            })
+            }
         }
+        armSyncTimer(run: run)
     }
 
     private func armSyncTimer(run: Int) {
         syncTimer?.invalidate()
-        guard !syncPausedForSleep else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+        guard !store.refreshScheduler.pausedForSleep else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] timer in
             Task { @MainActor [weak self] in
-                guard let self, self.epoch == run else { return }
+                guard let self, self.epoch == run, self.syncTimer === timer else { return }
                 await self.synchronize()
             }
         }
@@ -150,12 +170,8 @@ final class GodWorkspace: ObservableObject {
     }
 
     private func stopSyncSchedule() {
-        syncPausedForSleep = false
+        store.refreshScheduler.onIdleChange = nil
         syncTimer?.invalidate(); syncTimer = nil
-        for observer in syncSleepObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
-        }
-        syncSleepObservers.removeAll()
     }
 
     private struct MigrationBinding {
@@ -213,7 +229,7 @@ final class GodWorkspace: ObservableObject {
                     (range == .hour && envelope?["historyRange"] == nil) else { throw GodError.invalidResponse }
             guard let source = store.cloudQuotaSources[Self.godID]?.source else { throw GodError.invalidResponse }
             let catalog = try SnapshotCatalog.parse(response.data, source: SnapshotSource.locationKey(source.connection), at: Date())
-            guard epoch == run, store.trendRange == range else { return nil }
+            guard epoch == run, !store.isDemo, store.trendRange == range else { return nil }
             catalogMetadata = catalog.serverCatalog
             store.setCloudCatalog(catalog, sourceID: Self.godID)
             store.accountRegistry.setQuotaSourceAuthorization(Self.godID, allowed: true)
@@ -262,6 +278,7 @@ final class GodWorkspace: ObservableObject {
         guard profile != nil, !journalReadFailed, !applying, !preparing, !store.isDemo else { return }
         let previous = journal
         do {
+            if !store.storePersistence.hasCompleteAccountList { journal.forgetMissingLocalBindings() }
             journal.capture(try localRecords(), switches: syncSwitches)
             guard journal != previous else { return }
             try persistJournal()
@@ -279,7 +296,7 @@ final class GodWorkspace: ObservableObject {
     }
 
     func setSyncSwitches(_ enabled: Bool) {
-        guard profile != nil, !preparing, !journalReadFailed else { return }
+        guard profile != nil, !store.isDemo, !preparing, !journalReadFailed else { return }
         syncSwitches = enabled; store.preferences.set(enabled, forKey: "syncSwitches.v1")
         journal.discardSwitchEdits()
         do {
@@ -296,7 +313,7 @@ final class GodWorkspace: ObservableObject {
     }
 
     func synchronize(seeds: [String: SyncJSON] = [:]) async {
-        guard !isSyncing, !preparing, !journalReadFailed, profile != nil, authentication.hasSession else { return }
+        guard !store.isDemo, !isSyncing, !preparing, !journalReadFailed, profile != nil, authentication.hasSession else { return }
         guard syncRetryAt.map({ $0 <= now() }) ?? true else { return }
         let run = epoch
         var serverRetryAt: Date?
@@ -307,10 +324,10 @@ final class GodWorkspace: ObservableObject {
             for attempt in 0..<4 {
                 serverRetryAt = nil
                 let response = try await authentication.request(path: "/sync")
+                guard epoch == run, !store.isDemo else { return }
                 serverRetryAt = response.retryAt
                 guard response.status == 200 else { throw GodError.unavailable }
                 let remote = try JSONDecoder().decode(GodSyncDocument.self, from: response.data); try remote.validate()
-                guard epoch == run else { return }
                 journal.rebase(remote, switches: syncSwitches)
                 if !journal.initialized {
                     if remote.revision == 0 {
@@ -331,11 +348,16 @@ final class GodWorkspace: ObservableObject {
                 let patch = journal.patch(switches: syncSwitches)
                 serverRetryAt = nil
                 let result = try await authentication.request(path: "/sync", method: "PATCH", body: JSONEncoder().encode(patch))
-                guard epoch == run else { return }
+                guard epoch == run, !store.isDemo else { return }
                 serverRetryAt = result.retryAt
                 if result.status == 409 {
                     if attempt == 3 { throw GodError.unavailable }
                     continue
+                }
+                if result.status == 400,
+                   let error = try? JSONDecoder().decode([String: String].self, from: result.data),
+                   error["error"] == "invalid_sync_data" {
+                    throw GodError.syncRejected
                 }
                 guard result.status == 200 else { throw GodError.unavailable }
                 let accepted = try JSONDecoder().decode(GodSyncDocument.self, from: result.data); try accepted.validate()
@@ -348,7 +370,7 @@ final class GodWorkspace: ObservableObject {
             syncMessage = "剩余内容将在下次同步继续。"
         } catch is CancellationError { }
         catch {
-            guard epoch == run else { return }
+            guard epoch == run, !store.isDemo else { return }
             syncFailures = min(syncFailures + 1, 6)
             syncRetryAt = max(now().addingTimeInterval(min(300, 15 * pow(2, Double(syncFailures - 1)))), serverRetryAt ?? .distantPast)
             if error as? GodError == .signedOut { authentication.signOut() }

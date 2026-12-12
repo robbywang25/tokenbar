@@ -5,6 +5,59 @@ import TokenBarWidgetShared
 
 final class MenuRetentionTests: XCTestCase {
     @MainActor
+    func testMenuDistinguishesTinyBalanceZeroUnlimitedAndMissingAfterFailure() throws {
+        let f = try MenuFixture()
+        defer { f.remove() }
+        let store = f.store()
+        store.accounts = [f.account]
+        let now = store.now
+        func read(_ percent: Double?, unlimited: Bool) {
+            let window = QuotaWindow(id: "weekly", label: "每周", remainingPercent: percent, unlimited: unlimited)
+            store.setReading(AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: [window]), for: f.account)
+        }
+        read(nil, unlimited: true)
+        let presenter = store.menuBarPresenter
+        let metric = try XCTUnwrap(presenter.availableMenuMetrics.first)
+        presenter.setMenuMetric(metric, enabled: true)
+        for (percent, unlimited, expected) in [(Double?.none, true, "∞"), (0, true, "∞"), (0.01, false, "<1%"),
+                                                (0.49, false, "<1%"), (0, false, "0%")] {
+            read(percent, unlimited: unlimited)
+            XCTAssertEqual(presenter.statusItemSnapshot().accessibilityTitle, expected)
+            presenter.rememberMenuReadings()
+            store.setReading(AccountReading(status: .unavailable, checkedAt: now), for: f.account)
+            XCTAssertEqual(presenter.statusItemSnapshot().accessibilityTitle, "~" + expected)
+        }
+        store.setReading(AccountReading(status: .unavailable, checkedAt: now, reason: "invalid_data"), for: f.account)
+        XCTAssertEqual(presenter.statusItemSnapshot().accessibilityTitle, "—")
+    }
+
+    @MainActor
+    func testHistoryUsesRealObservationEvenWhenALaterFetchReplaysAnOlderSnapshot() throws {
+        let f = try MenuFixture(); defer { f.remove() }
+        let store = f.store()
+        let now = store.now
+        store.accounts = [f.account]
+        func sample(_ percent: Double, _ success: TimeInterval, _ source: TimeInterval?) -> AccountReading {
+            AccountReading(status: .stale, checkedAt: now, lastSuccessAt: now.addingTimeInterval(success),
+                windows: [QuotaWindow(id: "weekly", label: "每周", remainingPercent: percent)],
+                sourceCollectedAt: source.map(now.addingTimeInterval), sourceCollectedAtPresent: true)
+        }
+        let first = sample(0, -360, -400)
+        store.setReading(first, for: f.account)
+        store.menuBarPresenter.rememberMenuReadings()
+        store.menuBarPresenter.rememberMenuChoices(persist: false)
+        for replay in [sample(90, -10, -900), sample(90, -10, nil), sample(90, -10, 120)] {
+            store.setReading(replay, for: f.account)
+            XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~0%")
+            store.menuBarPresenter.rememberMenuReadings()
+            XCTAssertEqual(store.readingCache[f.id]?.menu?.reading.observationTime, first.observationTime)
+        }
+        store.setReading(sample(73, -350, -370), for: f.account)
+        store.menuBarPresenter.rememberMenuReadings()
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, "~73%")
+    }
+
+    @MainActor
     func testRecentHistoricalCacheStillUsesStaleValueAndRealTimeInTooltip() throws {
         let f = try MenuFixture(); defer { f.remove() }
         let store = f.store()

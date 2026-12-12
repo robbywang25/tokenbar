@@ -1,7 +1,7 @@
 import Foundation
 
 enum GodError: Error, LocalizedError, Equatable {
-    case invalidResponse, unavailable, signedOut, denied, expired, conflict, storage
+    case invalidResponse, unavailable, signedOut, denied, expired, conflict, storage, syncRejected
     var errorDescription: String? {
         switch self {
         case .invalidResponse: return "工作台返回的数据未通过校验。"
@@ -11,6 +11,7 @@ enum GodError: Error, LocalizedError, Equatable {
         case .expired: return "登录确认已过期，请重新开始。"
         case .conflict: return "另一台设备刚更新了数据，正在合并。"
         case .storage: return "登录或同步状态未能安全保存。"
+        case .syncRejected: return "工作台未接受同步数据格式。改动已保留在本机，请检查工作台与 TokenBar 版本是否兼容。"
         }
     }
 }

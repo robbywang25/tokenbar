@@ -112,6 +112,11 @@ struct GodSyncJournal: Codable, Equatable, Sendable {
         return .object(account)
     }
 
+    mutating func forgetMissingLocalBindings() {
+        // Keep all explicitly queued edits, including intentional removals.
+        baseline = baseline.filter { !$0.key.hasPrefix("a:local:") }
+    }
+
     mutating func capture(_ values: [String: SyncJSON], switches: Bool) {
         guard initialized else { return }
         for (key, value) in values where switches || !key.hasPrefix("s:") {
@@ -136,13 +141,21 @@ struct GodSyncJournal: Codable, Equatable, Sendable {
         baseline = values
         if !switches { discardSwitchEdits() }
     }
+    private static func observationTime(_ reading: SyncJSON?) -> Double? {
+        guard let success = reading?["lastSuccessAt"]?.number else { return nil }
+        if let source = reading?["sourceCollectedAt"]?.number { return min(source, success) }
+        return reading?["sourceCollectedAtPresent"]?.bool == true ? nil : success
+    }
+
     mutating func rebase(_ document: GodSyncDocument, switches: Bool) {
         remote = document
         if !switches { discardSwitchEdits() }
         for (key, value) in pending where key.hasPrefix("a:") {
             guard var local = accountSwitchPolicy(value, key: key, switches: switches).object else { continue }
-            if let latest = document.records[key], let oldAt = local["reading"]?["lastSuccessAt"]?.number,
-               let newAt = latest["reading"]?["lastSuccessAt"]?.number, newAt > oldAt { local["reading"] = latest["reading"] }
+            if let latest = document.records[key], let oldAt = Self.observationTime(local["reading"]),
+               let newAt = Self.observationTime(latest["reading"]), newAt > oldAt {
+                local["reading"] = latest["reading"]
+            }
             pending[key] = .object(local)
         }
         for (key, value) in pending where key.hasPrefix("h:") {
@@ -255,7 +268,11 @@ enum GodSyncProjection {
         if let displayOrder = record["displayOrder"] { result["displayOrder"] = displayOrder }
         result["checkedAt"] = .number(reading.checkedAt.timeIntervalSince1970)
         result["lastSuccessAt"] = reading.lastSuccessAt.map { .number($0.timeIntervalSince1970) } ?? .null
-        result["sourceCollectedAt"] = result["lastSuccessAt"]
+        if let source = reading.sourceCollectedAt {
+            result["sourceCollectedAt"] = .number(source.timeIntervalSince1970)
+        } else if reading.sourceCollectedAtPresent == true {
+            result["sourceCollectedAt"] = .null
+        }
         if let epoch = reading.resetHistoryIdentity { result["resetHistoryIdentity"] = .string(epoch) }
         result["credits"] = .object(["remaining": reading.credits.map(SyncJSON.number) ?? .null, "unlimited": .bool(reading.unlimitedCredits)])
         if let count = reading.resetCardsAvailable {

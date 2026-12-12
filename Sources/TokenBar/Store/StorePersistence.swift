@@ -6,6 +6,7 @@ import TokenBarWidgetShared
 final class StorePersistence {
     unowned let store: AppStore
     private var accountsFileMissing = false
+    var hasCompleteAccountList: Bool { !accountsFileMissing && !store.accountsReadFailed }
     init(store: AppStore) { self.store = store }
 
     func load() {

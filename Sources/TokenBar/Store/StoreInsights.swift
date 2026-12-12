@@ -88,15 +88,19 @@ final class StoreInsights {
     func updateInsights() {
         guard !store.isDemo, !store.insightStateReadFailed else { return }
         let old = store.insightState
-        store.insightState.update(accounts: store.accounts, readings: store.readings, preferences: store.insightPreferences, now: store.now)
+        // An empty list only proves deletion after a successful account file read or save.
+        if !store.accounts.isEmpty || store.storePersistence.hasCompleteAccountList {
+            store.insightState.update(accounts: store.accounts, readings: store.readings, preferences: store.insightPreferences, now: store.now)
+        }
         if !store.insightsPrimed {
             if store.noticeCenter.primeExisting(state: store.insightState, now: store.now) { store.insightState.notified.removeAll(); store.insightsPrimed = true }
             syncNoticeIssues()
         }
-        if old != store.insightState { persistInsights() }
+        if old != store.insightState || store.issues.contains(where: { $0.key == .insightsWriteFailed }) { persistInsights() }
     }
     func persistInsights() {
-        guard !store.isDemo, !store.insightStateReadFailed else { return }
+        // Partially recovered accounts can still generate notices in memory.
+        guard !store.isDemo, !store.insightStateReadFailed, !store.accountsReadFailed else { return }
         do { try store.insightState.validate(); try store.storePersistence.save(store.insightState, name: "quota-insights.json") }
         catch { store.setIssue(.insightsWriteFailed, "提醒记录未能保存到本机。") }
     }

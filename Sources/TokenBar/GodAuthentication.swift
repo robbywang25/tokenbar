@@ -133,10 +133,14 @@ final class GodAuthentication: ObservableObject {
     var openVerificationPage: (URL, String?) -> Void = GodAuthentication.openInWorkspace
     static let keychainService = "wang.robby.tokenbar.god-session"
 
-    init(directory: URL, http: GodHTTP = GodHTTP(), storage: GodSessionStorage = .live,
+    init(directory: URL, http: GodHTTP = GodHTTP(), storage: GodSessionStorage = .live, loadConnection: Bool = true,
          removeConnectionFile: @escaping (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }) {
         self.directory = directory; self.http = http; self.storage = storage
         self.removeConnectionFile = removeConnectionFile
+        if loadConnection { loadSavedConnection() }
+    }
+
+    func loadSavedConnection() {
         let file = directory.appendingPathComponent("god-connection.json")
         if let bytes = try? Data(contentsOf: file), bytes.count <= 8192,
            let config = try? JSONDecoder().decode(GodConnection.self, from: bytes), (try? GodHTTP.origin(config.origin)) != nil {

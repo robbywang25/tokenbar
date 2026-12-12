@@ -112,9 +112,10 @@ final class NoticeCenter {
     private(set) var writeFailed = false
 
     init(persistence: PersistenceStore, defaults: UserDefaults, insightPreferences: QuotaInsightPreferences,
-         insightState: QuotaInsightState) {
+         insightState: QuotaInsightState, demo: Bool = false) {
         self.persistence = persistence
         self.defaults = PreferenceStore(defaults)
+        if demo { preferences = NoticePreferences(); return }
         preferences = Self.loadPreferences(defaults, legacy: insightPreferences)
         if defaults.object(forKey: Self.preferencesKey) == nil { updatePreferences(preferences) }
         switch persistence.load(Self.receiptFile) {

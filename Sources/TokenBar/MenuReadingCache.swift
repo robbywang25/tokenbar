@@ -1,18 +1,29 @@
 import Foundation
 
+extension QuotaWindow {
+    var supportsMenuBar: Bool {
+        unlimited || remainingPercent.map { $0.isFinite && (0...100).contains($0) } == true
+    }
+
+    var menuBarValue: String? {
+        if unlimited { return "∞" }
+        guard supportsMenuBar, let remainingPercent else { return nil }
+        if remainingPercent > 0 && remainingPercent < 1 { return "<1%" }
+        return "\(Int(remainingPercent.rounded()))%"
+    }
+}
+
 /// Only a menu-bar fallback. Never feeds quota freshness, widgets or alerts.
 struct MenuReadingCache: Codable, Equatable {
     var sourceSignature: String
     var reading: AccountReading
 
-    static func accepts(_ reading: AccountReading, at now: Date) -> Bool {
+    static func observation(of reading: AccountReading, at now: Date) -> Date? {
         guard [.connected, .stale].contains(reading.status), !blocksFallback(reading),
-              let observed = reading.lastSuccessAt, observed.timeIntervalSince1970.isFinite,
-              observed.timeIntervalSince1970 >= 1_577_836_800, observed <= now.addingTimeInterval(60) else { return false }
-        return reading.visibleWindows.contains { window in
-            guard let value = window.remainingPercent else { return false }
-            return value.isFinite && (0...100).contains(value)
-        } || reading.unlimitedCredits || (reading.credits.map { $0.isFinite && $0 >= 0 } ?? false)
+              let observed = reading.trustedObservation(at: now) else { return nil }
+        let hasValue = reading.visibleWindows.contains(where: \.supportsMenuBar) ||
+            reading.unlimitedCredits || (reading.credits.map { $0.isFinite && $0 >= 0 } ?? false)
+        return hasValue ? observed : nil
     }
 
     static func blocksFallback(_ reading: AccountReading) -> Bool {
@@ -43,7 +54,7 @@ struct MenuReadingCache: Codable, Equatable {
     init(account: AccountConfig, reading: AccountReading) {
         sourceSignature = AccountEmail.sourceSignature(account)
         self.reading = reading
-        self.reading.windows = reading.visibleWindows.filter { $0.remainingPercent != nil }
+        self.reading.windows = reading.visibleWindows.filter(\.supportsMenuBar)
         self.reading.windows.indices.forEach { self.reading.windows[$0].usageTrend = nil }
         self.reading.resetHistory = nil
         self.reading.resetCards = []

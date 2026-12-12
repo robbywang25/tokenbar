@@ -14,6 +14,7 @@ final class StoreCloudSync {
         return "local:" + account.id.uuidString.lowercased()
     }
     func exportCloudRecords() throws -> [String: SyncJSON] {
+        guard !store.isDemo else { throw CancellationError() }
         try store.storePersistence.requireWritableAccounts()
         var records: [String: SyncJSON] = [:]
         for account in store.accounts {
@@ -68,6 +69,7 @@ final class StoreCloudSync {
     }
 
     func applyCloudRecords(_ records: [String: SyncJSON], switches: Bool) throws {
+        guard !store.isDemo else { throw CancellationError() }
         try store.storePersistence.requireWritableAccounts()
         if let value = records["p:refreshSeconds"]?["value"]?.number { store.updateRefreshInterval(value) }
         if let value = records["p:calendarTimeZone"]?["value"]?.string { store.setCalendarTimeZone(value) }

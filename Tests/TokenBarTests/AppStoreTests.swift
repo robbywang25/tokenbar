@@ -144,6 +144,63 @@ final class AppStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testStartingInDemoSkipsProfileLoadAndRejectsConnectionsBeforeValidation() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.remove() }
+        let config = try fixture.snapshot(name: "Local", accountID: "first")
+        try FileManager.default.createDirectory(at: fixture.state, withIntermediateDirectories: false)
+        let file = fixture.state.appendingPathComponent("accounts.json")
+        let bytes = try JSONEncoder().encode([config])
+        try bytes.write(to: file)
+        fixture.defaults.set(60.0, forKey: "refreshSeconds")
+        let workspace = GodWorkspace(directory: fixture.state, defaults: fixture.defaults, startTimers: true, startInDemo: true)
+        defer { workspace.stop() }
+        let store = workspace.store
+        XCTAssertTrue(store.isDemo)
+        XCTAssertEqual(store.accounts.count, 3)
+        XCTAssertNil(store.initialRestoreTask)
+        XCTAssertNil(fixture.defaults.object(forKey: NoticeCenter.preferencesKey))
+        XCTAssertNil(store.widgetSnapshot())
+        XCTAssertEqual(store.refreshSeconds, 10)
+        do { try await store.accountRegistry.connect(config); XCTFail("Must exit demo before connecting") }
+        catch is CancellationError {}
+        do { try await store.accountRegistry.connectSnapshotSource(config); XCTFail("Must exit demo before subscribing") }
+        catch is CancellationError {}
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertTrue(store.persistence.writeCounts.isEmpty)
+        store.exitDemo()
+        XCTAssertEqual(store.accounts, [config])
+        XCTAssertEqual(store.refreshSeconds, 60)
+        XCTAssertNotNil(store.widgetSnapshot())
+    }
+
+    @MainActor
+    func testDemoRestoresRefreshRangeAndFiltersEvenAfterAnotherPreferenceEdit() throws {
+        let fixture = try StoreFixture()
+        defer { fixture.remove() }
+        let store = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
+        defer { store.stop() }
+        store.updateRefreshInterval(30)
+        store.setTrendRange(.day)
+        let saved = QuotaInsightPreferences(filter: .favorites, thresholds: [30], codingOnly: true)
+        store.storeInsights.updateInsightPreferences(saved)
+        store.loadDemo()
+        XCTAssertEqual(store.visibleDashboardAccounts.count, 3)
+        store.updateRefreshInterval(120)
+        store.setTrendRange(.week)
+        store.storeInsights.updateInsightPreferences(QuotaInsightPreferences(filter: .attention))
+        XCTAssertEqual(fixture.defaults.double(forKey: "refreshSeconds"), 30)
+        store.exitDemo()
+        XCTAssertEqual(store.refreshSeconds, 30)
+        XCTAssertEqual(store.trendRange, .day)
+        XCTAssertEqual(store.insightPreferences, saved)
+        store.storeInsights.updateInsightPreferences(store.insightPreferences)
+        let restored = AppStore(directory: fixture.state, startTimers: false, defaults: fixture.defaults)
+        XCTAssertEqual(restored.insightPreferences, saved)
+        XCTAssertEqual(restored.refreshSeconds, 30)
+    }
+
+    @MainActor
     func testAgentPrefixDemoChangesNeverPersistAndExitRestoresPreference() throws {
         let fixture = try StoreFixture(showsAgentPrefix: nil)
         defer { fixture.remove() }

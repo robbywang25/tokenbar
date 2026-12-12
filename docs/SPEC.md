@@ -25,7 +25,7 @@
 
 ## 3. 采集、退避与刷新队列
 
-1. 默认轮询间隔为 10 秒，可选 15、30、60、120 秒，沿用已有合法偏好；全局时效时钟约每 15 秒更新。菜单栏面板和独立窗口都不可见（含最小化、被完全遮挡）时，直连来源（Codex、Claude、Grok、SSH）按「设定间隔与 60 秒取较大者」轮询，God 和 JSON 来源保持设定间隔；重新可见且读数已超过设定间隔时立即刷新一次。屏幕休眠或会话切出期间暂停周期性轮询，唤醒或屏幕亮起时立即恢复并刷新；退出应用后停止轮询。
+1. 默认轮询间隔为 10 秒，可选 15、30、60、120 秒，沿用已有合法偏好。全局时效时钟约每 15 秒更新。面板和独立窗口都不可见时，直连来源（Codex、Claude、Grok、SSH）按「设定间隔与 60 秒取较大者」轮询，God 和 JSON 来源保持设定间隔。重新可见时按来源检查上次轮询和退避期限。屏幕休眠、系统睡眠、会话切出分别记录，全部恢复后才重新轮询并恢复 God 定时同步。无连接到期、全部退避或全部停用时保留原「上次检查」时间。
 2. 账号和共享来源分别记录内存健康状态，键绑定 UUID 与连接配置签名。普通失败按 20、40、80、160、320、600 秒指数退避；登录或等待客户端续期状态使用 600 秒。成功且无重试指示的 `connected`/`stale` 清除退避。健康状态不持久化。
 3. `Retry-After` 与来源 `retryAt` 会延长到至少指定期限，可超过 10 分钟；显式限流/重试指示即使附在旧读数上仍有效。HTTP `Retry-After` 支持秒数或 HTTP 日期，God 额度请求的 429/503 也传递该期限。
 4. 自动轮询和唤醒遵守退避；手动刷新可跳过临时延迟。`invalidConfiguration` 为永久配置错误，无重试期限，自动和手动均不重复尝试未改动连接；修改连接后使用新健康键，并保留原配置错误说明而非替换成倒计时。
@@ -40,13 +40,15 @@
 2. “显示 Agent 前缀”默认开启：优先用目录指定且已编译的品牌图标，没有图标的供应商显示文字。关闭后仅显示数值。现有 glyph 为 OpenAI、Claude、Anthropic、Google Gemini、Antigravity；Antigravity 使用 antigravity.google 的官方标识（Google 商标，仅作小型服务识别，不属于 CC0），AG CLI 保持独立文字标识，Gemini 仍用 Google Gemini。Grok/xAI、Cursor、TodayAI 和未匹配品牌图标的自定义来源使用文字。
 3. SVG 源文件随应用打包，构建工具生成内嵌路径，在本机绘制；菜单图标和数字整段作为 template image 由 AppKit 着色。悬停保留完整服务名称、准确点数、历史读取时刻及当前状态。不存在对外图标请求。SVG viewBox 按各自尺寸解析，图形按实际边界等比例缩放到一致字高。图标保留目录 `preserveNumber` 规则下的账号序号，紧贴图标右侧；无编号时只显示图标。连续指标按账号、完整前缀和图标分组，编号不同的账号不合并；无障碍标题与悬停继续保留完整服务名称。
 4. 新鲜读数直接展示；否则在同一来源及兼容身份、邮箱、历史代次下，从当前可保留读数与菜单缓存选观测时间较新的值，按统一 `stale` 样式加 `~` 并置灰。菜单模板图像以数值透明度保留 secondary 对比度，品牌与选中态仍由 AppKit 着色。从未成功读取的指标显示 `—`；不限点数显示 `∞`，历史为 `~∞`；点数可压缩为 `44.7k`。
-5. 菜单缓存仅保留有效可见百分比与点数，接受具有可信观测时刻的 `connected`/`stale` 读数。`invalid_data`、重复身份、`notConfigured`、`unsupported` 阻断回退；授权隔离也阻止显示。来源或已确认身份改变不沿用旧值。
+5. 菜单缓存只保留可见的有效百分比、不限量和点数。选取历史值和写缓存都按最早的可信观测时刻比较。已声明但缺失的来源时间或超出容差的任一观测不能覆盖缓存。无效数据、重复身份、未配置、不支持和授权隔离阻断回退。来源或已确认身份改变不沿用旧值。百分比在 0 和 1 之间显示「<1%」，真实零值为「0%」。不限量窗口可主动固定，优先于其附带的数值。
 6. 菜单历史可跨重启保留，没有 Widget 的一小时排序期限；它不提供实时提醒或 Widget 当前额度。菜单选择与停用或暂时缺失账号的选择均保留在资料偏好中；是否显示只由当前可见指标决定。
 7. 菜单栏“组合”为 `{id: UUID, name: String, selection: [菜单指标 ID]}` 列表，无需重排。升级首次缺少组合文件时，在账号及缓存加载后，从当前有效菜单选择建立“工作”“生活”，启用“工作”；显式空选择照旧为空。已保存的空组合列表不再次初始化，允许零个组合。
 8. 面板头部导航置顶，账号页下方提供组合菜单切换及“管理组合…”（支持新建、放弃未保存修改，以及无需切换直接重命名或确认删除任意组合）；右击状态项列出组合、活动勾选、“在独立窗口打开”与“退出 TokenBar”，左击继续开关弹窗。面板支持一键固定（失焦不收起）及独立可缩放窗口打开；尺寸按当前状态栏图标所在屏幕计算。选择组合替换菜单选择；后续固定/取消指标不自动覆盖组合。当前选择与活动组合的选择集合不同则显示“工作 • 已修改”及“保存到工作”，一键覆盖。切换组合丢弃未保存编辑；删除活动组合保留当前选择并取消活动组合。
 9. 组合及活动 ID 保存在各资料独立的 `menu-presets.json`（schema 1、最多 1 MiB、100 个组合、每组合 1950 项、名称最多 80 字），沿用有界读取、不跟随符号链接、0700/0600 及原子写入。损坏/超限/未知 schema 不重新初始化或覆盖，显示独立保存问题。缺失或停用账号的指标 ID 留在组合内，只隐藏显示，不清理。
 
-实现：`Store/MenuBarPresenter.swift`、`Store/BrandLogo.swift`、`Store/MenuPresets.swift`、`Store/MenuPresetsSync.swift`、`MenuReadingCache.swift`、`Resources/BrandLogos/README.md`。
+10. 自动选择模式下，停用账号导致默认指标暂时消失，不产生组合的未保存编辑。显式取消全部固定仍可保存为空组合。
+
+实现见 `DashboardAccountToolbar.swift`、`Store/MenuBarPresenter.swift`、`Store/BrandLogo.swift`、`Store/MenuPresets.swift`、`Store/MenuPresetsSync.swift`、`MenuReadingCache.swift`。
 
 ## 5. 紧急程度与用量分析
 
@@ -67,7 +69,9 @@
 5. 百分比条为十格，末格按比例填充；主界面与 Widget 统一采用 ≥50% 绿色、20% 至不足 50% 橙色、不足 20% 红色，旧数据灰色、数值加 `~`，时间行显示统一“上次 HH:mm / 上次 M/d HH:mm”。0% 为空条，未知、不限量和点数不画条。
 6. 主程序向 App Group 写最小快照，扩展不读凭据、不联网、不执行 SSH。快照上限 128 KiB，解码最多 30 个账号；时效截止取读取/来源/API 指标观测时间加 120 秒及可见窗口重置的最早边界。可选 `valueObservedAt` 保存最早真实观测时刻；旧 App Group 快照缺少它时回退既有 `observedAt`，schemaVersion 保持 1，不改变持久化读数。时间线处理时效、紧急度、排序宽限和重置卡到期；常规下次读快照请求为 15 分钟，实际由 WidgetKit 调度，采集新数据需要主程序运行。
 
-实现：`WidgetSnapshotProjection.swift`、`Shared/WidgetSnapshot.swift`、`Shared/WidgetQuotaProgress.swift`、`WidgetExtension/TokenBarWidget.swift`、`WidgetExtension/TokenBarWidgetView.swift`。
+7. 紧急度决定哪些账号能进入快照。中、大号组件同权重账号沿用原来的优先顺序。排序宽限也纳入最早 API 指标时间。旧值观测时间修正或任一账号有效期缩短时，即使数值未变也更新快照。
+
+实现见 `WidgetSnapshotProjection.swift`、`WidgetSnapshotPublisher.swift`、`Shared/WidgetSnapshot.swift`、`Shared/WidgetQuotaProgress.swift`、`WidgetExtension/TokenBarWidget.swift`、`WidgetExtension/TokenBarWidgetView.swift`。
 
 ## 7. 重置日历与历史
 
@@ -89,7 +93,9 @@
 5. 去重回执统一在 `notice-receipts.json`，键为账号/窗口/周期/类别的摘要；仅原子写入成功才交付提示。回执保留至周期或当前时刻的较晚者再加 45 天，上限 4096 条/1 MiB。停用不清除有效回执；读取失败不投递。迁移旧临期偏好/回执与 insight 已提醒记录，避免重复提示。
 6. 统一提醒偏好属于可选 God 开关同步；收件筛选、关注等仍为本机偏好，兼容旧云端提醒键。
 
-实现：`Store/NoticeCenter.swift`、`QuotaInsights.swift`、`Store/StoreInsights.swift`、`ExpiryNoticeController.swift`、`Store/StoreCloudSync.swift`。
+7. 新周期须由真实观测越过上一个重置时刻来确认。弹出低余额或新周期提醒前，重新检查窗口、周期和百分比。观察记录上限 2048 条，先为有读数的启用账号预留登录状态。账号配置缺失或读取不完整时，不把账号缺项当作主动删除来清空提醒历史。
+
+实现见 `Store/NoticeCenter.swift`、`QuotaInsights.swift`、`Store/StoreInsights.swift`、`ExpiryNoticeController.swift`、`Store/StoreCloudSync.swift`。
 
 ## 9. 账号、来源订阅与启停
 
@@ -99,7 +105,9 @@
 4. 目录支持 `accounts` 和可选 `additionalAccounts`，合计最多 1000 个唯一稳定 ID、2 MiB，每账号最多 64 窗口。单行余额错误不阻止正常行更新；无效目录/重复 ID 拒绝整轮目录更新。空槽位与没有独立额度的占位项不自动发现，已接入账号临时失效仍保留。
 5. HTTPS 仅访问指定端点，不允许用户信息、查询参数、片段或重定向；Bearer 存 Keychain。SSH 使用已有别名、严格主机校验和非交互模式，只读指定绝对路径；可选 `sudo -n` 要求事先授权，不修改远端权限。读取最多 20 秒、2 MiB，同来源 5 秒内共享结果。
 
-实现：`Store/AccountRegistry.swift`、`Models.swift`、`SnapshotSource.swift`、`Providers/SnapshotProvider.swift`、`Providers/ProviderReaders.swift`。
+6. ⌘F 打开当前窗口的账号搜索。按空白分词，每个词都须匹配显示邮箱、服务名、套餐或服务商组名之一，忽略大小写。搜索与 Coding 限制先于「全部、关注、需处理」计数。清除搜索保留筛选。首次接入、全部停用、无可显示的来源账号和账号文件读取失败分别展示。
+
+实现见 `DashboardAccountList.swift`、`DashboardAccountToolbar.swift`、`Store/AccountRegistry.swift`、`Models.swift`、`SnapshotSource.swift`、`Providers/SnapshotProvider.swift`、`Providers/ProviderReaders.swift`。
 
 ## 10. 持久化、隔离与旧数据兼容
 
@@ -120,7 +128,10 @@
 5. 开关同步默认开启，包含菜单选择、菜单组合及活动组合 ID、前缀、统一提醒与账号 `enabled`。组合列表与活动 ID 在同一个 `s:menuPresets` 记录提交，当前选择仍由既有 `s:menuQuotaSelection` 记录保存，以兼容旧客户端并保留未保存编辑；跨设备通过云端稳定账号键映射本机 UUID，尚未出现的账号引用有界保留并在可用时解析。旧云端没有该记录时保留本机迁移组合，关闭开关同步不上传或采用组合更改。每账号字段优先，同时兼容旧 `enabledAccounts`。独立记录启停编辑意图，单纯读数更新不会覆盖云端启停；待提交编辑跨重启保留。关闭开关同步时清除未发出的开关意图，后续本机开关不上传；重新开启先采用云端布局。此选择仅影响当前设备。
 6. 同步按记录提交本机变化，版本冲突合并重试，历史按身份代次去重；仅 `checkedAt` 推进而观测余额与开关未变的读数不触发冗余同步提交。本机 journal 保留已见版本与未提交记录，旧 journal 仍可解码。演示模式退出后保留当前云资料来源，关注/收件筛选等本机选择不随账号同步。
 
-实现：`GodWorkspace.swift`、`GodSyncModels.swift`、`Store/StoreProfile.swift`、`Store/StoreCloudSync.swift`、`Cloud/CloudQuotaSource.swift`、`AppStore.swift`。
+7. 登录资料已有同步日志但账号文件缺失时，目录重建前先移除日志中可能触发隐式删除的本地账号比较基准，保留已排队的显式编辑。跨设备副本保留来源采集时间。工作台拒绝同步格式时保留待提交记录并展示兼容性提示。
+8. 命令行演示启动延后资料读取和会话恢复。演示期间禁止真实接入、登录项变更和同步。进入和退出演示重建面板草稿，退出重新加载当前资料，沿用原持久化隔离状态。
+
+实现见 `GodWorkspace.swift`、`GodSyncModels.swift`、`Store/StoreProfile.swift`、`Store/StoreCloudSync.swift`、`Cloud/CloudQuotaSource.swift`、`AppStore.swift`。
 
 ## 12. OAuth credential refresh safety (B2)
 

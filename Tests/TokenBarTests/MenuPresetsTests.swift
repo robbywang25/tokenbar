@@ -4,6 +4,29 @@ import XCTest
 
 final class MenuPresetsTests: XCTestCase {
     @MainActor
+    func testAutomaticDefaultDisappearingIsNotAnEditButExplicitDeselectionIs() throws {
+        let fixture = try PresetFixture()
+        defer { fixture.remove() }
+        let account = fixture.account
+        let store = fixture.store()
+        defer { store.stop() }
+        store.accounts = [account]
+        store.setReading(AccountReading(status: .connected, checkedAt: store.now, lastSuccessAt: store.now,
+            windows: [QuotaWindow(id: "week", label: "每周", remainingPercent: 80)]), for: account)
+        store.menuBarPresenter.rememberMenuChoices()
+        let preset = try XCTUnwrap(store.menuPresetsController.active)
+        XCTAssertNil(store.menuQuotaSelection)
+        store.accountRegistry.setAccountEnabled(account, enabled: false)
+        XCTAssertFalse(store.menuPresetsController.isModified)
+        store.menuPresetsController.saveActive()
+        XCTAssertEqual(store.menuPresetsController.active, preset)
+        store.menuQuotaSelection = []
+        XCTAssertTrue(store.menuPresetsController.isModified)
+        store.menuPresetsController.saveActive()
+        XCTAssertEqual(store.menuPresetsController.active?.selection, [])
+    }
+
+    @MainActor
     func testUpgradeSeedsFromEffectiveDefaultAndKeepsLegacySelection() throws {
         let fixture = try PresetFixture(); defer { fixture.remove() }
         let account = fixture.account

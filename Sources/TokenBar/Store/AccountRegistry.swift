@@ -9,6 +9,9 @@ final class AccountRegistry {
 
     var enabledAccounts: [AccountConfig] { store.orderedAccounts.filter(\.enabled) }
     var disabledAccounts: [AccountConfig] { store.orderedAccounts.filter { !$0.enabled } }
+    var hasRefreshableConnections: Bool {
+        !store.isDemo && (store.accounts.contains(where: \.enabled) || store.snapshotSources.contains(where: \.discoversAccounts))
+    }
     func setAccountEnabled(_ account: AccountConfig, enabled: Bool) {
         guard !store.isStopped, let index = store.accounts.firstIndex(where: { $0.id == account.id }), store.accounts[index].enabled != enabled else { return }
         var updated = store.accounts
@@ -86,6 +89,7 @@ final class AccountRegistry {
     }
     func connectSnapshotSource(_ config: AccountConfig, secret: String? = nil) async throws {
         let store = self.store
+        guard !store.isDemo else { throw CancellationError() }
         try store.storePersistence.requireWritableAccounts()
         guard !store.isStopped else { throw CancellationError() }
         guard !store.connecting, !store.snapshotSourcesReadFailed, store.snapshotSources.count < 30,
@@ -111,7 +115,6 @@ final class AccountRegistry {
         do {
             _ = try await store.client.fetchCatalog(config)
             guard !store.isStopped, store.profileGeneration == generation else { throw CancellationError() }
-            if store.isDemo { store.exitDemo() }
             let updated = store.snapshotSources + [SnapshotSource(connection: config)]
             try store.storePersistence.save(updated, name: "snapshot-sources.json")
             store.snapshotSources = updated
@@ -240,6 +243,7 @@ final class AccountRegistry {
     }
     func connect(_ config: AccountConfig, secret: String? = nil) async throws {
         let store = self.store
+        guard !store.isDemo else { throw CancellationError() }
         try store.storePersistence.requireWritableAccounts()
         guard !store.isStopped else { throw CancellationError() }
         guard !store.connecting, store.accounts.count < 1_000 else { throw ProviderError.invalidConfiguration }
@@ -263,7 +267,6 @@ final class AccountRegistry {
                 throw reading.status == .needsAuth ? ProviderError.needsAuth : ProviderError.unavailable
             }
             if let identity = reading.identityKey, store.readings.values.contains(where: { $0.identityKey == identity }) { throw ProviderError.duplicate }
-            if store.isDemo { store.exitDemo() }
             var updated = store.accounts; updated.append(config)
             try store.storePersistence.save(updated, name: "accounts.json")
             store.revision += 1
@@ -340,6 +343,7 @@ final class AccountRegistry {
 
     func connectLocalAccounts() async {
         let store = self.store
+        guard !store.isDemo else { return }
         let generation = store.profileGeneration
         for kind in [ProviderKind.codex, .claude, .grok] {
             guard store.profileGeneration == generation, !store.isStopped else { return }

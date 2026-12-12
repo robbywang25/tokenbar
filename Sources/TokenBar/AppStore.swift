@@ -114,6 +114,11 @@ final class AppStore: ObservableObject {
     // Installed by the application delegate, never by isolated data tests.
     var onWidgetSnapshotChange: ((TokenBarWidgetSnapshot) -> Void)?
     var initialRestoreTask: Task<Void, Never>?
+    var deferredStartup: (() -> Void)?
+    var sessionIsChanging: (() -> Bool)?
+    var canEnterDemo: Bool {
+        !isDemo && !isStopped && !connecting && initialRestoreTask == nil && sessionIsChanging?() != true
+    }
     var beforeRefresh: (() async -> Void)?
     var beforeSourceRefresh: ((UUID) async -> ProviderError?)?
     var onSavedStateChange: (() -> Void)?
@@ -154,15 +159,17 @@ final class AppStore: ObservableObject {
     lazy var storeCloudSync = StoreCloudSync(store: self)
     lazy var storeInsights = StoreInsights(store: self)
 
-    init(directory: URL? = nil, client: ProviderClient = ProviderClient(), startTimers: Bool = true, defaults: UserDefaults = .standard) {
+    init(directory: URL? = nil, client: ProviderClient = ProviderClient(), startTimers: Bool = true,
+         defaults: UserDefaults = .standard, startInDemo: Bool = false) {
         self.client = client
         self.defaults = PreferenceStore(defaults)
         self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("TokenBar")
         persistence = PersistenceStore(directory: self.directory)
         startsTimers = startTimers
-        loadProfileState()
+        if startInDemo { loadDemo() }
+        else { loadProfileState() }
         if startTimers {
-            Task { [weak self] in await self?.recoverOAuthCredentials() }
+            if !startInDemo { Task { [weak self] in await self?.recoverOAuthCredentials() } }
             refreshScheduler.start()
         }
     }
@@ -180,6 +187,7 @@ final class AppStore: ObservableObject {
     func reloadProfile(_ profile: StoreProfile) {
         isSwitchingProfile = true
         initialRestoreTask = nil
+        deferredStartup = nil
         profileGeneration += 1
         revision += 1
         refreshScheduler.stop()
@@ -223,6 +231,7 @@ final class AppStore: ObservableObject {
         installCloudSources(cloudSources)
         accountRegistry.quarantineBlockedQuotaReadings()
         menuPresetsController.load(waitForCloud: waitForCloud)
+        insightPreferences = QuotaInsightPreferences()
         if let data = defaults.data(forKey: "quotaInsightPreferences.v1"), data.count <= 64 * 1024,
            let value = try? JSONDecoder().decode(QuotaInsightPreferences.self, from: data) { insightPreferences = value.normalized() }
         let insightFile = PersistenceFile<QuotaInsightState>(name: "quota-insights.json", validate: { try $0.validate() })
@@ -245,14 +254,15 @@ final class AppStore: ObservableObject {
         }
         storeInsights.syncNoticeIssues()
         let saved = defaults.double(forKey: "refreshSeconds")
-        if [10.0, 15, 30, 60, 120].contains(saved) { refreshSeconds = saved }
+        refreshSeconds = Self.refreshIntervals.contains(saved) ? saved : 10
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
     func setTrendRange(_ range: QuotaHistoryRange) {
         guard !isStopped, range != trendRange else { return }
         trendRange = range
-        if !isDemo { defaults.set(range.rawValue, forKey: "trendRange.v1") }
+        guard !isDemo else { return }
+        defaults.set(range.rawValue, forKey: "trendRange.v1")
         revision += 1
         let generation = profileGeneration
         Task { [weak self] in
@@ -327,12 +337,15 @@ final class AppStore: ObservableObject {
         return true
     }
 
+    static let refreshIntervals: [Double] = [10, 15, 30, 60, 120]
+
     func updateRefreshInterval(_ seconds: Double) {
-        guard [10.0, 15, 30, 60, 120].contains(seconds), refreshSeconds != seconds else { return }
+        guard Self.refreshIntervals.contains(seconds), refreshSeconds != seconds else { return }
         refreshSeconds = seconds
+        guard !isDemo else { return }
         defaults.set(seconds, forKey: "refreshSeconds")
         refreshScheduler.schedulePoll()
-        if !isDemo { onSavedStateChange?() }
+        onSavedStateChange?()
     }
 
     func setCalendarTimeZone(_ identifier: String) {
@@ -360,6 +373,7 @@ final class AppStore: ObservableObject {
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
+        guard !isDemo, !isStopped else { return }
         Task {
             do {
                 if enabled { try SMAppService.mainApp.register() }
@@ -390,7 +404,13 @@ final class AppStore: ObservableObject {
     }
 
     func loadDemo() {
+        guard canEnterDemo else { return }
         revision += 1; isDemo = true
+        insightPreferences = QuotaInsightPreferences()
+        noticeCenter = NoticeCenter(persistence: persistence, defaults: preferences, insightPreferences: insightPreferences,
+                                    insightState: QuotaInsightState(), demo: true)
+        noticePreferences = noticeCenter.preferences
+        expiryAlertsEnabled = noticePreferences.useBeforeReset
         snapshotSources = []
         menuPresets = []; activeMenuPresetID = nil
         menuQuotaSelection = nil
@@ -411,20 +431,26 @@ final class AppStore: ObservableObject {
                 windows: [QuotaWindow(id: "week", label: "每周", remainingPercent: 94, resetsAt: base.addingTimeInterval(36000), startsAt: base.addingTimeInterval(-568800))], email: "builder@example.com")
         ]
         menuBarPresenter.rememberMenuChoices(persist: false)
+        refreshScheduler.schedulePoll()
     }
 
     func exitDemo() {
+        guard isDemo, !isStopped else { return }
         isSwitchingProfile = true
         let waitForCloud = menuPresetsController.waitingForInitialCloudApply
         let retainedCloudSources = Array(cloudQuotaSources.values)
-        menuPresetsController.prepareForProfileLoad()
-        revision += 1; isDemo = false; menuBarPresenter.loadMenuPreferences(); storeInsights.loadExpiryPreferences(); storePersistence.load()
-        if !retainedCloudSources.isEmpty {
-            installCloudSources(retainedCloudSources)
-        }
-        accountRegistry.quarantineBlockedQuotaReadings()
-        menuPresetsController.load(waitForCloud: waitForCloud)
+        revision += 1
+        isDemo = false
+        now = Date()
+        noticeCenter = nil
+        // Reload the same profile without replacing its persistence quarantine,
+        // authentication hooks, or the scheduler's existing retry deadlines.
+        loadProfileState(cloudSources: retainedCloudSources, waitForCloud: waitForCloud)
         isSwitchingProfile = false
+        let startup = deferredStartup
+        deferredStartup = nil
+        startup?()
+        refreshScheduler.schedulePoll()
         publishWidgetSnapshot()
     }
 

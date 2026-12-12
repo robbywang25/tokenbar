@@ -8,13 +8,29 @@ import TokenBarWidgetShared
 /// and WidgetCenter wakeups so TokenBarWidget stays idle when nothing changed.
 @MainActor
 final class WidgetSnapshotPublisher {
-    struct AccountDigest: Equatable {
+    struct AccountDigest {
+        let presentation: Presentation
+        let freshUntil: Date?
+
+        func canReuse(_ previous: Self) -> Bool {
+            guard presentation == previous.presentation else { return false }
+            // A reset outside the displayed metrics can shorten a single
+            // account's lease without changing the earliest deadline overall.
+            if let freshUntil, let previousDeadline = previous.freshUntil {
+                return freshUntil >= previousDeadline
+            }
+            return freshUntil == previous.freshUntil
+        }
+    }
+
+    struct Presentation: Equatable {
         let id: UUID
         let email: String?
         let provider: String
         let plan: String?
         let status: TokenBarWidgetStatus
-        let isFresh: Bool
+        let historicalObservation: Date?
+        let historicalRankingExpiry: Date?
         let metrics: [TokenBarWidgetMetric]
         let resetCards: Int?
         let resetCardExpirations: [Date]?
@@ -99,13 +115,16 @@ final class WidgetSnapshotPublisher {
                               at now: Date = Date(),
                               leadTime: TimeInterval = leaseRenewalLeadTime(pollInterval: 60)) -> (publish: Bool, visualChange: Bool, digests: [AccountDigest], earliestFreshUntil: Date?) {
         let digests = snapshot.accounts.map { account in
-            AccountDigest(
+            let status = account.displayStatus(at: now)
+            let live = status == .connected
+            let presentation = Presentation(
                 id: account.id,
                 email: account.email,
                 provider: account.provider,
                 plan: account.plan,
-                status: account.displayStatus(at: now),
-                isFresh: account.freshnessLevel(at: now) == .fresh,
+                status: status,
+                historicalObservation: live ? nil : account.valueObservedAt ?? account.observedAt,
+                historicalRankingExpiry: live ? nil : account.rankingExpiresAt,
                 metrics: account.metrics,
                 resetCards: account.resetCards,
                 resetCardExpirations: account.resetCardExpirations,
@@ -114,16 +133,14 @@ final class WidgetSnapshotPublisher {
                 widgetPriority: account.widgetPriority,
                 unsubscribed: account.unsubscribed
             )
+            return AccountDigest(presentation: presentation, freshUntil: live ? account.freshUntil : nil)
         }
-        let earliestFreshUntil = snapshot.accounts
-            .filter { $0.freshnessLevel(at: now) == .fresh }
-            .compactMap(\.freshUntil)
-            .min()
+        let earliestFreshUntil = digests.compactMap(\.freshUntil).min()
 
         guard let previousDigests else {
             return (true, true, digests, earliestFreshUntil)
         }
-        if digests != previousDigests {
+        if digests.count != previousDigests.count || !zip(digests, previousDigests).allSatisfy({ $0.canReuse($1) }) {
             return (true, true, digests, earliestFreshUntil)
         }
         // Visually identical: only extend the disk snapshot if at least one live
@@ -176,7 +193,10 @@ final class WidgetSnapshotPublisher {
                 self.previousAccountIDs = ids
                 guard !self.pausedForSleep else { return }
                 self.forceReload = false
-                self.requestReload(immediately: forceReload || structuralChange || (visualChange && self.now().timeIntervalSince(self.lastReload) >= 15))
+                let nextReload = self.lastReload.addingTimeInterval(Self.minimumReloadInterval)
+                let expiresBeforeReload = decision.earliestFreshUntil.map { $0 <= nextReload } ?? false
+                let urgentUpdate = visualChange && (expiresBeforeReload || self.now().timeIntervalSince(self.lastReload) >= 15)
+                self.requestReload(immediately: forceReload || structuralChange || urgentUpdate)
             }
         }
     }

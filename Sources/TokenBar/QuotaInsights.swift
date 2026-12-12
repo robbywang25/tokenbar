@@ -68,6 +68,7 @@ struct QuotaInsightEvent: Codable, Identifiable, Equatable {
 }
 
 struct QuotaInsightState: Codable, Equatable {
+    private static let observationLimit = 2048
     struct Observation: Codable, Equatable {
         var identity: String
         var status: ReadingStatus
@@ -85,7 +86,7 @@ struct QuotaInsightState: Codable, Equatable {
 
     func validate() throws {
         func hash(_ value: String) -> Bool { value.range(of: "\\A[a-f0-9]{64}\\z", options: .regularExpression) != nil }
-        guard seen.count <= 4096, previous.count <= 2048, events.count <= 100, notified.count <= 100,
+        guard seen.count <= 4096, previous.count <= Self.observationLimit, events.count <= 100, notified.count <= 100,
               identities.count <= 1000, sourceIdentities.count <= 1000, verifiedEmails.count <= 1000,
               identities.values.allSatisfy(hash), sourceIdentities.values.allSatisfy(hash), verifiedEmails.values.allSatisfy(hash),
               seen.allSatisfy({ hash($0.key) && ResetCalendarInstant.isValid($0.value) }),
@@ -115,12 +116,22 @@ struct QuotaInsightState: Codable, Equatable {
         // Keep literal prefixes and traversal order, including unusual window suffixes.
         var previousByPrefix: [String: [(key: String, value: Observation)]] = [:]
         var next: [String: Observation] = [:]
+        // Each active reading needs a login latch, even when earlier accounts fill the window budget.
+        let activeIDs = Set(accounts.prefix(1000).lazy.filter { $0.enabled && readings[$0.id] != nil }.map(\.id))
+        var remainingSlots = Self.observationLimit - activeIDs.count
+        func retain(_ key: String, _ value: Observation) {
+            if next[key] == nil {
+                guard remainingSlots > 0 else { return }
+                remainingSlots -= 1
+            }
+            next[key] = value
+        }
         for (key, value) in previous {
             guard let separator = key.firstIndex(of: "/") else { continue }
             let prefix = String(key[...separator])
             previousByPrefix[prefix, default: []].append((key, value))
             // Disabling hides observations without turning it into account deletion.
-            if disabledPrefixes.contains(prefix) { next[key] = value }
+            if disabledPrefixes.contains(prefix) { retain(key, value) }
         }
         var eventIDs = Set(events.map(\.id))
         for account in accounts.prefix(1000) where account.enabled {
@@ -137,23 +148,31 @@ struct QuotaInsightState: Codable, Equatable {
                 emit(account, who, window: nil, kind: .authentication,
                      key: "auth|" + who + "|" + String(now.timeIntervalSince1970), now: now, eventIDs: &eventIDs)
             }
-            let authStatus: ReadingStatus = reading.status == .needsAuth ? .needsAuth : reading.isFresh(at: now) ? .connected : oldAuth?.identity == who && oldAuth?.status == .needsAuth ? .needsAuth : reading.status
+            let fresh = reading.isFresh(at: now)
+            let authStatus: ReadingStatus = reading.status == .needsAuth ? .needsAuth : fresh ? .connected : oldAuth?.identity == who && oldAuth?.status == .needsAuth ? .needsAuth : reading.status
             next[authKey] = Observation(identity: who, status: authStatus)
-            guard reading.isFresh(at: now), let observed = reading.lastSuccessAt, observed <= now.addingTimeInterval(ObservationClock.futureTolerance) else {
-                for (key, value) in previousByPrefix[prefix] ?? [] where key != authKey && value.identity == who && next.count < 2048 { next[key] = value }
+            guard fresh, let observed = reading.observationTime else {
+                for (key, value) in previousByPrefix[prefix] ?? [] where key != authKey && value.identity == who { retain(key, value) }
                 continue
             }
-            for window in reading.visibleWindows.prefix(16) where !window.unlimited && window.unit == "percent" {
-                guard let remaining = window.remainingPercent, remaining.isFinite, (0...100).contains(remaining),
-                      window.resetsAt.map({ $0 > now }) ?? true else { continue }
+            for window in reading.visibleWindows.prefix(16) {
+                guard let remaining = Self.insightPercent(window) else { continue }
                 let key = account.id.uuidString + "/" + (QuotaWindowSemantics(window)?.selectionKey ?? window.id)
                 let old = previous[key].flatMap { $0.identity == who ? $0 : nil }
                 let reset = window.resetsAt
-                let confirmed = old?.resetAt.map { previous in reset.map { previous <= now && $0 > previous && observed >= previous } ?? false } ?? false
-                let cycle = confirmed || old == nil ? reset : old?.cycleAt
-                if confirmed {
+                // A freshly fetched envelope can still contain a pre-reset sample.
+                // Keep the old deadline until the source itself crosses that boundary.
+                if let old, let deadline = old.resetAt, deadline <= now, observed < deadline {
+                    retain(key, old)
+                    continue
+                }
+                let cycle: Date?
+                if let deadline = old?.resetAt, deadline <= now, let reset, reset > deadline {
+                    cycle = reset
                     emit(account, who, window: window.id, kind: .reset,
-                         key: "reset|" + who + "|" + key + "|" + String(reset!.timeIntervalSince1970), now: now, deadline: reset, eventIDs: &eventIDs)
+                         key: "reset|" + who + "|" + key + "|" + String(reset.timeIntervalSince1970), now: now, deadline: reset, eventIDs: &eventIDs)
+                } else {
+                    cycle = old == nil ? reset : old?.cycleAt
                 }
                 let cycleKey = cycle.map { String($0.timeIntervalSince1970) } ?? "unknown"
                 var crossed: [(Int, String)] = []
@@ -170,7 +189,7 @@ struct QuotaInsightState: Codable, Equatable {
                     }
                     for (_, id) in crossed { seen[id] = now }
                 }
-                if next.count < 2048 { next[key] = Observation(identity: who, status: .connected, resetAt: reset, cycleAt: cycle) }
+                retain(key, Observation(identity: who, status: .connected, resetAt: reset, cycleAt: cycle))
             }
             for card in Self.remindableCards(reading, now: now) {
                 guard let expiry = card.expiresAt, expiry > now,
@@ -183,6 +202,12 @@ struct QuotaInsightState: Codable, Equatable {
         events = Array(events.filter { configuredIDs.contains($0.accountID) && identities[$0.accountID] == $0.identity && $0.createdAt >= cutoff }.suffix(100))
         let retainedIDs = Set(events.map(\.id)); notified.formIntersection(retainedIDs)
         if seen.count > 4096 { seen = Dictionary(uniqueKeysWithValues: seen.sorted { $0.value > $1.value }.prefix(4096).map { ($0.key, $0.value) }) }
+    }
+
+    private static func insightPercent(_ window: QuotaWindow) -> Double? {
+        guard !window.unlimited, window.unit == "percent",
+              let value = window.remainingPercent, value.isFinite, (0...100).contains(value) else { return nil }
+        return value
     }
 
     static func remindableCards(_ reading: AccountReading, now: Date) -> [ResetCard] {
@@ -208,13 +233,12 @@ struct QuotaInsightState: Codable, Equatable {
         if event.kind == .authentication { return reading.status == .needsAuth }
         guard reading.isFresh(at: now) else { return false }
         switch event.kind {
-        case .low:
+        case .low, .reset:
             guard let window = reading.visibleWindows.first(where: { $0.id == event.windowID }),
-                  window.resetsAt == event.deadline, let remaining = window.remainingPercent,
-                  let threshold = event.threshold, preferences.thresholds.contains(threshold) else { return false }
+                  window.resetsAt == event.deadline, let remaining = Self.insightPercent(window) else { return false }
+            if event.kind == .reset { return event.deadline != nil }
+            guard let threshold = event.threshold, preferences.thresholds.contains(threshold) else { return false }
             return remaining <= Double(threshold)
-        case .reset:
-            return reading.visibleWindows.contains { $0.id == event.windowID && $0.resetsAt == event.deadline }
         case .expiry:
             guard let deadline = event.deadline, deadline > now,
                   deadline.timeIntervalSince(now) <= Double(preferences.expiryHours) * 3600 else { return false }

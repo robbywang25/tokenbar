@@ -99,7 +99,7 @@ final class MenuBarPresenter {
             let identityLabel = store.accountRegistry.accountIdentityLabel(account)
             let reading = store.readingCache[account.id]?.reading
             let windows = reading?.windows ?? []
-            var current = windows.filter { $0.remainingPercent != nil }.map { window in
+            var current = windows.filter(\.supportsMenuBar).map { window in
                 MenuQuotaMetric(accountID: account.id, windowID: window.id, accountName: identityLabel,
                                 windowLabel: window.title + (window.model.map { " · " + $0 } ?? ""), group: window.group)
             }
@@ -142,7 +142,8 @@ final class MenuBarPresenter {
             $0.enabled && $0.snapshotSourceID.map(blocked.contains) != true
         }.map(\.id))
         guard let metric = availableMenuMetrics.first(where: { metric in
-            metric.kind != .credits && metric.group == "default" && unblockedEnabledIDs.contains(metric.accountID)
+            metric.kind != .credits && metric.group == "default" && unblockedEnabledIDs.contains(metric.accountID) &&
+                store.readingCache[metric.accountID]?.reading?.windows.first(where: { $0.id == metric.windowID })?.unlimited != true
         }) else { return [] }
         return [metric.id]
     }
@@ -159,11 +160,12 @@ final class MenuBarPresenter {
         if let current, MenuReadingCache.blocksFallback(current) { return nil }
         if let current, current.freshnessLevel(at: store.now) == .fresh { return (current, false) }
         let cached = store.readingCache[id]?.menu.flatMap {
-            $0.matches(account, current: current) && MenuReadingCache.accepts($0.reading, at: store.now) ? $0.reading : nil
+            $0.matches(account, current: current) ? $0.reading : nil
         }
-        if let current, MenuReadingCache.accepts(current, at: store.now),
-           cached == nil || current.lastSuccessAt! >= cached!.lastSuccessAt! { return (current, true) }
-        if let cached, MenuReadingCache.accepts(cached, at: store.now) { return (cached, true) }
+        let cachedAt = cached.flatMap { MenuReadingCache.observation(of: $0, at: store.now) }
+        if let current, let observed = MenuReadingCache.observation(of: current, at: store.now),
+           observed >= (cachedAt ?? .distantPast) { return (current, true) }
+        if let cached, cachedAt != nil { return (cached, true) }
         return nil
     }
     func rememberMenuReadings() {
@@ -173,8 +175,10 @@ final class MenuBarPresenter {
             if let cached = store.readingCache[id]?.menu, !cached.matches(account, current: store.readingCache[id]?.reading) {
                 store.readingCache[id]?.menu = nil
             }
-            guard let reading = store.readingCache[id]?.reading, MenuReadingCache.accepts(reading, at: store.now) else { continue }
-            if let old = store.readingCache[id]?.menu?.reading.lastSuccessAt, let observed = reading.lastSuccessAt, observed < old { continue }
+            guard let reading = store.readingCache[id]?.reading,
+                  let observed = MenuReadingCache.observation(of: reading, at: store.now) else { continue }
+            if let old = store.readingCache[id]?.menu?.reading,
+               let previous = MenuReadingCache.observation(of: old, at: store.now), observed < previous { continue }
             store.readingCache[id]?.menu = MenuReadingCache(account: account, reading: reading)
         }
     }
@@ -187,9 +191,8 @@ final class MenuBarPresenter {
             guard let credits = reading.credits, credits.isFinite, credits >= 0 else { return "—" }
             return level.formattedValue(AppStore.compactCredits(credits), observedAt: reading.observationTime)
         }
-        guard let percent = reading.visibleWindows.first(where: { $0.id == metric.windowID })?.remainingPercent,
-              percent.isFinite, (0...100).contains(percent) else { return "—" }
-        return level.formattedValue("\(Int(percent.rounded()))%", observedAt: reading.observationTime)
+        guard let value = reading.visibleWindows.first(where: { $0.id == metric.windowID })?.menuBarValue else { return "—" }
+        return level.formattedValue(value, observedAt: reading.observationTime)
     }
     func loadMenuPreferences() {
         store.showsAgentPrefix = store.defaults.object(forKey: AppStore.agentPrefixKey) == nil ? true : store.defaults.bool(forKey: AppStore.agentPrefixKey)

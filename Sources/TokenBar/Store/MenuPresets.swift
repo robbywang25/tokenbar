@@ -49,7 +49,9 @@ final class MenuPresetsController {
     var state: MenuPresetState { MenuPresetState(presets: store.menuPresets, activeID: store.activeMenuPresetID) }
     var active: MenuPreset? { store.menuPresets.first { $0.id == store.activeMenuPresetID } }
     var isModified: Bool {
-        guard let active else { return false }
+        // A nil selection follows the first eligible metric. Losing that
+        // metric to a disabled account is not a user edit to the preset.
+        guard store.menuQuotaSelection != nil, let active else { return false }
         return store.menuBarPresenter.effectiveMenuSelection != MenuPresetsSync.resolvedSelection(active.selection, store: store)
     }
 
@@ -175,6 +177,7 @@ final class MenuPresetsController {
     }
 
     func saveActive() {
+        guard store.menuQuotaSelection != nil else { return }
         var next = state
         guard let index = next.presets.firstIndex(where: { $0.id == next.activeID }) else { return }
         next.presets[index].selection = MenuPresetsSync.retainedSelection(store.menuBarPresenter.effectiveMenuSelection.sorted(), store: store)

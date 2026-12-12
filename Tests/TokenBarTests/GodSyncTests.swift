@@ -4,6 +4,136 @@ import XCTest
 
 final class GodSyncTests: XCTestCase {
     @MainActor
+    func testMissingAccountFileCannotImplicitlyDeleteLocalReplicasDuringCatalogRediscovery() async throws {
+        let backend = SyncBackend()
+        SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture()
+        defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let first = fixture.workspace()
+        await first.authentication.restore()
+        let source = fixture.root.appendingPathComponent("offline.json")
+        try JSONSerialization.data(withJSONObject: ["id": "offline", "status": "connected",
+            "lastSuccessAt": Date().timeIntervalSince1970, "profile": ["email": "other@example.test"],
+            "windows": [["id": "weekly", "remainingPercent": 54]]]).write(to: source)
+        let local = AccountConfig(provider: .snapshot, name: "Other", method: .snapshotFile, location: source.path)
+        try await first.store.accountRegistry.connect(local)
+        await first.synchronize()
+        let key = first.store.storeCloudSync.cloudKey(local)
+        let recordKey = "a:" + key
+        let before = try XCTUnwrap(backend.documents[fixture.userID]?.records[recordKey])
+        XCTAssertNotEqual(before, .null)
+        first.stop()
+        let file = fixture.profileDirectory().appendingPathComponent("accounts.json")
+        try FileManager.default.removeItem(at: file)
+
+        let restored = fixture.workspace()
+        defer { restored.stop() }
+        await restored.authentication.restore()
+        XCTAssertNil(restored.syncMessage)
+        XCTAssertEqual(backend.documents[fixture.userID]?.records[recordKey], before)
+        let replica = try XCTUnwrap(restored.store.accounts.first { restored.store.storeCloudSync.cloudKey($0) == key })
+        XCTAssertEqual(replica.snapshotSourceID, restored.store.syncedSourceID)
+        XCTAssertNotEqual(replica.location, source.path)
+        XCTAssertEqual(restored.store.readings[replica.id]?.windows.first?.remainingPercent, 54)
+
+        // A deliberate removal after recovery remains an ordinary edit.
+        XCTAssertNil(restored.store.accountRegistry.remove(replica))
+        await restored.synchronize()
+        XCTAssertEqual(backend.documents[fixture.userID]?.records[recordKey], .null)
+    }
+
+    @MainActor
+    func testDeferredWorkspaceRestoreOnlyBeginsOnceDemoCloses() async throws {
+        let backend = SyncBackend()
+        SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture()
+        defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let workspace = fixture.workspace(startInDemo: true)
+        defer { workspace.stop() }
+        XCTAssertNil(workspace.authentication.connection)
+        XCTAssertTrue(workspace.store.isDemo)
+        XCTAssertTrue(backend.documents.isEmpty)
+        workspace.store.exitDemo()
+        await workspace.store.refreshScheduler.refresh()
+        XCTAssertEqual(workspace.store.directory.path, fixture.profileDirectory().path)
+        XCTAssertEqual(workspace.store.accounts.map(\.sourceAccountID), ["claude-1"])
+        XCTAssertTrue(workspace.authentication.hasSession)
+    }
+
+    @MainActor
+    func testRecordRejectionExplainsWhyChangesArePendingAndRetriesTheEdit() async throws {
+        let backend = SyncBackend()
+        SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture()
+        defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        backend.rejectSyncData = true
+        workspace.store.updateRefreshInterval(30)
+        await workspace.synchronize()
+        XCTAssertTrue(workspace.syncMessage?.contains("数据格式") == true)
+        XCTAssertNotEqual(backend.documents[fixture.userID]?.records["p:refreshSeconds"]?["value"], .number(30))
+        let retry = try XCTUnwrap(workspace.syncRetryAt)
+        workspace.now = { retry }
+        backend.rejectSyncData = false
+        await workspace.synchronize()
+        XCTAssertNil(workspace.syncMessage)
+        XCTAssertEqual(backend.documents[fixture.userID]?.records["p:refreshSeconds"]?["value"], .number(30))
+    }
+
+    func testReplicaAndConflictResolutionPreserveOriginalSourceTime() throws {
+        let account = AccountConfig(provider: .snapshot, name: "Offline", method: .snapshotFile, location: "/fixture")
+        let now = Date(timeIntervalSince1970: 1_793_145_600)
+        func record(success: Double, source: Double?) throws -> SyncJSON {
+            let reading = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now.addingTimeInterval(success),
+                credits: 15, sourceCollectedAt: source.map(now.addingTimeInterval), sourceCollectedAtPresent: true)
+            return try GodSyncProjection.record(account: account, key: "local:test", reading: reading)
+        }
+        let key = "a:local:test"
+        let replay = try record(success: 0, source: -600)
+        let recent = try record(success: -120, source: -150)
+        let invalid = try record(success: 0, source: nil)
+        XCTAssertEqual(try GodSyncProjection.portableAccount(replay)["sourceCollectedAt"], .number(now.timeIntervalSince1970 - 600))
+        XCTAssertEqual(try GodSyncProjection.portableAccount(invalid)["sourceCollectedAt"], .null)
+        for (local, remote) in [(replay, recent), (recent, replay), (recent, invalid)] {
+            var journal = GodSyncJournal(pending: [key: local], initialized: true)
+            journal.rebase(GodSyncDocument(revision: 1, records: [key: remote]), switches: true)
+            XCTAssertEqual(journal.pending[key]?["reading"], recent["reading"])
+        }
+    }
+
+    @MainActor
+    func testDemoCannotReplaceRealProfileInPeriodicSync() async throws {
+        let backend = SyncBackend()
+        SyncURLProtocol.handler = { backend.respond($0) }
+        let fixture = try SyncFixture()
+        defer { fixture.remove(); SyncURLProtocol.handler = nil }
+        let workspace = fixture.workspace()
+        defer { workspace.stop() }
+        await workspace.authentication.restore()
+        let original = try XCTUnwrap(backend.documents[fixture.userID])
+        let accounts = workspace.store.accounts
+        let writes = workspace.journalWriteCount
+        XCTAssertFalse(accounts.isEmpty)
+
+        workspace.store.loadDemo()
+        workspace.store.setCalendarTimeZone("Asia/Singapore")
+        XCTAssertThrowsError(try workspace.store.storeCloudSync.exportCloudRecords())
+        await workspace.synchronize()
+        XCTAssertEqual(backend.documents[fixture.userID]?.revision, original.revision)
+        XCTAssertEqual(backend.documents[fixture.userID]?.records, original.records)
+        XCTAssertEqual(workspace.journalWriteCount, writes)
+        XCTAssertNil(workspace.syncRetryAt)
+
+        workspace.store.exitDemo()
+        XCTAssertEqual(workspace.store.accounts, accounts)
+        workspace.store.updateRefreshInterval(30)
+        await workspace.synchronize()
+        XCTAssertEqual(backend.documents[fixture.userID]?.records["p:refreshSeconds"]?["value"], .number(30))
+    }
+
+    @MainActor
     func testJournalLoadingRunsOffMainAndAllowsMainActorWork() async throws {
         let backend = SyncBackend(); SyncURLProtocol.handler = { backend.respond($0) }
         let fixture = try SyncFixture(); defer { fixture.remove(); SyncURLProtocol.handler = nil }
@@ -89,6 +219,8 @@ final class GodSyncTests: XCTestCase {
         defer { gate.signal(); workspace.stop() }
         let restore = Task { await workspace.authentication.restore() }
         await fulfillment(of: [started], timeout: 3)
+        workspace.store.loadDemo()
+        XCTAssertFalse(workspace.store.isDemo, "A pending sign-in must not replace a visible demo with real accounts.")
         workspace.authentication.signOut()
         gate.signal(); await restore.value
         XCTAssertNil(workspace.authentication.user)
@@ -182,6 +314,21 @@ final class GodSyncTests: XCTestCase {
         XCTAssertEqual(union["events"]?.array?.count, 2)
         XCTAssertEqual(GodSyncJournal.mergeHistory(local: union, remote: a)["events"]?.array?.count, 2)
         XCTAssertEqual(GodSyncJournal.mergeHistory(local: a, remote: history(200, epoch: "other")), a)
+    }
+
+    func testRecoveryPreservesQueuedIntentAndOnlySkipsImplicitLocalDeletions() {
+        let key = "a:local:one", explicit = "a:local:two"
+        let previous = [key: syncAccount(enabled: true, observed: 100), "p:refreshSeconds": preference("refreshSeconds", .number(15))]
+        var missing = GodSyncJournal(baseline: previous, pending: [explicit: .null], initialized: true)
+        var empty = missing
+        missing.forgetMissingLocalBindings()
+        let remaining = ["p:refreshSeconds": preference("refreshSeconds", .number(30))]
+        missing.capture(remaining, switches: true)
+        empty.capture(remaining, switches: true)
+        XCTAssertNil(missing.pending[key])
+        XCTAssertEqual(empty.pending[key], .null)
+        XCTAssertEqual(missing.pending[explicit], .null)
+        XCTAssertEqual(missing.pending["p:refreshSeconds"], remaining["p:refreshSeconds"])
     }
 
     func testReadingOnlyAccountRebaseUsesRemoteSwitchAndPersistsExplicitEdits() throws {
@@ -719,11 +866,12 @@ private final class SyncFixture {
                                        write: { data, _ in self.tokenBytes = data }, delete: { _ in self.tokenBytes = nil })
         return GodAuthentication(directory: root, http: GodHTTP(configuration: session), storage: storage)
     }
-    @MainActor func workspace(journalLoader: @escaping @Sendable (URL) -> GodSyncJournalLoad = { GodSyncJournalLoader.load($0) }) -> GodWorkspace {
+    @MainActor func workspace(startInDemo: Bool = false, journalLoader: @escaping @Sendable (URL) -> GodSyncJournalLoad = { GodSyncJournalLoader.load($0) }) -> GodWorkspace {
         let session = URLSessionConfiguration.ephemeral; session.protocolClasses = [SyncURLProtocol.self]
         let storage = GodSessionStorage(read: { _ in guard let data = self.tokenBytes else { throw GodError.signedOut }; return data },
                                        write: { data, _ in self.tokenBytes = data }, delete: { _ in self.tokenBytes = nil })
-        return GodWorkspace(directory: root, defaults: UserDefaults(suiteName: suite)!, http: GodHTTP(configuration: session), storage: storage, startTimers: false, journalLoader: journalLoader)
+        return GodWorkspace(directory: root, defaults: UserDefaults(suiteName: suite)!, http: GodHTTP(configuration: session),
+                            storage: storage, startTimers: startInDemo, startInDemo: startInDemo, journalLoader: journalLoader)
     }
     func profileDirectory() -> URL {
         let hash = GodAuthentication.digest(Self.configuration.apiURL + "\n" + userID)
@@ -742,6 +890,7 @@ private final class SyncBackend: @unchecked Sendable {
     let lock = NSLock()
     var documents: [String: GodSyncDocument] = [:]
     var injectConflict = false
+    var rejectSyncData = false
     var refreshCount = 0
     var tokenDelay: TimeInterval = 0
     var onRefresh: (() -> Void)?
@@ -783,6 +932,7 @@ private final class SyncBackend: @unchecked Sendable {
         case "/api/tokenbar/v1/sync":
             var document = documents[user] ?? GodSyncDocument()
             if request.httpMethod == "PATCH" {
+                if rejectSyncData { return (400, json(["error": "invalid_sync_data"])) }
                 let patch = try! JSONDecoder().decode(GodSyncPatch.self, from: request.httpBody ?? Data(reading: request.httpBodyStream!))
                 if injectConflict { injectConflict = false; document.revision += 1; documents[user] = document }
                 if patch.baseRevision != document.revision { return (409, json(["error": "conflict"])) }

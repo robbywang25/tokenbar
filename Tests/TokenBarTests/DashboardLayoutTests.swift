@@ -6,6 +6,83 @@ import XCTest
 
 final class DashboardLayoutTests: XCTestCase {
     @MainActor
+    func testSearchOnlyMatchesPresentedFieldsAndUpdatesCountsWithoutChangingOtherSurfaces() throws {
+        let fixture = try DashboardLayoutFixture()
+        defer { fixture.remove() }
+        let store = fixture.makeStore()
+        defer { store.stop() }
+        fixture.populate(store, crowded: false, stale: false)
+        let first = store.accounts[0]
+        store.readings[first.id]?.planName = "ChatGPT Pro 200"
+        store.accountRegistry.rememberAccountEmails()
+        store.storeInsights.toggleFavorite(first)
+        store.accounts[2].enabled = false
+        let original = store.menuBarPresenter.statusItemSnapshot().accessibilityTitle
+        let originalPreferences = store.insightPreferences
+        let originalWidget = store.widgetSnapshot(at: store.now)
+        let match = store.dashboardAccountList(matching: "  ACCOUNT-0@   codex  20X  ")
+        XCTAssertEqual(match.count(for: .all), 1)
+        XCTAssertEqual(match.count(for: .favorites), 1)
+        XCTAssertEqual(match.count(for: .attention), 1)
+        XCTAssertEqual(match.groups.flatMap(\.accounts), [first])
+        XCTAssertEqual(store.dashboardAccountList(matching: " OpenAI ").count(for: .all), 14)
+        for query in ["account-2@", "unused-0.json", "fixture-0", "Synthetic", "Pro 200", first.id.uuidString] {
+            XCTAssertEqual(store.dashboardAccountList(matching: query).count(for: .all), 0, query)
+        }
+        XCTAssertEqual(store.dashboardAccountList(matching: "  ").count(for: .all), 29)
+        XCTAssertEqual(store.menuBarPresenter.statusItemSnapshot().accessibilityTitle, original)
+        XCTAssertEqual(store.insightPreferences, originalPreferences)
+        XCTAssertEqual(store.widgetSnapshot(at: store.now), originalWidget)
+
+        store.readings[first.id] = AccountReading(status: .unavailable, checkedAt: store.now)
+        XCTAssertEqual(store.dashboardAccountList(matching: "account-0@").count(for: .all), 1)
+        store.accounts[0].location += ".new"
+        XCTAssertEqual(store.dashboardAccountList(matching: "account-0@").count(for: .all), 0)
+    }
+
+    @MainActor
+    func testSearchFieldFiltersActualCardsAndCanClearOrCancelWithoutResizing() throws {
+        let fixture = try DashboardLayoutFixture()
+        defer { fixture.remove() }
+        let restoreAccessibility = try enableAccessibility()
+        defer { restoreAccessibility() }
+        let store = fixture.makeStore()
+        defer { store.stop() }
+        fixture.populate(store, crowded: false, stale: false)
+        let host = NSHostingView(rootView: DashboardView(store: store))
+        let window = hiddenWindow(hosting: host)
+        defer { window.contentView = nil; window.close() }
+        func find(_ text: String) -> AnyObject? {
+            elements(window).first { name($0).contains(text) }
+        }
+        func press(_ text: String) throws {
+            let button = try XCTUnwrap(find(text), text)
+            XCTAssertEqual(button.accessibilityPerformPress?(), true)
+            _ = try layout(host)
+        }
+        _ = try layout(host)
+        try preview(host, name: "accounts")
+        try press("搜索账号")
+        let field = try XCTUnwrap(descendants(of: host).compactMap { $0 as? NSTextField }.first(where: \.isEditable))
+        func enter(_ text: String) throws {
+            field.stringValue = text
+            NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field)
+            _ = try layout(host)
+        }
+        try enter("account-1@")
+        XCTAssertNotNil(find("account-1@example.test"))
+        XCTAssertNil(find("account-0@example.test"))
+        try preview(host, name: "search")
+        try enter("missing@example.test")
+        XCTAssertNotNil(find("当前筛选中没有匹配的账号"))
+        try press("清除搜索")
+        XCTAssertNotNil(find("account-0@example.test"))
+        try press("取消搜索")
+        XCTAssertNotNil(find("菜单栏组合"))
+        XCTAssertNil(find("取消搜索"))
+    }
+
+    @MainActor
     func testUnlimitedCardSuppressesAlertsInExpandedQuotaRow() throws {
         let fixture = try DashboardLayoutFixture(); defer { fixture.remove() }
         let restoreAccessibility = try enableAccessibility(); defer { restoreAccessibility() }
@@ -510,8 +587,13 @@ final class DashboardLayoutTests: XCTestCase {
         XCTAssertEqual(store.accountRegistry.disabledAccounts.map(\.id), [account.id])
         XCTAssertNotNil(store.readings[account.id], "Disabling must retain the cached reading.")
         XCTAssertFalse(store.visibleDashboardAccounts.contains { $0.id == account.id })
-
-        try press("设置")
+        XCTAssertNil(find("添加第一个账号"))
+        XCTAssertNil(find(identity), "Paused identities must stay out of the dashboard.")
+        XCTAssertNotNil(find("已暂停采集"))
+        XCTAssertNil(find("已修改"))
+        XCTAssertFalse(store.accountRegistry.hasRefreshableConnections)
+        try preview(host, name: "paused")
+        try press("管理已关闭账号")
         XCTAssertNotNil(find("已关闭账号"))
         XCTAssertNotNil(find("菜单栏提醒"))
         XCTAssertNotNil(find("临近重置且仍有余量"))
@@ -521,6 +603,7 @@ final class DashboardLayoutTests: XCTestCase {
         try press("重新启用 " + identity)
         XCTAssertEqual(store.accountRegistry.enabledAccounts.map(\.id), [account.id])
         XCTAssertTrue(store.accountRegistry.disabledAccounts.isEmpty)
+        XCTAssertTrue(store.accountRegistry.hasRefreshableConnections)
     }
 
     @MainActor
@@ -674,6 +757,18 @@ final class DashboardLayoutTests: XCTestCase {
     }
 
     private static let panelSize = CGSize(width: 440, height: 620)
+
+    @MainActor
+    private func preview(_ host: NSHostingView<DashboardView>, name: String) throws {
+        guard let path = ProcessInfo.processInfo.environment["TOKENBAR_DASHBOARD_PREVIEW_DIR"], !path.isEmpty else { return }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            .write(to: directory.appendingPathComponent(name + ".png"), options: .atomic)
+    }
 
     private struct Geometry {
         let fittingSize: CGSize

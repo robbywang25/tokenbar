@@ -18,7 +18,9 @@ final class RefreshScheduler {
     private var poll: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var running = false
-    private var pausedForSleep = false
+    private var idleReasons: Set<Notification.Name> = []
+    var pausedForSleep: Bool { !idleReasons.isEmpty }
+    var onIdleChange: ((_ paused: Bool) -> Void)?
     private(set) var panelVisible = false
     private(set) var windowVisible = false
     private var lastPolled: [String: Date] = [:]
@@ -27,46 +29,38 @@ final class RefreshScheduler {
     func start() {
         stop()
         running = true
-        pausedForSleep = false
         let generation = store.profileGeneration
         startClock(generation: generation)
         schedulePoll()
         let center = NSWorkspace.shared.notificationCenter
-        let wakeNames: [Notification.Name] = [
-            NSWorkspace.didWakeNotification,
-            NSWorkspace.screensDidWakeNotification,
-            NSWorkspace.sessionDidBecomeActiveNotification
+        // A screen wake does not mean this user's session has resumed.
+        let transitions = [
+            (NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification),
+            (NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification),
+            (NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification)
         ]
-        let sleepNames: [Notification.Name] = [
-            NSWorkspace.willSleepNotification,
-            NSWorkspace.screensDidSleepNotification,
-            NSWorkspace.sessionDidResignActiveNotification
-        ]
-        for name in sleepNames {
-            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        for (sleep, wake) in transitions {
+            let pause = center.addObserver(forName: sleep, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
-                    self.pauseForIdle()
+                    self.pauseForIdle(reason: sleep)
                 }
             }
-            workspaceObservers.append(token)
-        }
-        for name in wakeNames {
-            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            let resume = center.addObserver(forName: wake, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
-                    await self.resumeFromIdle()
+                    await self.resumeFromIdle(reason: sleep)
                 }
             }
-            workspaceObservers.append(token)
+            workspaceObservers.append(contentsOf: [pause, resume])
         }
     }
 
     private func startClock(generation: Int) {
         clock?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] timer in
             Task { @MainActor [weak self] in
-                guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
+                guard let self, self.clock === timer, self.store.profileGeneration == generation, !self.store.isStopped else { return }
                 self.store.now = Date()
             }
         }
@@ -74,23 +68,24 @@ final class RefreshScheduler {
         clock = timer
     }
 
-    func pauseForIdle() {
-        guard running, !pausedForSleep else { return }
-        pausedForSleep = true
+    func pauseForIdle(reason: Notification.Name = NSWorkspace.willSleepNotification) {
+        guard running, idleReasons.insert(reason).inserted, idleReasons.count == 1 else { return }
         poll?.invalidate(); poll = nil
         clock?.invalidate(); clock = nil
+        visibilityToken = nil
+        onIdleChange?(true)
     }
 
-    func resumeFromIdle() async {
-        guard running, pausedForSleep else { return }
-        pausedForSleep = false
+    func resumeFromIdle(reason: Notification.Name = NSWorkspace.willSleepNotification) async {
+        guard running, idleReasons.remove(reason) != nil, idleReasons.isEmpty else { return }
         startClock(generation: store.profileGeneration)
+        onIdleChange?(false)
         await refresh(bypassBackoff: false)
     }
 
     func stop() {
         running = false
-        pausedForSleep = false
+        idleReasons.removeAll()
         pendingRefresh = false; pendingBypass = false; pendingHistoryOnly = true; pendingScheduled = true
         visibilityToken = nil
         backoff = RefreshBackoff()
@@ -112,7 +107,7 @@ final class RefreshScheduler {
             guard store.profileGeneration == generation else { return }
             store.initialRestoreTask = nil
         }
-        guard !store.isStopped else { return }
+        guard !store.isStopped, !pausedForSleep || bypassBackoff else { return }
         store.now = Date()
         guard !store.isDemo else { return }
         if store.isRefreshing {
@@ -134,7 +129,7 @@ final class RefreshScheduler {
             await performRefresh(historyOnly: nextHistory, bypassBackoff: nextBypass, scheduled: nextScheduled && !nextBypass)
             guard store.profileGeneration == generation else { return }
             nextHistory = pendingHistoryOnly; nextBypass = pendingBypass; nextScheduled = pendingScheduled
-        } while !store.isStopped && !store.isDemo && pendingRefresh
+        } while !store.isStopped && !store.isDemo && pendingRefresh && (!pausedForSleep || nextBypass)
     }
     func refreshSourceKey(_ account: AccountConfig) -> String {
         return account.id.uuidString + ":" + AccountEmail.sourceSignature(account)
@@ -172,6 +167,7 @@ final class RefreshScheduler {
         }
         let provider = store.client
         let startedAt = now()
+        var checkedConnection = false
         var skippedSources: Set<UUID> = []
         var catalogs: [UUID: SnapshotCatalog] = [:]
         var sourceErrors: [UUID: ProviderError] = [:]
@@ -188,6 +184,7 @@ final class RefreshScheduler {
                     skippedSources.insert(source.id); continue
                 }
                 lastPolled[sourceKey] = startedAt
+                checkedConnection = true
                 let collectionStarted = ProcessInfo.processInfo.systemUptime
                 let isGod = store.cloudQuotaSources[source.id] != nil
                 if let error = await store.beforeSourceRefresh?(source.id) {
@@ -255,6 +252,7 @@ final class RefreshScheduler {
         await withTaskGroup(of: (UUID, AccountReading, ProviderError?).self) { group in
             for config in configs where config.snapshotSourceID == nil {
                 lastPolled[refreshSourceKey(config)] = startedAt
+                checkedConnection = true
                 group.addTask {
                     let collectionStarted = ProcessInfo.processInfo.systemUptime
                     do {
@@ -338,7 +336,17 @@ final class RefreshScheduler {
                 catch { store.setIssue(.accountsWriteFailed, "账号排序暂未保存，下次刷新会重试。") }
             }
         }
-        if store.revision == currentRevision { store.lastRefresh = Date(); store.menuBarPresenter.rememberMenuReadings(); store.accountRegistry.rememberAccountEmails(); store.menuBarPresenter.rememberMenuChoices(); store.storePersistence.persistReadings(); store.storePersistence.persistResetCalendarHistoryIfNeeded() }
+        guard store.revision == currentRevision, store.profileGeneration == generation else { return }
+        // An empty profile can complete its first explicit check. Skipped
+        // retries and polls with nothing due must not advance the timestamp.
+        let initialEmptyCheck = bypassBackoff && !historyOnly && store.lastRefresh == nil &&
+            store.accounts.isEmpty && store.snapshotSources.isEmpty
+        if checkedConnection || initialEmptyCheck { store.lastRefresh = Date() }
+        store.menuBarPresenter.rememberMenuReadings()
+        store.accountRegistry.rememberAccountEmails()
+        store.menuBarPresenter.rememberMenuChoices()
+        store.storePersistence.persistReadings()
+        store.storePersistence.persistResetCalendarHistoryIfNeeded()
         guard store.revision == currentRevision, store.profileGeneration == generation else { return }
         store.now = Date()
         store.isRefreshing = false
@@ -365,7 +373,7 @@ final class RefreshScheduler {
     var diagnosticsPollingState: Diagnostics.PollingState {
         .init(interval: pollInterval, nextPollIn: poll?.fireDate.timeIntervalSinceNow,
               panelVisible: panelVisible, windowVisible: windowVisible,
-              active: running && !pausedForSleep && !store.isStopped, sleeping: pausedForSleep)
+              active: running && !pausedForSleep && !store.isStopped && !store.isDemo, sleeping: pausedForSleep)
     }
 
     private func pollIsDue(_ account: AccountConfig, key: String, at date: Date) -> Bool {
@@ -383,13 +391,18 @@ final class RefreshScheduler {
         let wasVisible = panelVisible || windowVisible
         if let panel { panelVisible = panel }
         if let window { windowVisible = window }
-        guard refreshIfNeeded, !wasVisible, panelVisible || windowVisible, !pausedForSleep, !store.isStopped,
+        guard refreshIfNeeded, !wasVisible, panelVisible || windowVisible, !pausedForSleep, !store.isStopped, !store.isDemo,
               !store.isRefreshing, !refreshStarting else { schedulePoll(allowCatchUp: refreshIfNeeded); return }
         let now = now()
         guard store.accounts.contains(where: { account in
-            account.enabled && (store.readingCache[account.id]?.reading?.observationTime.map {
-                now.timeIntervalSince($0) >= store.refreshSeconds
-            } ?? true)
+            guard account.enabled else { return false }
+            if let observed = store.readingCache[account.id]?.reading?.observationTime,
+               now.timeIntervalSince(observed) < store.refreshSeconds { return false }
+            guard backoff.shouldRefresh(refreshSourceKey(account), at: now, bypassBackoff: false) else { return false }
+            if let id = account.snapshotSourceID, let source = store.snapshotSources.first(where: { $0.id == id }) {
+                return backoff.shouldRefresh(refreshSourceKey(source), at: now, bypassBackoff: false)
+            }
+            return true
         }) else { schedulePoll(); return }
         poll?.invalidate(); poll = nil
         nextVisibilityToken &+= 1
@@ -402,13 +415,13 @@ final class RefreshScheduler {
             guard self.store.profileGeneration == generation, !self.pausedForSleep, !self.store.isStopped else {
                 self.schedulePoll(); return
             }
-            await self.refresh(bypassBackoff: false)
+            await self.refresh(bypassBackoff: false, scheduled: true)
         }
     }
 
     func schedulePoll(allowCatchUp: Bool = true) {
         poll?.invalidate(); poll = nil
-        guard running, !pausedForSleep, !store.isStopped, !store.isRefreshing, !refreshStarting else { return }
+        guard running, !pausedForSleep, !store.isStopped, !store.isDemo, !store.isRefreshing, !refreshStarting else { return }
         let generation = store.profileGeneration
         let now = now()
         let connections = store.accounts.filter { $0.enabled && $0.snapshotSourceID == nil }.map { ($0, refreshSourceKey($0)) } +
@@ -427,9 +440,9 @@ final class RefreshScheduler {
                 return remaining > 0.1 ? remaining : (allowCatchUp ? 0.1 : interval)
             } ?? pollInterval
         }.min() ?? pollInterval
-        let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] timer in
             Task { @MainActor [weak self] in
-                guard let self, self.store.profileGeneration == generation, !self.store.isStopped else { return }
+                guard let self, self.poll === timer, self.store.profileGeneration == generation, !self.store.isStopped else { return }
                 await self.refresh(bypassBackoff: false, scheduled: true)
             }
         }
