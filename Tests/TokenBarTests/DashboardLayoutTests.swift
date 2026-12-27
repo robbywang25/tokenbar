@@ -806,7 +806,7 @@ final class DashboardLayoutTests: XCTestCase {
         _ = try layout(host)
         XCTAssertFalse(store.menuPresetsController.isModified)
         XCTAssertEqual(try presetValue(), "工作")
-        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(store.menuPresetsController.active).selection, store: store),
+        XCTAssertEqual(MenuPresetReferences.resolvedSelection(try XCTUnwrap(store.menuPresetsController.active).selection, store: store),
                        store.menuBarPresenter.effectiveMenuSelection)
         XCTAssertNil(elements(window).first { name($0).contains("保存到工作") })
         XCTAssertEqual(host.fittingSize, Self.panelSize)

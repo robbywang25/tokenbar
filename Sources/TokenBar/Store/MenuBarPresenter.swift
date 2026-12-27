@@ -133,10 +133,10 @@ final class MenuBarPresenter {
         if enabled { selection.insert(id) } else { selection.remove(id) }
         store.menuQuotaSelection = selection
         rememberMenuChoices()
-        store.publishWidgetSnapshot()
+        store.publishWidgetSnapshot(notifySync: false)
     }
     var effectiveMenuSelection: Set<String> {
-        if let menuQuotaSelection = store.menuQuotaSelection { return MenuPresetsSync.resolvedSelection(Array(menuQuotaSelection), store: store) }
+        if let menuQuotaSelection = store.menuQuotaSelection { return MenuPresetReferences.resolvedSelection(Array(menuQuotaSelection), store: store) }
         let blocked = store.blockedQuotaSourceIDs
         let unblockedEnabledIDs = Set(store.accounts.filter {
             $0.enabled && $0.snapshotSourceID.map(blocked.contains) != true
@@ -204,7 +204,7 @@ final class MenuBarPresenter {
     }
     func rememberMenuChoices(persist: Bool = true) {
         let removedAccounts = Set(store.rememberedMenuMetrics.map(\.accountID)).subtracting(store.accounts.map(\.id))
-        let savedIDs = Set(store.menuPresets.flatMap { MenuPresetsSync.resolvedSelection($0.selection, store: store) })
+        let savedIDs = Set(store.menuPresets.flatMap { MenuPresetReferences.resolvedSelection($0.selection, store: store) })
         if persist, let selected = store.menuQuotaSelection, !removedAccounts.isEmpty {
             // Explicit account removal still clears standalone choices, but never a saved preset.
             store.menuQuotaSelection = selected.filter { id in

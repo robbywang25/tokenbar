@@ -43,6 +43,18 @@ struct GodSyncDocument: Codable, Equatable, Sendable {
     var revision = 0
     var updatedAt: String?
     var records: [String: SyncJSON] = [:]
+    // Older versions sent both the named combinations and the live selection.
+    // Drop the exact pair only. Prefix and notification preferences still sync.
+    static let localMenuKeys: Set<String> = ["s:menuPresets", "s:menuQuotaSelection"]
+    static func sharedRecords(_ records: [String: SyncJSON]) -> [String: SyncJSON] {
+        guard localMenuKeys.contains(where: { records[$0] != nil }) else { return records }
+        return records.filter { !localMenuKeys.contains($0.key) }
+    }
+    var shared: Self {
+        var copy = self
+        copy.records = Self.sharedRecords(records)
+        return copy
+    }
     func validate() throws {
         guard schemaVersion == 1, revision >= 0, records.count <= 5000,
               records.allSatisfy({ key, value in
@@ -59,7 +71,7 @@ struct GodSyncDocument: Codable, Equatable, Sendable {
         guard let conflict = try? JSONDecoder().decode(Conflict.self, from: data),
               conflict.error == "conflict", conflict.state.revision > revision,
               (try? conflict.state.validate()) != nil else { return nil }
-        return conflict.state
+        return conflict.state.shared
     }
 }
 struct GodSyncOperation: Codable, Equatable { var key: String; var value: SyncJSON }
@@ -103,6 +115,18 @@ struct GodSyncJournal: Codable, Equatable, Sendable {
         }
     }
 
+    @discardableResult
+    mutating func discardLocalMenuRecords() -> Bool {
+        var changed = false
+        for key in GodSyncDocument.localMenuKeys {
+            if pending[key] != nil { pending.removeValue(forKey: key); changed = true }
+            if baseline[key] != nil { baseline.removeValue(forKey: key); changed = true }
+            if remote.records[key] != nil { remote.records.removeValue(forKey: key); changed = true }
+            if enabledEdits.contains(key) { enabledEdits.remove(key); changed = true }
+        }
+        return changed
+    }
+
     private func accountSwitchPolicy(_ value: SyncJSON, key: String, switches: Bool) -> SyncJSON {
         guard key.hasPrefix("a:"), var fields = value.object else { return value }
         if !switches || !enabledEdits.contains(key) {
@@ -128,8 +152,10 @@ struct GodSyncJournal: Codable, Equatable, Sendable {
         baseline = baseline.filter { !$0.key.hasPrefix("a:local:") }
     }
 
-    mutating func capture(_ values: [String: SyncJSON], switches: Bool) {
+    mutating func capture(_ input: [String: SyncJSON], switches: Bool) {
+        discardLocalMenuRecords()
         guard initialized else { return }
+        let values = GodSyncDocument.sharedRecords(input)
         for (key, value) in values where switches || !key.hasPrefix("s:") {
             if baseline[key] != value {
                 // Polling a cached upstream reading advances checkedAt without
@@ -159,7 +185,8 @@ struct GodSyncJournal: Codable, Equatable, Sendable {
     }
 
     mutating func rebase(_ document: GodSyncDocument, switches: Bool) {
-        remote = document
+        remote = document.shared
+        discardLocalMenuRecords()
         if !switches { discardSwitchEdits() }
         for (key, value) in pending where key.hasPrefix("a:") {
             guard var local = accountSwitchPolicy(value, key: key, switches: switches).object else { continue }
@@ -193,7 +220,9 @@ struct GodSyncJournal: Codable, Equatable, Sendable {
     func patch(switches: Bool = true, targetBytes: Int = 32 * 1024) -> GodSyncPatch {
         // Large archives must not keep a user's switch or menu edit waiting.
         // Never split a record, including a history exceeding the soft target.
-        let eligible = pending.keys.filter { switches || !$0.hasPrefix("s:") }.sorted()
+        let eligible = pending.keys.filter {
+            !GodSyncDocument.localMenuKeys.contains($0) && (switches || !$0.hasPrefix("s:"))
+        }.sorted()
         let settings = eligible.filter { $0.hasPrefix("p:") || $0.hasPrefix("s:") }
         let records = eligible.filter { $0.hasPrefix("a:") || $0.hasPrefix("h:") }
         let encoder = JSONEncoder()
@@ -222,7 +251,8 @@ struct GodSyncJournal: Codable, Equatable, Sendable {
         // without the submitted values must leave the entire batch retryable.
         guard document.revision >= patch.baseRevision,
               patch.operations.allSatisfy({ document.records[$0.key] == $0.value }) else { return false }
-        remote = document
+        remote = document.shared
+        discardLocalMenuRecords()
         for operation in patch.operations {
             guard let current = pending[operation.key],
                   Self.sanitizedPendingValue(current, key: operation.key) == operation.value else { continue }

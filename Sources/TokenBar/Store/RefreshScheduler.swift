@@ -241,14 +241,24 @@ final class RefreshScheduler {
             catalogs.removeValue(forKey: source.id)
         }
         store.accountRegistry.reconcileSnapshotAccounts(catalogs)
+        let catalogEntriesBySource = catalogs.mapValues { RefreshResultLookup($0.entries, key: \.id) }
         let configs = store.accounts.filter { account in
             guard account.enabled, !historyOnly || account.provider == .snapshot else { return false }
             if let source = account.snapshotSourceID, skippedSources.contains(source) { return false }
             if scheduled, account.snapshotSourceID == nil, !pollIsDue(account, key: refreshSourceKey(account), at: startedAt) { return false }
-            return backoff.shouldRefresh(refreshSourceKey(account), at: startedAt, bypassBackoff: bypassBackoff)
+            let key = refreshSourceKey(account)
+            if backoff.shouldRefresh(key, at: startedAt, bypassBackoff: bypassBackoff) { return true }
+            // A local mirror can already have delivered a fresh, timestamped
+            // reading. Leave remote source and provider retry policies intact.
+            guard account.method == .snapshotFile, backoff.entries[key]?.waitingForLogin == true,
+                  let source = account.snapshotSourceID, sourceReadIsAuthorized(source),
+                  let previous = store.readings[account.id], previous.status == .needsAuth,
+                  let next = catalogEntriesBySource[source]?[account.sourceAccountID]?.reading,
+                  next.sourceCollectedAt != nil, next.hasVisibleQuota, next.isFresh(at: startedAt),
+                  let observed = next.trustedObservation(at: startedAt) else { return false }
+            return observed > max(previous.checkedAt, previous.sourceCollectedAt ?? .distantPast)
         }
         let configsByID = RefreshResultLookup(configs, key: \.id)
-        let catalogEntriesBySource = catalogs.mapValues { RefreshResultLookup($0.entries, key: \.id) }
         await withTaskGroup(of: (UUID, AccountReading, ProviderError?).self) { group in
             for config in configs where config.snapshotSourceID == nil {
                 lastPolled[refreshSourceKey(config)] = startedAt

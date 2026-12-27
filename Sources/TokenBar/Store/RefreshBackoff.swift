@@ -6,6 +6,7 @@ struct RefreshBackoff {
         var failures: Int
         // A configuration failure cannot recover without a different connection.
         var retryAt: Date?
+        var waitingForLogin = false
     }
     private(set) var entries: [String: Entry] = [:]
     private(set) var generation: Int = 0
@@ -39,7 +40,8 @@ struct RefreshBackoff {
             // Also bound directives supplied without the HTTP header parser.
             delay = max(delay, min(86_400, max(0, retryAfter)))
         }
-        entries[key] = Entry(failures: failures, retryAt: date.addingTimeInterval(delay))
+        entries[key] = Entry(failures: failures, retryAt: date.addingTimeInterval(delay),
+                             waitingForLogin: status == .needsAuth && (error == nil || error == .needsAuth))
         generation &+= 1
     }
 

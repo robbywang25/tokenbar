@@ -228,7 +228,7 @@ final class AppStore: ObservableObject {
         menuQuotaSelection = nil; rememberedMenuMetrics = []
         isRefreshing = false; connecting = false; isDemo = false; isStopped = false
         issues = []; lastRefresh = nil; refreshSeconds = 10; now = Date()
-        loadProfileState(cloudSources: profile.cloudSources, waitForCloud: profile.waitForInitialCloudApply)
+        loadProfileState(cloudSources: profile.cloudSources)
         beforeSourceRefresh = profile.beforeSourceRefresh
         onSavedStateChange = profile.onSavedStateChange
         isSwitchingProfile = false
@@ -236,7 +236,7 @@ final class AppStore: ObservableObject {
         publishWidgetSnapshot()
     }
 
-    private func loadProfileState(cloudSources: [CloudQuotaSource] = [], waitForCloud: Bool = false) {
+    private func loadProfileState(cloudSources: [CloudQuotaSource] = []) {
         loadLocalHistory()
         menuPresetsController.prepareForProfileLoad()
         blockedQuotaSourceIDs = Set((defaults.stringArray(forKey: "blockedQuotaSourceIDs.v1") ?? []).compactMap(UUID.init(uuidString:)))
@@ -246,7 +246,7 @@ final class AppStore: ObservableObject {
         storePersistence.load()
         installCloudSources(cloudSources)
         accountRegistry.quarantineBlockedQuotaReadings()
-        menuPresetsController.load(waitForCloud: waitForCloud)
+        menuPresetsController.load()
         insightPreferences = QuotaInsightPreferences()
         if let data = defaults.data(forKey: "quotaInsightPreferences.v1"), data.count <= 64 * 1024,
            let value = try? JSONDecoder().decode(QuotaInsightPreferences.self, from: data) { insightPreferences = value.normalized() }
@@ -404,9 +404,9 @@ final class AppStore: ObservableObject {
     static let resetHistoryFile = PersistenceFile<ResetCalendarHistory>(
         name: ResetCalendarHistory.fileName, maximumBytes: ResetCalendarHistory.maximumStoredBytes)
 
-    func publishWidgetSnapshot() {
+    func publishWidgetSnapshot(notifySync: Bool = true) {
         guard !isSwitchingProfile else { return }
-        if !isDemo { onSavedStateChange?() }
+        if notifySync, !isDemo { onSavedStateChange?() }
         guard let publish = onWidgetSnapshotChange, let snapshot = widgetSnapshot() else { return }
         publish(snapshot)
     }
@@ -455,7 +455,6 @@ final class AppStore: ObservableObject {
     func exitDemo() {
         guard isDemo, !isStopped else { return }
         isSwitchingProfile = true
-        let waitForCloud = menuPresetsController.waitingForInitialCloudApply
         let retainedCloudSources = Array(cloudQuotaSources.values)
         revision += 1
         isDemo = false
@@ -463,7 +462,7 @@ final class AppStore: ObservableObject {
         noticeCenter = nil
         // Reload the same profile without replacing its persistence quarantine,
         // authentication hooks, or the scheduler's existing retry deadlines.
-        loadProfileState(cloudSources: retainedCloudSources, waitForCloud: waitForCloud)
+        loadProfileState(cloudSources: retainedCloudSources)
         isSwitchingProfile = false
         let startup = deferredStartup
         deferredStartup = nil

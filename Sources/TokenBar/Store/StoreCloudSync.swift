@@ -47,9 +47,6 @@ final class StoreCloudSync {
         notices["expiryHours"] = .number(Double(store.insightPreferences.expiryHours))
         setting("menuBarNoticePreferences", .object(notices))
         setting("showsAgentPrefix", .bool(store.showsAgentPrefix)); setting("expiryAlertsEnabled", .bool(store.expiryAlertsEnabled))
-        setting("menuQuotaSelection", try MenuPresetsSync.encodeMenuSelection(store: store))
-        try store.menuPresetsController.requireReadable()
-        if !store.menuPresetsController.isAwaitingSeed { setting("menuPresets", try MenuPresetsSync.encode(store: store)) }
         setting("enabledAccounts", .object(Dictionary(store.accounts.map { (cloudKey($0), SyncJSON.bool($0.enabled)) }, uniquingKeysWith: { _, last in last })))
         let excluded = store.snapshotSources.flatMap { source -> [String] in
             if source.id == store.godSourceID { return source.excludedAccountIDs.map { "god:" + $0 } }
@@ -90,7 +87,7 @@ final class StoreCloudSync {
             store.resetCalendarHistory.mergeSynced(incoming, account: account, reading: current, at: store.now)
         }
         store.storePersistence.persistResetCalendarHistoryIfNeeded()
-        guard switches else { store.menuPresetsController.completeInitialCloudApply(); store.publishWidgetSnapshot(); return }
+        guard switches else { store.publishWidgetSnapshot(); return }
         if let value = records["s:showsAgentPrefix"]?["value"]?.bool { store.menuBarPresenter.setShowsAgentPrefix(value) }
         try applyNoticeRules(records)
         var updated = store.accounts
@@ -124,13 +121,6 @@ final class StoreCloudSync {
             for account in store.accounts where ids.contains(cloudKey(account)) { store.accountRegistry.remove(account) }
         }
         if let value = records["s:autoDiscoverGodAccounts"]?["value"]?.bool, let godSourceID = store.godSourceID { store.accountRegistry.setAccountDiscovery(godSourceID, enabled: value) }
-        // Install saved references before pruning selections for removed accounts.
-        if let value = records["s:menuPresets"]?["value"] { try MenuPresetsSync.apply(value, store: store) }
-        if let choices = records["s:menuQuotaSelection"]?["value"]?.array {
-            store.menuQuotaSelection = try MenuPresetsSync.decodeMenuSelection(choices, store: store)
-            store.menuBarPresenter.rememberMenuChoices()
-        }
-        store.menuPresetsController.completeInitialCloudApply()
         store.publishWidgetSnapshot()
     }
     private func applyNoticeRules(_ records: [String: SyncJSON]) throws {

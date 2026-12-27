@@ -5,6 +5,42 @@ import TokenBarWidgetShared
 
 final class SnapshotDiscoveryTests: XCTestCase {
     @MainActor
+    func testAlreadyDeliveredQuotaRecoversOnlyTheRowThatWasWaitingForLogin() async throws {
+        let f = try Fixture(); defer { f.remove() }
+        let start = Date().addingTimeInterval(-30)
+        try f.write([row("agent", at: start)])
+        let store = f.store(); defer { store.stop() }
+        try await store.accountRegistry.connectSnapshotSource(f.connection)
+        let account = try XCTUnwrap(store.accounts.first)
+        let scheduler = store.refreshScheduler
+        let key = scheduler.refreshSourceKey(account)
+        var failed = row("agent", at: start)
+        failed["status"] = "needs_auth"
+        failed["lastSuccessAt"] = NSNull()
+        failed["checkedAt"] = start.timeIntervalSince1970
+        failed["sourceCollectedAt"] = start.timeIntervalSince1970
+        failed["windows"] = []
+        try f.write([failed])
+        await scheduler.refresh()
+        XCTAssertEqual(store.readings[account.id]?.status, .needsAuth)
+        XCTAssertTrue(scheduler.backoff.entries[key]?.waitingForLogin == true)
+        try f.write([row("agent", at: start.addingTimeInterval(-1))])
+        await scheduler.refresh(bypassBackoff: false)
+        XCTAssertEqual(store.readings[account.id]?.status, .needsAuth)
+        var recovered = row("agent", at: Date().addingTimeInterval(-2))
+        recovered["sourceCollectedAt"] = Date().addingTimeInterval(-2).timeIntervalSince1970
+        try f.write([recovered])
+        scheduler.backoff.record(key, status: .needsAuth, error: .rateLimited(retryAfter: 900), at: Date())
+        await scheduler.refresh(bypassBackoff: false)
+        XCTAssertEqual(store.readings[account.id]?.status, .needsAuth)
+        scheduler.backoff.record(key, status: .needsAuth, at: Date())
+        await scheduler.refresh(bypassBackoff: false)
+        XCTAssertEqual(store.readings[account.id]?.status, .connected)
+        XCTAssertEqual(store.readings[account.id]?.windows.first?.remainingPercent, 70)
+        XCTAssertNil(scheduler.backoff.entries[key])
+    }
+
+    @MainActor
     func testSubscribedServiceLabelChangesWithoutReplacingAccountOrMenuChoices() async throws {
         let f = try Fixture(); defer { f.remove() }
         try f.write([row("gemini-web", service: "Gemini")])

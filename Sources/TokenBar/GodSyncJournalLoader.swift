@@ -5,6 +5,7 @@ struct GodSyncJournalLoad: Sendable {
     var journal = GodSyncJournal()
     var existed = false
     var failed = false
+    var removedLocalMenuRecords = false
 }
 
 enum GodSyncJournalLoader {
@@ -18,9 +19,10 @@ enum GodSyncJournalLoader {
                   (properties.fileSize ?? Int.max) <= maximumBytes else { throw GodError.storage }
             let bytes = try Data(contentsOf: file)
             guard bytes.count <= maximumBytes else { throw GodError.storage }
-            let journal = try JSONDecoder().decode(GodSyncJournal.self, from: bytes)
+            var journal = try JSONDecoder().decode(GodSyncJournal.self, from: bytes)
+            let removed = journal.discardLocalMenuRecords()
             try journal.remote.validate()
-            return GodSyncJournalLoad(journal: journal, existed: true)
+            return GodSyncJournalLoad(journal: journal, existed: true, removedLocalMenuRecords: removed)
         } catch {
             return GodSyncJournalLoad(failed: true)
         }

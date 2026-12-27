@@ -39,12 +39,8 @@ final class MenuPresetsController {
     unowned let store: AppStore
     private var readFailed = false
     private(set) var isAwaitingSeed = false
-    private(set) var waitingForInitialCloudApply = false
+    private var awaitingLocalLayout = false
     init(store: AppStore) { self.store = store }
-
-    func requireReadable() throws {
-        guard !readFailed else { throw PersistenceError.unreadable }
-    }
 
     var state: MenuPresetState { MenuPresetState(presets: store.menuPresets, activeID: store.activeMenuPresetID) }
     var active: MenuPreset? { store.menuPresets.first { $0.id == store.activeMenuPresetID } }
@@ -52,24 +48,63 @@ final class MenuPresetsController {
         // A nil selection follows the first eligible metric. Losing that
         // metric to a disabled account is not a user edit to the preset.
         guard store.menuQuotaSelection != nil, let active else { return false }
-        return store.menuBarPresenter.effectiveMenuSelection != MenuPresetsSync.resolvedSelection(active.selection, store: store)
+        return store.menuBarPresenter.effectiveMenuSelection != MenuPresetReferences.resolvedSelection(active.selection, store: store)
     }
 
     func prepareForProfileLoad() {
         isAwaitingSeed = false
+        awaitingLocalLayout = false
         store.menuPresets = []; store.activeMenuPresetID = nil
     }
 
-    func load(waitForCloud: Bool = false) {
+    // This value exists only during first sign-in on the same Mac. It is not
+    // Codable and never enters the account journal or a migration patch.
+    struct LocalLayout {
+        var saved: MenuPresetState?
+        var selection: [String]?
+    }
+
+    func localLayout() -> LocalLayout? {
+        guard !readFailed, !store.isDemo, !isAwaitingSeed || store.menuQuotaSelection != nil else { return nil }
+        let choices = store.menuQuotaSelection.map { MenuPresetReferences.retainedSelection($0.sorted(), store: store) }
+        return LocalLayout(saved: isAwaitingSeed ? nil : state, selection: choices)
+    }
+
+    func reserveLocalSeed() {
+        awaitingLocalLayout = isAwaitingSeed && store.menuQuotaSelection == nil && !readFailed
+    }
+
+    func finishLocalSeed(_ layout: LocalLayout, mapping: [String: String]) {
+        guard awaitingLocalLayout else { return }
+        awaitingLocalLayout = false
+        guard isAwaitingSeed, !readFailed, !store.isDemo else { return }
+        guard store.menuQuotaSelection == nil else { seedIfNeeded(); return }
+        if var saved = layout.saved {
+            for i in saved.presets.indices {
+                saved.presets[i].selection = MenuPresetReferences.remapped(saved.presets[i].selection, using: mapping, store: store)
+            }
+            let previous = state
+            install(saved)
+            guard persist() else { install(previous); return }
+            isAwaitingSeed = false
+        }
+        if let selection = layout.selection {
+            let local = MenuPresetReferences.remapped(selection, using: mapping, store: store)
+            store.menuQuotaSelection = MenuPresetReferences.resolvedSelection(local, store: store)
+        }
+        store.menuBarPresenter.rememberMenuChoices()
+        store.publishWidgetSnapshot(notifySync: false)
+    }
+
+    func load() {
         readFailed = false
         isAwaitingSeed = false
-        waitingForInitialCloudApply = waitForCloud
         store.menuPresets = []; store.activeMenuPresetID = nil
         switch store.persistence.load(MenuPresetState.file) {
         case .loaded(let saved):
             var retained = saved
             for index in retained.presets.indices {
-                retained.presets[index].selection = MenuPresetsSync.retainedSelection(retained.presets[index].selection, store: store)
+                retained.presets[index].selection = MenuPresetReferences.retainedSelection(retained.presets[index].selection, store: store)
             }
             install(retained)
             store.clearIssue(.menuPresetsUnreadable)
@@ -84,22 +119,16 @@ final class MenuPresetsController {
         }
     }
 
-    func completeInitialCloudApply() {
-        waitingForInitialCloudApply = false
-        seedIfNeeded()
-    }
-
     func seedIfNeeded() {
-        guard isAwaitingSeed, !waitingForInitialCloudApply, !store.isDemo, !readFailed else { return }
+        guard isAwaitingSeed, !awaitingLocalLayout, !store.isDemo, !readFailed else { return }
         let selection = store.menuBarPresenter.effectiveMenuSelection
         guard !selection.isEmpty else { return }
-        let retained = MenuPresetsSync.retainedSelection(selection.sorted(), store: store)
+        let retained = MenuPresetReferences.retainedSelection(selection.sorted(), store: store)
         let work = MenuPreset(name: "工作", selection: retained)
         let previous = state
         install(MenuPresetState(presets: [work, MenuPreset(name: "生活", selection: retained)], activeID: work.id))
         guard persist() else { install(previous); return }
         isAwaitingSeed = false
-        store.onSavedStateChange?()
     }
 
     private func install(_ state: MenuPresetState) {
@@ -142,12 +171,11 @@ final class MenuPresetsController {
         guard persist() else { install(previous); return }
         store.clearIssue(.menuPresetsWriteFailed)
         isAwaitingSeed = false
-        if !store.isDemo { store.onSavedStateChange?() }
     }
 
     func create(name: String) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preset = MenuPreset(name: name, selection: MenuPresetsSync.retainedSelection(store.menuBarPresenter.effectiveMenuSelection.sorted(), store: store))
+        let preset = MenuPreset(name: name, selection: MenuPresetReferences.retainedSelection(store.menuBarPresenter.effectiveMenuSelection.sorted(), store: store))
         update(MenuPresetState(presets: store.menuPresets + [preset], activeID: preset.id))
     }
 
@@ -170,26 +198,17 @@ final class MenuPresetsController {
         let previous = state
         store.activeMenuPresetID = id
         guard persist() else { install(previous); return }
-        store.menuQuotaSelection = MenuPresetsSync.resolvedSelection(preset.selection, store: store)
+        store.menuQuotaSelection = MenuPresetReferences.resolvedSelection(preset.selection, store: store)
         // Preserve unavailable selections; catalog availability only controls rendering.
         store.menuBarPresenter.rememberMenuChoices()
-        store.publishWidgetSnapshot()
+        store.publishWidgetSnapshot(notifySync: false)
     }
 
     func saveActive() {
         guard store.menuQuotaSelection != nil else { return }
         var next = state
         guard let index = next.presets.firstIndex(where: { $0.id == next.activeID }) else { return }
-        next.presets[index].selection = MenuPresetsSync.retainedSelection(store.menuBarPresenter.effectiveMenuSelection.sorted(), store: store)
+        next.presets[index].selection = MenuPresetReferences.retainedSelection(store.menuBarPresenter.effectiveMenuSelection.sorted(), store: store)
         update(next)
-    }
-
-    func replaceFromSync(_ next: MenuPresetState) throws {
-        try next.validate()
-        guard !readFailed else { throw PersistenceError.unreadable }
-        if !store.isDemo { try store.persistence.save(next, to: MenuPresetState.file) }
-        install(next)
-        isAwaitingSeed = false
-        store.clearIssue(.menuPresetsWriteFailed)
     }
 }

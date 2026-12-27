@@ -93,6 +93,10 @@ final class GodWorkspace: ObservableObject {
         let directory = base.appendingPathComponent("GodProfiles").appendingPathComponent(identity)
         let existed = ["snapshot-sources.json", "cloud-sources.json", "accounts.json"].contains { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }
         let defaults = UserDefaults(suiteName: "wang.robby.tokenbar.god." + GodAuthentication.digest(directory.path))!
+        let localLayout = !existed && profile == nil && user.quotaAccess &&
+            defaults.object(forKey: AppStore.menuSelectionKey) == nil &&
+            !FileManager.default.fileExists(atPath: directory.appendingPathComponent("menu-presets.json").path)
+            ? store.menuPresetsController.localLayout() : nil
         if !user.quotaAccess {
             var blocked = Set(defaults.stringArray(forKey: "blockedQuotaSourceIDs.v1") ?? [])
             blocked.insert(Self.godID.uuidString)
@@ -113,12 +117,14 @@ final class GodWorkspace: ObservableObject {
         syncFailures = 0; syncRetryAt = nil
         profile = directory; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
         isSyncing = false; applying = false; lastSynced = nil; syncMessage = nil; quotaMessage = nil
-        if journal.initialized, !journalReadFailed,
-           !FileManager.default.fileExists(atPath: directory.appendingPathComponent("accounts.json").path) {
+        // Never replay pre-upgrade menu edits, even when the first GET fails.
+        let missingAccounts = journal.initialized && !FileManager.default.fileExists(atPath: directory.appendingPathComponent("accounts.json").path)
+        if !journalReadFailed, missingAccounts || loaded.removedLocalMenuRecords {
             // Catalog discovery may recreate accounts.json before the first sync.
             // Persist this distinction first so even an offline restart cannot
             // turn missing local bindings into deletions of other devices' copies.
-            journal.forgetMissingLocalBindings()
+            if missingAccounts { journal.forgetMissingLocalBindings() }
+            if loaded.removedLocalMenuRecords { persistedJournal = nil }
             do { try persistJournal() }
             catch {
                 // Do not let callbacks from a still-local store write into this profile.
@@ -131,18 +137,20 @@ final class GodWorkspace: ObservableObject {
         syncSwitches = defaults.object(forKey: "syncSwitches.v1") == nil || defaults.bool(forKey: "syncSwitches.v1")
         await store.switchProfile(to: StoreProfile(directory: directory, defaults: defaults,
             cloudSources: CloudQuotaSource.profileSources(directory: directory),
-            waitForInitialCloudApply: true,
             beforeSourceRefresh: { [weak self] sourceID in
                 guard sourceID == Self.godID else { return nil }
                 return await self?.refreshQuotas(run: run)
             }, onSavedStateChange: { [weak self] in self?.captureLocalEdits() }))
         guard epoch == run else { return }
         if !user.quotaAccess { quarantineQuotas() }
+        if localLayout != nil { store.menuPresetsController.reserveLocalSeed() }
         await store.refreshScheduler.refresh()
         guard epoch == run else { return }
         // Only the authenticated quota owner may migrate this Mac's pre-login
         // records. Other God subjects always start from their own cloud profile.
-        let seeds = !existed && user.quotaAccess ? remapMigration(migration, bindings: bindings) : [:]
+        let mapping = migrationMapping(bindings)
+        if let localLayout { store.menuPresetsController.finishLocalSeed(localLayout, mapping: mapping) }
+        let seeds = !existed && user.quotaAccess ? remapMigration(migration, mapping: mapping) : [:]
         preparing = false
         await synchronize(seeds: seeds)
         if startTimers, run == epoch {
@@ -193,7 +201,7 @@ final class GodWorkspace: ObservableObject {
         var registered: Bool
     }
 
-    private func remapMigration(_ records: [String: SyncJSON], bindings: [MigrationBinding]) -> [String: SyncJSON] {
+    private func migrationMapping(_ bindings: [MigrationBinding]) -> [String: String] {
         var mapping: [String: String] = [:]
         for account in bindings {
             let key = "god:" + account.sourceAccountID
@@ -204,6 +212,10 @@ final class GodWorkspace: ObservableObject {
             guard sameEmail || sameEpoch || registeredSource else { continue }
             mapping[account.key] = key
         }
+        return mapping
+    }
+
+    private func remapMigration(_ records: [String: SyncJSON], mapping: [String: String]) -> [String: SyncJSON] {
         func remap(_ value: SyncJSON) -> SyncJSON {
             switch value {
             case .string(let text): return .string(mapping[text] ?? text)
@@ -352,14 +364,14 @@ final class GodWorkspace: ObservableObject {
                     guard epoch == run, !store.isDemo else { return }
                     serverRetryAt = response.retryAt
                     guard response.status == 200 else { throw GodError.unavailable }
-                    remote = try JSONDecoder().decode(GodSyncDocument.self, from: response.data)
+                    remote = try JSONDecoder().decode(GodSyncDocument.self, from: response.data).shared
                     try remote.validate()
                 }
                 journal.rebase(remote, switches: syncSwitches)
                 journal.reconcileConfirmedRecords(switches: syncSwitches)
                 if !journal.initialized {
                     if remote.revision == 0 {
-                        journal.pending = seeds.filter { syncSwitches || !$0.key.hasPrefix("s:") }
+                        journal.pending = GodSyncDocument.sharedRecords(seeds).filter { syncSwitches || !$0.key.hasPrefix("s:") }
                         try applyRemote(journal.pending, run: run)
                         for (key, value) in try localRecords() where journal.pending[key] == nil { journal.pending[key] = value }
                     } else {
@@ -391,7 +403,7 @@ final class GodWorkspace: ObservableObject {
                     throw GodError.syncRejected
                 }
                 guard result.status == 200 else { throw GodError.unavailable }
-                let accepted = try JSONDecoder().decode(GodSyncDocument.self, from: result.data); try accepted.validate()
+                let accepted = try JSONDecoder().decode(GodSyncDocument.self, from: result.data).shared; try accepted.validate()
                 guard journal.acknowledge(patch, document: accepted) else { throw GodError.invalidResponse }
                 try applyRemote(accepted.records.filter { journal.pending[$0.key] == nil }, run: run)
                 journal.baseline = try localRecords(); try persistJournal()
@@ -414,7 +426,6 @@ final class GodWorkspace: ObservableObject {
         guard profile != nil, epoch == run else { return }
         applying = true
         defer { if epoch == run { applying = false } }
-        let awaitingPresetSeed = store.menuPresetsController.isAwaitingSeed
         var cache: [SyncJSON] = []
         let activeKeys = Set(canonicalAccounts.keys).union(store.accounts.filter { $0.snapshotSourceID != Self.sharedID }.map { "a:" + store.storeCloudSync.cloudKey($0) })
         for (key, value) in records where key.hasPrefix("a:") {
@@ -430,11 +441,6 @@ final class GodWorkspace: ObservableObject {
         let data = try JSONEncoder().encode(snapshot)
         try store.feedCloudSnapshot(data, sourceID: Self.sharedID)
         try store.storeCloudSync.applyCloudRecords(records, switches: syncSwitches)
-        if syncSwitches, awaitingPresetSeed, !store.menuPresetsController.isAwaitingSeed,
-           records["s:menuPresets"] == nil {
-            // Capture migration seeds before the sync baseline absorbs them.
-            journal.pending["s:menuPresets"] = try store.storeCloudSync.exportCloudRecords()["s:menuPresets"]
-        }
     }
 
     private func syncSucceeded() {

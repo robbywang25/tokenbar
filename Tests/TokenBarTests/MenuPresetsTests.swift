@@ -39,7 +39,7 @@ final class MenuPresetsTests: XCTestCase {
         let selected = MenuQuotaMetric.selectionID(accountID: account.id, windowID: "week")
         XCTAssertNil(store.menuQuotaSelection, "Migration keeps the existing automatic default semantics")
         XCTAssertEqual(store.menuPresets.map(\.name), ["工作", "生活"])
-        XCTAssertEqual(store.menuPresets.map { MenuPresetsSync.resolvedSelection($0.selection, store: store) }, [[selected], [selected]])
+        XCTAssertEqual(store.menuPresets.map { MenuPresetReferences.resolvedSelection($0.selection, store: store) }, [[selected], [selected]])
         XCTAssertEqual(store.activeMenuPresetID, store.menuPresets[0].id)
         XCTAssertFalse(store.menuPresetsController.isModified)
         let restored = fixture.store(); defer { restored.stop() }
@@ -82,13 +82,13 @@ final class MenuPresetsTests: XCTestCase {
         XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection, [], "Switching discarded pending edits")
         store.menuBarPresenter.setMenuMetric(metric, enabled: true)
         store.menuPresetsController.saveActive()
-        XCTAssertEqual(MenuPresetsSync.resolvedSelection(try XCTUnwrap(store.menuPresetsController.active).selection, store: store), [metric.id])
+        XCTAssertEqual(MenuPresetReferences.resolvedSelection(try XCTUnwrap(store.menuPresetsController.active).selection, store: store), [metric.id])
         XCTAssertFalse(store.menuPresetsController.isModified)
         store.menuPresetsController.rename(id: work.id, name: "  专注  ")
         XCTAssertEqual(store.menuPresetsController.active?.name, "专注")
         store.menuPresetsController.create(name: "自选")
         let created = try XCTUnwrap(store.menuPresetsController.active)
-        XCTAssertEqual(MenuPresetsSync.resolvedSelection(created.selection, store: store), [metric.id])
+        XCTAssertEqual(MenuPresetReferences.resolvedSelection(created.selection, store: store), [metric.id])
         store.menuPresetsController.delete(id: created.id)
         XCTAssertNil(store.activeMenuPresetID)
         XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection, [metric.id])
@@ -115,7 +115,7 @@ final class MenuPresetsTests: XCTestCase {
         store.menuPresetsController.select(id: preset.id)
         XCTAssertEqual(store.menuBarPresenter.effectiveMenuSelection, [retired, unknown])
         XCTAssertEqual(store.menuBarPresenter.selectedMenuMetrics, [])
-        XCTAssertEqual(MenuPresetsSync.resolvedSelection(store.menuPresetsController.active!.selection, store: store), [retired, unknown])
+        XCTAssertEqual(MenuPresetReferences.resolvedSelection(store.menuPresetsController.active!.selection, store: store), [retired, unknown])
         XCTAssertFalse(store.menuPresetsController.isModified)
     }
 
@@ -170,7 +170,7 @@ final class MenuPresetsTests: XCTestCase {
         store.menuPresetsController.create(name: "不可覆盖")
         XCTAssertEqual(try Data(contentsOf: url), original)
         XCTAssertEqual(store.menuPresets, [])
-        XCTAssertThrowsError(try store.storeCloudSync.exportCloudRecords(), "A failed read must not export an empty replacement")
+        XCTAssertNil(try store.storeCloudSync.exportCloudRecords()["s:menuPresets"], "A local file error must not block other sync records")
     }
 
     @MainActor
@@ -280,14 +280,14 @@ final class MenuPresetsTests: XCTestCase {
             XCTAssertEqual(store.menuPresets.count, create ? 2 : 1)
             XCTAssertFalse(store.issues.contains { $0.key == .menuPresetsWriteFailed })
             XCTAssertFalse(store.menuPresetsController.isModified)
-            XCTAssertEqual(notifications, 1)
+            XCTAssertEqual(notifications, 0, "Local preset edits do not schedule a sync")
             let restored = fixture.store(); defer { restored.stop() }
             XCTAssertEqual(restored.menuPresetsController.state, store.menuPresetsController.state)
         }
     }
 
     @MainActor
-    func testSwitchMarksBothCloudRecordsDirtyAfterPersistingSelection() throws {
+    func testSwitchPersistsLocallyWithoutSendingEitherRecord() throws {
         let fixture = try PresetFixture(); defer { fixture.remove() }
         let store = fixture.store(); defer { store.stop() }
         store.menuQuotaSelection = ["synthetic-work"]
@@ -299,20 +299,18 @@ final class MenuPresetsTests: XCTestCase {
         let baseline = try store.storeCloudSync.exportCloudRecords()
         var journal = GodSyncJournal(baseline: baseline, initialized: true)
         var callbacks = 0
-        store.onSavedStateChange = {
-            callbacks += 1
-            XCTAssertEqual(store.defaults.stringArray(forKey: AppStore.menuSelectionKey), ["synthetic-work"])
-            if case .loaded(let saved) = fixture.persistence.load(MenuPresetState.file) {
-                XCTAssertEqual(saved.activeID, work)
-            } else { XCTFail("The active preset must be saved before notifying sync") }
-            journal.capture(try! store.storeCloudSync.exportCloudRecords(), switches: true)
-        }
+        store.onSavedStateChange = { callbacks += 1 }
         store.menuPresetsController.select(id: work)
-        XCTAssertEqual(callbacks, 1)
-        XCTAssertEqual(Set(journal.patch().operations.map(\.key)), ["s:menuPresets", "s:menuQuotaSelection"])
+        XCTAssertEqual(store.defaults.stringArray(forKey: AppStore.menuSelectionKey), ["synthetic-work"])
+        if case .loaded(let saved) = fixture.persistence.load(MenuPresetState.file) {
+            XCTAssertEqual(saved.activeID, work)
+        } else { XCTFail("The active preset must be saved locally") }
+        journal.capture(try store.storeCloudSync.exportCloudRecords(), switches: true)
+        XCTAssertEqual(callbacks, 0)
+        XCTAssertTrue(journal.patch().operations.isEmpty)
         store.loadDemo()
         store.menuPresetsController.select(id: life)
-        XCTAssertEqual(callbacks, 1, "Demo never schedules a real profile push")
+        XCTAssertEqual(callbacks, 0, "Demo never schedules a real profile push")
     }
 
     @MainActor
@@ -343,67 +341,54 @@ final class MenuPresetsTests: XCTestCase {
     }
 
     @MainActor
-    func testGodProfileWaitsForLegacyCloudSelectionBeforeSeeding() async throws {
+    func testLocalPreferencesSeedWithoutWaitingForCloudAndIgnoreLegacyChoices() async throws {
         let fixture = try PresetFixture(); defer { fixture.remove() }
-        fixture.defaults.set(["synthetic-before-cloud"], forKey: AppStore.menuSelectionKey)
+        fixture.defaults.set(["synthetic-local"], forKey: AppStore.menuSelectionKey)
         let store = fixture.store(); defer { store.stop() }
         try fixture.persistence.remove(MenuPresetState.file)
-        await store.switchProfile(to: StoreProfile(directory: fixture.directory, defaults: fixture.defaults,
-                                                   waitForInitialCloudApply: true))
-        XCTAssertTrue(store.menuPresets.isEmpty)
-        store.menuBarPresenter.rememberMenuChoices()
-        XCTAssertTrue(store.menuPresets.isEmpty)
-        XCTAssertNil(try store.storeCloudSync.exportCloudRecords()["s:menuPresets"])
+        await store.switchProfile(to: StoreProfile(directory: fixture.directory, defaults: fixture.defaults))
+        let saved = store.menuPresetsController.state
+        XCTAssertEqual(saved.presets.map(\.selection), [["synthetic-local"], ["synthetic-local"]])
         try store.storeCloudSync.applyCloudRecords(["s:menuQuotaSelection": .object(["value": .array([
             .object(["rawID": .string("synthetic-cloud-selection")])
         ])])], switches: true)
-        XCTAssertEqual(store.menuPresets.map(\.selection), [["synthetic-cloud-selection"], ["synthetic-cloud-selection"]])
+        XCTAssertEqual(store.menuPresetsController.state, saved)
+        XCTAssertEqual(store.menuQuotaSelection, ["synthetic-local"])
         XCTAssertFalse(store.menuPresetsController.isModified)
-        XCTAssertFalse(store.menuPresetsController.waitingForInitialCloudApply)
     }
 
     @MainActor
-    func testGodRemotePresetsWinAndIntentionalEmptyListNeverReseeds() async throws {
+    func testRemotePresetsCannotOverrideIntentionalEmptyList() throws {
         let fixture = try PresetFixture(); defer { fixture.remove() }
         let store = fixture.store(); defer { store.stop() }
-        await store.switchProfile(to: StoreProfile(directory: fixture.directory, defaults: fixture.defaults,
-                                                   waitForInitialCloudApply: true))
         store.menuQuotaSelection = ["synthetic-local"]
         store.menuBarPresenter.rememberMenuChoices()
-        let id = UUID()
-        let remote = SyncJSON.object(["presets": .array([.object([
-            "id": .string(id.uuidString), "name": .string("远端组合"), "selection": .array([.string("synthetic-remote")])
-        ])]), "activeID": .string(id.uuidString)])
+        for preset in store.menuPresets { store.menuPresetsController.delete(id: preset.id) }
+        let remote = try SyncJSON.encode(MenuPresetState(presets: [MenuPreset(name: "其他设备", selection: [])], activeID: nil))
         try store.storeCloudSync.applyCloudRecords([
             "s:menuPresets": .object(["value": remote]),
             "s:menuQuotaSelection": .object(["value": .array([.object(["rawID": .string("synthetic-remote")])])])
         ], switches: true)
-        XCTAssertEqual(store.menuPresets.map(\.name), ["远端组合"])
-        XCTAssertEqual(store.activeMenuPresetID, id)
-        XCTAssertFalse(store.menuPresetsController.isModified)
-        try store.storeCloudSync.applyCloudRecords(["s:menuPresets": .object(["value": .object(["presets": .array([])])])], switches: true)
         store.menuBarPresenter.rememberMenuChoices()
-        XCTAssertTrue(store.menuPresets.isEmpty)
         store.menuPresetsController.load()
         XCTAssertTrue(store.menuPresets.isEmpty)
+        XCTAssertNil(store.activeMenuPresetID)
         XCTAssertFalse(store.menuPresetsController.isAwaitingSeed)
+        XCTAssertEqual(store.menuQuotaSelection, ["synthetic-local"])
     }
 
     @MainActor
-    func testFailedFirstCloudApplyDoesNotUnlockSeedingAndSwitchSyncOffUsesLocalSelection() async throws {
+    func testInvalidRemoteMenuDataCannotBlockLocalSeedOrOtherPreferences() throws {
         let fixture = try PresetFixture(); defer { fixture.remove() }
         let store = fixture.store(); defer { store.stop() }
-        await store.switchProfile(to: StoreProfile(directory: fixture.directory, defaults: fixture.defaults,
-                                                   waitForInitialCloudApply: true))
         store.menuQuotaSelection = ["synthetic-local"]
-        XCTAssertThrowsError(try store.storeCloudSync.applyCloudRecords(["s:menuPresets": .object(["value": .object([
-            "presets": .array([]), "activeID": .string(UUID().uuidString)
-        ])])], switches: true))
+        try store.storeCloudSync.applyCloudRecords([
+            "s:menuPresets": .object(["value": .string("malformed")]),
+            "s:showsAgentPrefix": .object(["value": .bool(false)])
+        ], switches: true)
         store.menuBarPresenter.rememberMenuChoices()
-        XCTAssertTrue(store.menuPresets.isEmpty)
-        XCTAssertTrue(store.menuPresetsController.waitingForInitialCloudApply)
-        try store.storeCloudSync.applyCloudRecords([:], switches: false)
         XCTAssertEqual(store.menuPresetsController.active?.selection, ["synthetic-local"])
+        XCTAssertFalse(store.showsAgentPrefix)
         XCTAssertFalse(store.menuPresetsController.isModified)
     }
 
@@ -426,7 +411,7 @@ final class MenuPresetsTests: XCTestCase {
     }
 
     @MainActor
-    func testUntrimmedNamesInDecodedLocalAndRemoteStateAreRejectedWithoutOverwriting() throws {
+    func testUntrimmedLocalNamesAreRejectedAndLegacyCloudDataIsIgnored() throws {
         for name in ["\n工作", "生活\t", "工作" + String(repeating: " ", count: 10_000)] {
             let fixture = try PresetFixture(); defer { fixture.remove() }
             let id = UUID()
@@ -444,7 +429,7 @@ final class MenuPresetsTests: XCTestCase {
             recovered.menuPresetsController.create(name: "保留")
             let original = recovered.menuPresets
             let saved = try Data(contentsOf: file)
-            XCTAssertThrowsError(try recovered.storeCloudSync.applyCloudRecords(["s:menuPresets": .object(["value": value])], switches: true))
+            try recovered.storeCloudSync.applyCloudRecords(["s:menuPresets": .object(["value": value])], switches: true)
             XCTAssertEqual(recovered.menuPresets, original)
             XCTAssertEqual(try Data(contentsOf: file), saved)
         }

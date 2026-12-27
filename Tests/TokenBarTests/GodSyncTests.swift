@@ -4,7 +4,7 @@ import XCTest
 
 final class GodSyncTests: XCTestCase {
     func testBoundedSyncBatchesKeepLayoutTogetherAndNeverLoseAnOversizedRecord() throws {
-        let settings = ["s:menuPresets", "s:menuQuotaSelection", "p:calendarTimeZone"]
+        let settings = ["s:enabledAccounts", "s:menuBarNoticePreferences", "p:calendarTimeZone"]
         var changes = Dictionary(uniqueKeysWithValues: settings.map { ($0, SyncJSON.object(["value": .string($0)])) })
         for index in 0...5 {
             changes["h:local:\(index)"] = .object(["payload": .string(String(repeating: "x", count: index == 3 ? 5_000 : 700))])
@@ -1046,7 +1046,7 @@ final class GodSyncTests: XCTestCase {
     }
 
     @MainActor
-    func testOlderCloudSeedsMatchingPresetsAndUploadsThemBeforeBaselineAdvances() async throws {
+    func testSharedAccountKeepsIndependentWorkAndLifeMenusOnTwoMacs() async throws {
         let backend = SyncBackend()
         backend.documents[SyncFixture.ownerID] = GodSyncDocument(revision: 7, records: [
             "s:menuQuotaSelection": .object(["kind": .string("switch"), "name": .string("menuQuotaSelection"),
@@ -1061,17 +1061,38 @@ final class GodSyncTests: XCTestCase {
         XCTAssertEqual(cloud.store.menuPresets.map(\.name), ["工作", "生活"])
         XCTAssertEqual(cloud.store.menuPresetsController.active?.name, "工作")
         XCTAssertFalse(cloud.store.menuPresetsController.isModified)
-        let uploaded = try XCTUnwrap(backend.documents[SyncFixture.ownerID]?.records["s:menuPresets"])
-        XCTAssertEqual(uploaded, try cloud.store.storeCloudSync.exportCloudRecords()["s:menuPresets"])
-        XCTAssertEqual(uploaded["value"]?["presets"]?.array?.count, 2)
-        for preset in uploaded["value"]?["presets"]?.array ?? [] {
-            XCTAssertEqual(preset["selection"]?.array?.count, 1)
-        }
+        let originalCloud = backend.documents[SyncFixture.ownerID]?.records["s:menuQuotaSelection"]
+        XCTAssertNil(backend.documents[SyncFixture.ownerID]?.records["s:menuPresets"])
+        XCTAssertNil(try cloud.store.storeCloudSync.exportCloudRecords()["s:menuQuotaSelection"])
         let replicaFixture = try SyncFixture(); defer { replicaFixture.remove() }
         let replica = replicaFixture.workspace(); defer { replica.stop() }
         await replica.authentication.restore()
-        XCTAssertEqual(replica.store.activeMenuPresetID, cloud.store.activeMenuPresetID)
-        XCTAssertFalse(replica.store.menuPresetsController.isModified)
+        let second = replica.store.menuPresetsController.state
+        XCTAssertNotEqual(second.activeID, cloud.store.activeMenuPresetID)
+        let life = try XCTUnwrap(cloud.store.menuPresets.first { $0.name == "生活" })
+        cloud.store.menuPresetsController.select(id: life.id)
+        cloud.store.menuQuotaSelection = []
+        cloud.store.menuBarPresenter.rememberMenuChoices()
+        cloud.store.menuPresetsController.saveActive()
+        cloud.store.menuPresetsController.rename(id: life.id, name: "仅此设备")
+        cloud.store.menuBarPresenter.setShowsAgentPrefix(false)
+        await cloud.synchronize()
+        await replica.synchronize()
+        XCTAssertFalse(replica.store.showsAgentPrefix)
+        XCTAssertEqual(replica.store.menuPresetsController.state, second)
+        XCTAssertEqual(replica.store.menuPresetsController.active?.name, "工作")
+        replica.store.menuPresetsController.select(id: try XCTUnwrap(second.presets.last?.id))
+        replica.setSyncSwitches(false)
+        replica.setSyncSwitches(true)
+        await replica.synchronize()
+        await cloud.synchronize()
+        XCTAssertEqual(cloud.store.menuPresetsController.active?.name, "仅此设备")
+        XCTAssertEqual(cloud.store.activeMenuPresetID, life.id)
+        XCTAssertEqual(cloud.store.menuQuotaSelection, [])
+        XCTAssertNil(backend.documents[SyncFixture.ownerID]?.records["s:menuPresets"])
+        XCTAssertEqual(backend.documents[SyncFixture.ownerID]?.records["s:menuQuotaSelection"], originalCloud)
+        XCTAssertEqual(cloud.pendingRecordCount, 0)
+        XCTAssertEqual(replica.pendingRecordCount, 0)
     }
 
     private func preference(_ name: String, _ value: SyncJSON) -> SyncJSON { .object(["kind": .string("preference"), "name": .string(name), "value": value]) }

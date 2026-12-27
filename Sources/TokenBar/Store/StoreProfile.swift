@@ -6,7 +6,6 @@ struct StoreProfile {
     let directory: URL
     let defaults: UserDefaults
     var cloudSources: [CloudQuotaSource] = []
-    var waitForInitialCloudApply = false
     var beforeSourceRefresh: ((UUID) async -> ProviderError?)? = nil
     var onSavedStateChange: (() -> Void)? = nil
 }

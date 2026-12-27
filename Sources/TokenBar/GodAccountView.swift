@@ -50,7 +50,7 @@ struct GodAccountView: View {
                 }
             }
             if authentication.user != nil {
-                Toggle("同步账号开关、菜单栏与提醒", isOn: Binding(get: { cloud.syncSwitches }, set: {
+                Toggle("同步账号开关、名称前缀与提醒", isOn: Binding(get: { cloud.syncSwitches }, set: {
                     guard cloud.store.profileGeneration == generation, !cloud.store.isStopped else { return }
                     cloud.setSyncSwitches($0)
                 }))
@@ -62,8 +62,10 @@ struct GodAccountView: View {
                 } else {
                     syncControls(at: Date(), generation: generation)
                 }
+                Text("菜单栏组合和当前选择仅保存在这台 Mac。")
+                    .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if !cloud.syncSwitches {
-                    Text("账号资料和历史仍会同步，开关布局保留在此设备。")
+                    Text("账号资料和历史仍会同步。")
                         .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if authentication.needsAuthenticationMigration && !authentication.isSigningIn {
