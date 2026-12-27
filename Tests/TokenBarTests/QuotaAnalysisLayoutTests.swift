@@ -91,6 +91,14 @@ final class QuotaAnalysisLayoutTests: XCTestCase {
             builds = [:]
             store.readings.removeValue(forKey: store.accounts[0].id)
             host.layoutSubtreeIfNeeded()
+            // macOS 15 can deliver the ObservedObject invalidation on the
+            // next run-loop turn. Keep the same host and wait for that
+            // render, without replacing the root view or changing the store.
+            let deadline = Date().addingTimeInterval(5)
+            while builds[.rows] == nil && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                host.layoutSubtreeIfNeeded()
+            }
             XCTAssertEqual(builds[.rows], 1, "A new body must rebuild from the current store rather than reuse stale rows.")
         }
     }
