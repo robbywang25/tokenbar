@@ -4,6 +4,45 @@ import XCTest
 @testable import TokenBar
 
 final class QuotaAnalysisLayoutTests: XCTestCase {
+    @MainActor
+    func testAnalysisPlotRendersEndpointsAndComparisonWithoutBridgingTheGap() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let end = start.addingTimeInterval(100)
+        func point(_ seconds: TimeInterval, _ balance: Double, _ connected: Bool) -> QuotaBalancePoint {
+            QuotaBalancePoint(at: start.addingTimeInterval(seconds), remaining: balance, connect: connected)
+        }
+        let data = [point(0, 100, false), point(30, 75, true), point(70, 25, false), point(100, 0, true)]
+        for width in [159, 409] {
+            let plot = QuotaAnalysisPlot(primary: data,
+                secondary: [point(0, 40, false), point(100, 40, true)],
+                resetDates: [start.addingTimeInterval(50)], from: start, to: end,
+                primaryColor: .red, secondaryColor: .blue, selectedPoint: data.last)
+                .frame(width: CGFloat(width), height: 109)
+                .background(Color.white)
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: plot)
+            renderer.scale = 1
+            let image = try XCTUnwrap(renderer.cgImage)
+            XCTAssertEqual(image.width, width)
+            XCTAssertEqual(image.height, 109)
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            var reds = Set<Int>()
+            var blues = Set<Int>()
+            for x in 0..<width {
+                for y in 0..<image.height {
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    if color.redComponent - color.blueComponent > 0.55 { reds.insert(x) }
+                    if color.blueComponent - color.redComponent > 0.55 { blues.insert(x) }
+                }
+            }
+            XCTAssertTrue(reds.contains(4), "The 100% endpoint is visible")
+            XCTAssertTrue(reds.contains(width - 5), "The 0% selection stays on the plot")
+            XCTAssertTrue(reds.isDisjoint(with: (width * 4 / 10)...(width * 6 / 10)))
+            XCTAssertGreaterThan(blues.count, width / 3, "Comparison is visible")
+            XCTAssertLessThan(blues.count, width * 4 / 5, "Comparison remains dashed")
+        }
+    }
+
     func testAnalysisPreservesZeroUnknownAndStaleReadings() {
         XCTAssertEqual(AnalysisText.percent(0), "0%")
         XCTAssertEqual(AnalysisText.percent(0, stale: true), "~0%")

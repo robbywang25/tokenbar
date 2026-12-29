@@ -233,7 +233,7 @@ private struct QuotaAnalysisResetLines: Shape {
         return path
     }
 }
-private struct QuotaAnalysisPlot: View {
+struct QuotaAnalysisPlot: View {
     // Leave room for an entire endpoint dot at 0%, 100%, or either time boundary.
     static let inset: CGFloat = 4.5
     let primary: [QuotaBalancePoint]
@@ -244,35 +244,40 @@ private struct QuotaAnalysisPlot: View {
     let primaryColor: Color
     let secondaryColor: Color
     let selectedPoint: QuotaBalancePoint?
+    // Use the same vector shapes as the compact trend. A Canvas can abort
+    // inside Metal when a virtual display has no device architecture.
     var body: some View {
-        Canvas { context, size in
-            guard size.width > 2 * Self.inset, size.height > 2 * Self.inset else { return }
-            let rect = CGRect(origin: .zero, size: size).insetBy(dx: Self.inset, dy: Self.inset)
-            let grid = QuotaTrendGrid(fractions: [0, 0.25, 0.5, 0.75, 1]).path(in: rect)
-            context.stroke(grid, with: .color(Color.primary.opacity(0.08)), lineWidth: 1)
-            let resets = QuotaAnalysisResetLines(dates: resetDates, from: from, to: to).path(in: rect)
-            context.stroke(resets, with: .color(Color.secondary.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [2, 4]))
-            let area = QuotaTrendArea(points: primary, from: from, to: to).path(in: rect)
-            context.fill(area, with: .linearGradient(Gradient(colors: [primaryColor.opacity(0.16), primaryColor.opacity(0.01)]),
-                startPoint: .init(x: rect.minX, y: rect.minY), endPoint: .init(x: rect.minX, y: rect.maxY)))
-            let secondaryLine = QuotaTrendLine(points: secondary, from: from, to: to).path(in: rect)
-            let secondaryDots = QuotaTrendDots(points: secondary, from: from, to: to).path(in: rect)
-            context.stroke(secondaryLine, with: .color(secondaryColor), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [5, 4]))
-            context.fill(secondaryDots, with: .color(secondaryColor))
-            let primaryLine = QuotaTrendLine(points: primary, from: from, to: to).path(in: rect)
-            let primaryDots = QuotaTrendDots(points: primary, from: from, to: to).path(in: rect)
-            context.stroke(primaryLine, with: .color(primaryColor), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-            context.fill(primaryDots, with: .color(primaryColor))
+        ZStack {
+            QuotaTrendGrid(fractions: [0, 0.25, 0.5, 0.75, 1])
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            QuotaAnalysisResetLines(dates: resetDates, from: from, to: to)
+                .stroke(Color.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [2, 4]))
+            QuotaTrendArea(points: primary, from: from, to: to)
+                .fill(LinearGradient(colors: [primaryColor.opacity(0.16), primaryColor.opacity(0.01)],
+                                     startPoint: .top, endPoint: .bottom))
+            QuotaTrendLine(points: secondary, from: from, to: to)
+                .stroke(secondaryColor, style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [5, 4]))
+            QuotaTrendDots(points: secondary, from: from, to: to).fill(secondaryColor)
+            QuotaTrendLine(points: primary, from: from, to: to)
+                .stroke(primaryColor, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+            QuotaTrendDots(points: primary, from: from, to: to).fill(primaryColor)
             if let selectedPoint, to > from {
-                let center = QuotaTrendLine.position(selectedPoint, from: from, to: to, in: rect)
-                var rule = Path()
-                rule.move(to: CGPoint(x: center.x, y: rect.minY))
-                rule.addLine(to: CGPoint(x: center.x, y: rect.maxY))
-                context.stroke(rule, with: .color(primaryColor.opacity(0.4)), lineWidth: 1)
-                let dot = Path(ellipseIn: CGRect(x: center.x - 3.5, y: center.y - 3.5, width: 7, height: 7))
-                context.fill(dot, with: .color(primaryColor))
-                context.stroke(dot, with: .color(Color(nsColor: .controlBackgroundColor)), lineWidth: 1.5)
+                GeometryReader { geometry in
+                    let rect = CGRect(origin: .zero, size: geometry.size)
+                    let center = QuotaTrendLine.position(selectedPoint, from: from, to: to, in: rect)
+                    Path { rule in
+                        rule.move(to: CGPoint(x: center.x, y: rect.minY))
+                        rule.addLine(to: CGPoint(x: center.x, y: rect.maxY))
+                    }
+                    .stroke(primaryColor.opacity(0.4), lineWidth: 1)
+                    Circle()
+                        .fill(primaryColor)
+                        .overlay(Circle().stroke(Color(nsColor: .controlBackgroundColor), lineWidth: 1.5))
+                        .frame(width: 7, height: 7)
+                        .position(center)
+                }
             }
         }
+        .padding(Self.inset)
     }
 }
