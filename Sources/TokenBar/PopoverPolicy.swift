@@ -32,3 +32,16 @@ struct PopoverPolicy: Equatable {
 
     var dismissesOnFocusLoss: Bool { !signingInWithCode && !fileExporterPresented && !pinned }
 }
+
+/// A new status item's window can be visible before macOS assigns its display.
+/// An explicit launch request should never anchor the dashboard at (0, 0).
+enum LaunchDashboard: Equatable {
+    case wait, popover, window
+
+    static func destination(visible: Bool, anchor: CGRect?, screen: CGRect?, timedOut: Bool) -> Self {
+        if visible, let anchor, let screen, !anchor.isEmpty, screen.intersects(anchor) {
+            return .popover
+        }
+        return timedOut ? .window : .wait
+    }
+}

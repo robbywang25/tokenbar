@@ -54,6 +54,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     private var policyObservation: AnyCancellable?
     private var popoverPolicy = PopoverPolicy(signingInWithCode: false, fileExporterPresented: false)
     private var statusInteraction = StatusItemInteraction()
+    private var launchDashboard: Task<Void, Never>?
     private var installedStatusState: (segments: [MenuBarTitle.Segment], accessibilityTitle: String, toolTip: String)?
 
     init(cloud: GodWorkspace? = nil, standaloneWindow: NSWindow? = nil) {
@@ -109,12 +110,30 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             self?.popover.behavior = policy.dismissesOnFocusLoss ? .transient : .applicationDefined
         }
         observeStore(store)
+        if CommandLine.arguments.contains("--show") {
+            launchDashboard = Task { [weak self] in await self?.showWhenPositioned() }
+        }
         Task {
             if !store.isDemo {
                 if CommandLine.arguments.contains("--connect-local") { await store.accountRegistry.connectLocalAccounts() }
                 else { await store.refreshScheduler.refresh() }
             }
-            if CommandLine.arguments.contains("--show"), !popover.isShown { togglePopover() }
+        }
+    }
+
+    private func showWhenPositioned() async {
+        defer { launchDashboard = nil }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !Task.isCancelled, !popover.isShown, standaloneWindow?.isVisible != true {
+            let window = statusItem.button?.window
+            let destination = LaunchDashboard.destination(visible: window?.isVisible == true,
+                anchor: window?.frame, screen: window?.screen?.frame, timedOut: ContinuousClock.now >= deadline)
+            switch destination {
+            case .wait:
+                do { try await Task.sleep(for: .milliseconds(35)) } catch { return }
+            case .popover: togglePopover(); return
+            case .window: openStandaloneWindow(section: panel.section); return
+            }
         }
     }
 
@@ -159,6 +178,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        launchDashboard?.cancel()
         if statusInteraction.opensMenu(for: NSApp.currentEvent, windowNumber: sender.window?.windowNumber) {
             showStatusMenu(on: sender)
         } else { togglePopover() }
@@ -197,6 +217,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 
     func openStandaloneWindow(section: DashboardSection) {
+        launchDashboard?.cancel()
         if popover.isShown { popover.close() }
         expiryNotice.dismissImmediately()
         if let existing = standaloneWindow,
@@ -284,6 +305,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 
     @objc private func togglePopover() {
+        launchDashboard?.cancel()
         guard let button = statusItem.button else { return }
         if popover.isShown {
             // An explicit toggle must close even while automatic dismissal is held.
@@ -305,7 +327,7 @@ final class TokenBarDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) { cloud.stop() }
+    func applicationWillTerminate(_ notification: Notification) { launchDashboard?.cancel(); cloud.stop() }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
