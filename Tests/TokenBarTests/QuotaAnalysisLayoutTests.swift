@@ -20,16 +20,22 @@ final class QuotaAnalysisLayoutTests: XCTestCase {
                 .frame(width: CGFloat(width), height: 109)
                 .background(Color.white)
                 .environment(\.colorScheme, .light)
-            let renderer = ImageRenderer(content: plot)
-            renderer.scale = 1
-            let image = try XCTUnwrap(renderer.cgImage)
-            XCTAssertEqual(image.width, width)
-            XCTAssertEqual(image.height, 109)
-            let bitmap = NSBitmapImageRep(cgImage: image)
+            // Render through AppKit into an explicit software bitmap. The
+            // virtual Intel runner has a display but no usable Metal device.
+            let view = NSHostingView(rootView: plot)
+            view.setFrameSize(NSSize(width: width, height: 109))
+            view.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: 109, bitsPerSample: 8,
+                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            XCTAssertEqual(bitmap.pixelsWide, width)
+            XCTAssertEqual(bitmap.pixelsHigh, 109)
             var reds = Set<Int>()
             var blues = Set<Int>()
             for x in 0..<width {
-                for y in 0..<image.height {
+                for y in 0..<bitmap.pixelsHigh {
                     guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
                     if color.redComponent - color.blueComponent > 0.55 { reds.insert(x) }
                     if color.blueComponent - color.redComponent > 0.55 { blues.insert(x) }
