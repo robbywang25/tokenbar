@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [codex/tokenbar-macos]
   workflow_dispatch:
+    inputs:
+      intel:
+        description: "Use the standard macOS 15 Intel runner when the Arm pool is unavailable"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -16,7 +21,7 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.intel && 'macos-15-intel' || 'macos-15' }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
@@ -44,7 +49,11 @@ jobs:
         run: |
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' dist/TokenBar.app/Contents/Info.plist)" = true
           codesign --verify --deep --strict dist/TokenBar.app
-          lipo dist/TokenBar.app/Contents/MacOS/TokenBar -verify_arch arm64 x86_64
+          archs="$(xcrun lipo -archs dist/TokenBar.app/Contents/MacOS/TokenBar)"
+          case "$archs" in
+            "arm64 x86_64"|"x86_64 arm64") ;;
+            *) echo "Expected a universal TokenBar binary, got $archs" >&2; exit 1 ;;
+          esac
       - name: Upload local-preview artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

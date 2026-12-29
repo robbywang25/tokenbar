@@ -6,7 +6,7 @@
 
 GitHub Actions 在默认分支 `codex/tokenbar-macos` 的 push、以该分支为目标的 PR，以及手动运行时执行。工作分支 push 和版本 tag push 不单独触发；同一 PR 或分支的新运行会取消同一触发类型下尚未完成的旧运行。PR 检查与合入后默认分支检查分别验证候选和实际合入结果。
 
-CI 固定使用 `macos-15` 上的 Xcode 16.4，并在日志中输出 Xcode、Swift 和 SDK 版本。它运行测试、WidgetKit 双架构类型检查、Universal 预览打包及签名结构检查；CI 预览产物仍为 ad-hoc 菜单栏版。更新 runner 时应同时检查并更新固定的 Xcode 路径。
+推送和合并请求在 macos-15 上使用 Xcode 16.4。Arm 运行机长期排队时，可在同一工作流中手动勾选 intel，在 macos-15-intel 上使用同一版本的 Xcode，并在日志中输出 Xcode、Swift 和 SDK 版本。它运行测试、WidgetKit 双架构类型检查、Universal 预览打包及签名结构检查；CI 预览产物仍为 ad-hoc 菜单栏版。更新 runner 时应同时检查并更新固定的 Xcode 路径。
 
 在 macOS 上安装 Xcode Command Line Tools，确认使用支持 macOS 14 的 SDK，然后执行：
 
@@ -129,7 +129,11 @@ codesign --verify --deep --strict --verbose=2 dist/TokenBar.app
 spctl --assess --type execute --verbose=2 dist/TokenBar.app
 spctl --assess --type open --context context:primary-signature --verbose=2 \
   dist/TokenBar-0.7.3-universal-widget.dmg
-lipo -verify_arch arm64 x86_64 dist/TokenBar.app/Contents/MacOS/TokenBar
+archs="$(xcrun lipo -archs dist/TokenBar.app/Contents/MacOS/TokenBar)"
+case "$archs" in
+  "arm64 x86_64"|"x86_64 arm64") ;;
+  *) echo "Expected a universal TokenBar binary, got $archs" >&2; exit 1 ;;
+esac
 ```
 
 正式发布前，还需在没有开发环境和既有 TokenBar 数据的新用户环境中检查：
