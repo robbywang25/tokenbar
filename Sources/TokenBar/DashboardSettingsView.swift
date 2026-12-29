@@ -25,6 +25,7 @@ struct DashboardSettingsView: View {
     @ObservedObject var store: AppStore
     let cloud: GodWorkspace?
     let onDisconnect: (SnapshotSource) -> Void
+    var onOpenMCPSettings: (() -> Void)? = nil
     @State private var diagnosticsCopied = false
 
     var body: some View {
@@ -82,6 +83,14 @@ struct DashboardSettingsView: View {
                 }
             }
             menuMetrics
+            if let onOpenMCPSettings {
+                settingsSection("MCP 与 Agent 接入", icon: "point.3.connected.trianglepath.dotted") {
+                    Text("通过本机只读 stdio MCP 向 Codex、Claude Code、Antigravity、Gemini CLI 提供脱敏额度快照。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("管理 MCP 令牌与自检") { onOpenMCPSettings() }
+                        .buttonStyle(.bordered)
+                }
+            }
             if Bundle.main.object(forInfoDictionaryKey: "TokenBarAppGroup") is String {
                 settingsSection("桌面小组件", icon: "square.grid.2x2") {
                     Text("桌面右键 → 编辑小组件 → TokenBar")

@@ -54,6 +54,9 @@ final class GodWorkspace: ObservableObject {
         base = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("TokenBar")
         localDefaults = defaults; self.startTimers = startTimers; self.journalLoader = journalLoader
         store = AppStore(directory: base, startTimers: startTimers, defaults: defaults, startInDemo: startInDemo)
+        if !startInDemo {
+            TokenBarMCPActiveProfile.save(activeDirectory: base, isCloudProfile: false, in: base)
+        }
         authentication = GodAuthentication(directory: base, http: http, storage: storage, loadConnection: !startInDemo)
         authentication.onSignIn = { [weak self] user, config in try await self?.activate(user, configuration: config) }
         authentication.onSignOut = { [weak self] in self?.returnToLocal() }
@@ -142,6 +145,7 @@ final class GodWorkspace: ObservableObject {
                 return await self?.refreshQuotas(run: run)
             }, onSavedStateChange: { [weak self] in self?.captureLocalEdits() }))
         guard epoch == run else { return }
+        TokenBarMCPActiveProfile.save(activeDirectory: directory, isCloudProfile: true, in: base, now: now())
         if !user.quotaAccess { quarantineQuotas() }
         if localLayout != nil { store.menuPresetsController.reserveLocalSeed() }
         await store.refreshScheduler.refresh()
@@ -461,6 +465,7 @@ final class GodWorkspace: ObservableObject {
         profile = nil; journal = GodSyncJournal(); journalReadFailed = false; canonicalAccounts = [:]; sharedAccounts = [:]; catalogMetadata = nil
         isSyncing = false; preparing = false; applying = false; lastSynced = nil; syncMessage = nil; quotaMessage = nil; syncSwitches = true
         store.reloadProfile(StoreProfile(directory: base, defaults: localDefaults))
+        TokenBarMCPActiveProfile.save(activeDirectory: base, isCloudProfile: false, in: base, now: now())
         if startTimers {
             let run = epoch
             Task { [weak self] in
