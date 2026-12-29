@@ -227,7 +227,9 @@ final class ModelsTests: XCTestCase {
         }
         for amount in [0, Double.leastNonzeroMagnitude, 0.001, 12.5, Double.greatestFiniteMagnitude] {
             let window = QuotaWindow(id: "valid", label: "额度", remainingPercent: nil, remaining: amount, unit: "tokens")
-            XCTAssertEqual(window.displayValue, amount.formatted(.number.precision(.fractionLength(0...2))) + " tokens")
+            let expected = amount > 0 && amount < 0.01 ? "<0.01" : amount.formatted(.number.precision(.fractionLength(0...2)))
+            XCTAssertEqual(window.displayValue, expected + " tokens")
+            XCTAssertEqual(window.remaining, amount)
         }
         var window = QuotaWindow(id: "priority", label: "额度", remainingPercent: 100, remaining: -1)
         XCTAssertEqual(window.displayValue, "100%", "Valid percentage keeps priority over an invalid amount")

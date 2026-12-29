@@ -1,3 +1,4 @@
+import TokenBarWidgetShared
 import AppKit
 import SwiftUI
 
@@ -153,7 +154,7 @@ struct ExpiryNoticeView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .help(notice.accountName)
                 HStack(spacing: 6) {
-                    Text("可用余量 \(notice.remainingPercent.formatted(.number.precision(.fractionLength(0...1))))%")
+                    Text("可用余量 \(QuotaDisplay.percent(notice.remainingPercent) ?? "—")")
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(.orange)
                     Text("· \(timeRemaining)后重置")
@@ -163,7 +164,7 @@ struct ExpiryNoticeView: View {
                     .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(notice.accountName)，\(notice.serviceLabel)，\(notice.windowLabel)，剩余 \(notice.remainingPercent.formatted(.number.precision(.fractionLength(0...1))))%，\(timeRemaining)后重置")
+            .accessibilityLabel("\(notice.accountName)，\(notice.serviceLabel)，\(notice.windowLabel)，剩余 \(QuotaDisplay.percent(notice.remainingPercent) ?? "—")，\(timeRemaining)后重置")
         }
     }
 

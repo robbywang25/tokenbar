@@ -238,7 +238,10 @@ public struct TokenBarWidgetAccount: Codable, Equatable, Identifiable, Sendable 
     }
 
     public func displayValue(_ metric: TokenBarWidgetMetric, at now: Date) -> String {
-        freshnessLevel(at: now).formattedValue(metric.value, observedAt: valueObservedAt ?? observedAt)
+        // An older host may have rounded 99.99% up to 100% in the cached label.
+        // Preserve explicit unknown / unlimited states and the original sample time.
+        let label = metric.value.hasSuffix("%") ? QuotaDisplay.percent(metric.remainingPercent) ?? metric.value : metric.value
+        return freshnessLevel(at: now).formattedValue(label, observedAt: valueObservedAt ?? observedAt)
     }
 
     public func observationText(at now: Date, calendar: Calendar = .current) -> String {

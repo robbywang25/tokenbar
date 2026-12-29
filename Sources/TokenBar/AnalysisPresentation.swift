@@ -1,3 +1,4 @@
+import TokenBarWidgetShared
 import SwiftUI
 
 /// Missing history and a zero measured across a covered interval have different meanings.
@@ -9,8 +10,8 @@ enum AnalysisText {
     }
 
     static func percent(_ value: Double?, stale: Bool = false) -> String {
-        guard let value, (0...100).contains(value) else { return "—" }
-        return (stale ? "~" : "") + number(value) + "%"
+        guard let label = QuotaDisplay.percent(value) else { return "—" }
+        return (stale ? "~" : "") + label
     }
 
     static func remaining(_ window: QuotaWindow, reading: AccountReading, at now: Date) -> String {

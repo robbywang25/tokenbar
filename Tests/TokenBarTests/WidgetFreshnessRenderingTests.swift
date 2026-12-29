@@ -20,6 +20,20 @@ final class WidgetFreshnessRenderingTests: XCTestCase {
                                             at: observed.addingTimeInterval(121)), "~∞")
     }
 
+    func testOlderSnapshotsUseTheOriginalNumberWithoutRevivingUnknownStates() {
+        var account = row()
+        var metric = TokenBarWidgetMetric(id: "weekly", label: "每周", value: "20%", remainingPercent: 19.999)
+        XCTAssertEqual(account.displayValue(metric, at: observed), "19.9%")
+        XCTAssertEqual(TokenBarWidgetQuotaProgress(metric: metric, account: account, at: observed)?.tone, .low)
+        account.status = .stale
+        XCTAssertEqual(account.displayValue(metric, at: observed), "~19.9%")
+        XCTAssertEqual(TokenBarWidgetQuotaProgress(metric: metric, account: account, at: observed)?.tone, .historical)
+        metric.value = "—"
+        XCTAssertEqual(account.displayValue(metric, at: observed), "—")
+        metric.value = "∞"
+        XCTAssertEqual(account.displayValue(metric, at: observed), "~∞")
+    }
+
     func testWidgetResetCardsUseTheSameNumericMarker() {
         var account = row()
         account.resetCards = 2

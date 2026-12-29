@@ -79,8 +79,8 @@ extension AppStore {
                 let value: String
                 let percent: Double?
                 if window.unlimited { value = "∞"; percent = nil }
-                else if let remaining = window.remainingPercent, remaining.isFinite, (0...100).contains(remaining) {
-                    value = Self.widgetNumber(remaining, digits: 1) + "%"
+                else if let remaining = window.remainingPercent, let label = QuotaDisplay.percent(remaining) {
+                    value = label
                     percent = remaining
                 } else if let remaining = window.remaining, Self.widgetAmount(remaining),
                           ["tokens", "requests", "messages", "credits", "USD"].contains(window.unit) {

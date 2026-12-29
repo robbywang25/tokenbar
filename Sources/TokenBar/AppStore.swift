@@ -326,6 +326,7 @@ final class AppStore: ObservableObject {
     }
 
     static func exactCredits(_ value: Double) -> String {
+        if value == 0 { return "0" }
         let text = String(value)
         return text.hasSuffix(".0") ? String(text.dropLast(2)) : text
     }

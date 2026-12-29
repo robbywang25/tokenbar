@@ -1,3 +1,4 @@
+import TokenBarWidgetShared
 import Foundation
 
 extension QuotaWindow {
@@ -7,9 +8,7 @@ extension QuotaWindow {
 
     var menuBarValue: String? {
         if unlimited { return "∞" }
-        guard supportsMenuBar, let remainingPercent else { return nil }
-        if remainingPercent > 0 && remainingPercent < 1 { return "<1%" }
-        return "\(Int(remainingPercent.rounded()))%"
+        return QuotaDisplay.percent(remainingPercent, compact: true)
     }
 }
 

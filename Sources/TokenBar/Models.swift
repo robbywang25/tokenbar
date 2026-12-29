@@ -118,15 +118,8 @@ struct QuotaWindow: Codable, Identifiable, Equatable {
     }
     var displayValue: String {
         if unlimited { return "不限量" }
-        if let remainingPercent, remainingPercent.isFinite, (0...100).contains(remainingPercent) {
-            if remainingPercent > 0 && remainingPercent < 0.1 { return "<0.1%" }
-            let value = remainingPercent == 0 ? 0 : remainingPercent
-            return value.formatted(.number.precision(.fractionLength(0...1))) + "%"
-        }
-        if let remaining, remaining.isFinite, remaining >= 0 {
-            let value = remaining == 0 ? 0 : remaining
-            return value.formatted(.number.precision(.fractionLength(0...2))) + " " + unit
-        }
+        if let percent = QuotaDisplay.percent(remainingPercent) { return percent }
+        if let amount = QuotaDisplay.amount(remaining) { return amount + " " + unit }
         return "未提供"
     }
     func alert(at now: Date, resetHours: Int = 24, resetMinimumPercent: Int = 20) -> String? {

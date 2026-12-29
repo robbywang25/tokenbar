@@ -536,8 +536,7 @@ struct DashboardAccountCard: View {
     }
 
     private func formatted(_ value: Double?) -> String {
-        guard let value else { return "未提供" }
-        return value.formatted(.number.precision(.fractionLength(0...2)))
+        QuotaDisplay.amount(value) ?? "未提供"
     }
 
     private func countdown(to date: Date, now: Date) -> String {

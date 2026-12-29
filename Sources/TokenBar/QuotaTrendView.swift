@@ -70,12 +70,12 @@ struct QuotaTrendView: View {
     }
 
     func usageDescription(_ trend: QuotaUsageTrend, analysis: QuotaUsageAnalysis) -> String {
-        let coverage = number(analysis.coveragePercent, digits: 0)
+        let coverage = AnalysisText.percent(analysis.coveragePercent)
         if let used = analysis.used {
-            return "\(trend.rangeLabel)已用 \(number(used)) 个百分点 · 覆盖 \(coverage)%"
+            return "\(trend.rangeLabel)已用 \(number(used)) 个百分点 · 覆盖 \(coverage)"
         }
         let summary = analysis.coveragePercent >= 100 ? "总量未提供" : "趋势积累中"
-        return "\(summary) · 覆盖 \(coverage)%"
+        return "\(summary) · 覆盖 \(coverage)"
     }
 
     private func forecastDescription(_ forecast: QuotaForecast) -> String {
@@ -100,7 +100,7 @@ struct QuotaTrendView: View {
     private func chartDescription(_ trend: QuotaUsageTrend, analysis: QuotaUsageAnalysis, stale: Bool) -> String {
         guard let first = analysis.points.first, let last = analysis.points.last else { return "暂无趋势" }
         let gaps = analysis.points.dropFirst().filter { !$0.connect }.count
-        return "\(window.title)，\(stale ? "历史" : "")\(trend.rangeLabel)剩余额度，从 \(number(first.remaining))% 到 \(number(last.remaining))%，\(gaps) 处中断。" + usageDescription(trend, analysis: analysis)
+        return "\(window.title)，\(stale ? "历史" : "")\(trend.rangeLabel)剩余额度，从 \(AnalysisText.percent(first.remaining)) 到 \(AnalysisText.percent(last.remaining))，\(gaps) 处中断。" + usageDescription(trend, analysis: analysis)
     }
 
     private func number(_ value: Double, digits: Int = 1) -> String {

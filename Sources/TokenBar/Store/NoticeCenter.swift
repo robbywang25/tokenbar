@@ -189,7 +189,7 @@ final class NoticeCenter {
                     let minutes = max(1, Int(ceil(reset.timeIntervalSince(now) / 60)))
                     candidates.append(Candidate(key: Self.key(account.id, window: window.id, cycle: reset, kind: .useBeforeReset), cycle: reset,
                         notice: MenuBarNotice(title: identity(account) + " · " + account.displayService,
-                            message: expiry.windowLabel + "剩余 \(remaining.formatted(.number.precision(.fractionLength(0...1))))%，约 \(minutes) 分钟后重置",
+                            message: expiry.windowLabel + "剩余 \(QuotaDisplay.percent(remaining) ?? "—")，约 \(minutes) 分钟后重置",
                             kind: .useBeforeReset, expiry: expiry)))
                 }
             }
