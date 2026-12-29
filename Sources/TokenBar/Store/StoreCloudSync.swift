@@ -168,15 +168,24 @@ final class StoreCloudSync {
         guard source.discoversAccounts || store.accounts.contains(where: { $0.snapshotSourceID == sourceID && $0.enabled }) else { return }
         let owned = store.accounts.filter { $0.snapshotSourceID == sourceID }
         let existing = Set(owned.map(\.sourceAccountID))
-        let added = catalog.entries.filter { source.discoversAccounts && $0.shouldDiscover && !source.excludedAccountIDs.contains($0.id) }.map(\.id)
-        let removed = owned.contains { source.excludedAccountIDs.contains($0.sourceAccountID) }
-        // Parsed catalogs have unique IDs; share the lookup across both import paths.
-        let entriesByID = Dictionary(catalog.entries.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        if !removed, Set(added).isSubset(of: existing), owned.allSatisfy({ account in
-            guard account.enabled else { return true }
-            return entriesByID[account.sourceAccountID].map {
-                store.readingCache[account.id]?.reading == $0.reading && account.serviceLabel == $0.serviceLabel && account.displayOrder == $0.displayOrder
-            } ?? true
+        // A catalog entry can hold large histories. Index positions instead of
+        // copying whole readings through filter/map and rebuilding intermediate sets.
+        var positions = [String: Int](minimumCapacity: catalog.entries.count)
+        var needsReconciliation = owned.contains { source.excludedAccountIDs.contains($0.sourceAccountID) }
+        for index in catalog.entries.indices {
+            let id = catalog.entries[index].id
+            positions[id] = index  // Same last-entry rule as the full import path.
+            if !needsReconciliation, source.discoversAccounts, !existing.contains(id),
+               !source.excludedAccountIDs.contains(id), catalog.entries[index].shouldDiscover {
+                needsReconciliation = true
+            }
+        }
+        // Read @Published once, without keeping a copy alive during mutations.
+        if !needsReconciliation, owned.allSatisfy({ [cache = store.readingCache] account in
+            guard account.enabled, let index = positions[account.sourceAccountID] else { return true }
+            let entry = catalog.entries[index]
+            return account.serviceLabel == entry.serviceLabel && account.displayOrder == entry.displayOrder &&
+                cache[account.id]?.reading == entry.reading
         }) {
             try persistImportedSnapshot()
             return
@@ -184,7 +193,8 @@ final class StoreCloudSync {
         store.revision += 1
         guard store.accountRegistry.reconcileSnapshotAccounts([sourceID: catalog]) else { throw PersistenceError.unavailable }
         for account in store.accounts where account.snapshotSourceID == sourceID && account.enabled {
-            if let reading = entriesByID[account.sourceAccountID]?.reading {
+            if let index = positions[account.sourceAccountID] {
+                let reading = catalog.entries[index].reading
                 store.storePersistence.recordResetHistory(account: account, previous: store.readingCache[account.id]?.reading, next: reading)
                 store.setReading(reading, for: account)
             }

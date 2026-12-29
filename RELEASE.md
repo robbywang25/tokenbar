@@ -25,7 +25,7 @@ scripts/package-release.sh --universal
 可使用 `TOKENBAR_VERSION` 和 `TOKENBAR_BUILD_NUMBER` 设置版本，例如：
 
 ```sh
-TOKENBAR_VERSION=0.7.3 TOKENBAR_BUILD_NUMBER=41 scripts/package-release.sh --universal
+TOKENBAR_VERSION=0.7.3 TOKENBAR_BUILD_NUMBER=42 scripts/package-release.sh --universal
 ```
 
 每次正式发布应递增版本和 build number。`TOKENBAR_DIST_DIR` 可指定输出目录；默认只写入本仓库的 `dist/` 和 `.build/`。脚本不会上传文件或创建公开 release。
