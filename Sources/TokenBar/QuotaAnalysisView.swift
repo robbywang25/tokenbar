@@ -8,6 +8,8 @@ struct QuotaAnalysisView: View {
     @State private var hasStoredSelection: Bool
     @State private var inspectionAt: Date?
     @State private var grouping: QuotaAnalysisGrouping
+    @State private var sharing: QuotaShareScope?
+    @State private var shareFeedback: String?
     @State private var exporting = false
     @State private var exportDocument = QuotaCSVDocument(text: "")
     @State private var exportFilename = "TokenBar.csv"
@@ -44,15 +46,16 @@ struct QuotaAnalysisView: View {
                 placeholder(projection.rows.isEmpty ? "暂无可分析的额度窗口" : "选择账号和额度窗口",
                             detail: projection.rows.isEmpty ? "需要启用的账号和可用的百分比额度窗口。不限量、点数和请求次数不参与对比。" : "可在下方复盘表中选择一个窗口查看历史。")
             }
-            if !projection.rows.isEmpty { recap(projection.rows) }
+            if !projection.rows.isEmpty { recap(projection) }
             if let exportMessage { Text(exportMessage).font(.caption).foregroundStyle(.secondary) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .tint(PanelStyle.tint)
         .onChange(of: projection.rows.first?.id, initial: true) { _, _ in restoreInitialSelection(rows: projection.rows) }
-        .onDisappear { exporting = false }
-        .onChange(of: store.profileGeneration) { _, _ in exporting = false }
-        .onChange(of: store.trendRange) { _, _ in inspectionAt = nil }
+        .onDisappear { exporting = false; closeSummary() }
+        .onChange(of: store.profileGeneration) { _, _ in exporting = false; closeSummary() }
+        .onChange(of: store.trendRange) { _, _ in inspectionAt = nil; closeSummary() }
+        .onChange(of: selection) { _, _ in closeSummary() }
         .onChange(of: store.accounts.map(\.id)) { _, ids in
             guard store.profileGeneration == generation else { return }
             // Failed reads do not remove account records. Do not discard a
@@ -228,8 +231,10 @@ struct QuotaAnalysisView: View {
             .id(row.id + store.trendRange.rawValue)
     }
 
-    private func recap(_ rows: [QuotaAnalysisRow]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private func recap(_ projection: QuotaAnalysisProjection) -> some View {
+        let rows = projection.rows
+        let preview = sharing == nil ? nil : summary(for: projection)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Text("用量复盘").font(.headline)
                 Picker("复盘分组", selection: $grouping) {
@@ -237,11 +242,33 @@ struct QuotaAnalysisView: View {
                 }
                 .pickerStyle(.segmented).labelsHidden().controlSize(.small).frame(maxWidth: 145)
                 Spacer(minLength: 0)
-                Button { prepareExport(rows: rows) } label: {
+                Menu {
+                    Button("预览分享摘要") {
+                        guard let value = summary(for: projection) else { return }
+                        shareFeedback = nil
+                        sharing = value.scope
+                    }
+                    .disabled(projection.selected == nil || (!selection.comparisonID.isEmpty && projection.comparison == nil))
+                    Button("导出全部 CSV（含账号）") { prepareExport() }
+                } label: {
                     Label("导出 CSV", systemImage: "square.and.arrow.up")
+                } primaryAction: {
+                    prepareExport()
                 }
+                .menuStyle(.button)
+                .fixedSize()
                 .disabled(rows.isEmpty || exporting)
-                .help("导出当前时段的全部账号与窗口")
+                .help("点按钮导出全部账号。点箭头可预览不含账号名的分享摘要。")
+            }
+            if let preview, preview.scope == sharing {
+                QuotaShareCard(text: preview.text, feedback: shareFeedback, copy: {
+                    copySummary(preview)
+                }, close: closeSummary)
+                .onChange(of: preview.text) { _, _ in shareFeedback = nil }
+            } else if sharing != nil {
+                Text("所选窗口已变化，请重新打开分享摘要。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .onAppear(perform: closeSummary)
             }
             if grouping == .email {
                 ForEach(QuotaAnalysisEmailGroup.make(rows: rows)) { group in
@@ -301,8 +328,37 @@ struct QuotaAnalysisView: View {
         if resetInspection { inspectionAt = nil }
         if !store.isDemo { next.save(to: store.preferences) }
     }
-    private func prepareExport(rows: [QuotaAnalysisRow]) {
-        guard let session = store.beginFileExport(generation: generation) else { return }
+    private func summary(for projection: QuotaAnalysisProjection) -> QuotaShareSummary? {
+        guard generation == store.profileGeneration, !store.isStopped,
+              store.sessionIsChanging?() != true, !store.connecting,
+              selection.comparisonID.isEmpty || projection.comparison != nil else { return nil }
+        return QuotaShareSummary(primary: projection.selected, comparison: projection.comparison,
+                                 generation: generation, range: store.trendRange, demo: store.isDemo, now: store.now)
+    }
+
+    private func copySummary(_ shown: QuotaShareSummary) {
+        guard shown.scope == sharing, !exporting else { return }
+        let current = summary(for: QuotaAnalysisProjection(store: store, selection: selection))
+        guard shown == current else {
+            shareFeedback = "记录已变化，请核对后再复制。"
+            return
+        }
+        let copied = shown.copy(ifCurrent: current) { QuotaShareClipboard.put($0) }
+        shareFeedback = copied ? "已复制到本机" : "未能复制，请重试。"
+    }
+
+    private func closeSummary() {
+        sharing = nil
+        shareFeedback = nil
+    }
+
+    private func prepareExport() {
+        // A menu can stay open across account edits. Rebuild only on action.
+        guard !exporting, generation == store.profileGeneration, !store.isStopped,
+              store.sessionIsChanging?() != true, !store.connecting else { return }
+        let rows = QuotaAnalysisProjection(store: store, selection: selection).rows
+        guard !rows.isEmpty, let session = store.beginFileExport(generation: generation) else { return }
+        closeSummary()
         exportSession = session
         let snapshot = rows, range = store.trendRange, now = store.now
         exportDocument = QuotaCSVDocument(text: QuotaRecapCSV.make(rows: snapshot, range: range, now: now))
@@ -322,6 +378,57 @@ struct QuotaAnalysisView: View {
         formatter.timeZone = timeZone
         formatter.dateFormat = store.trendRange == .hour ? "HH:mm" : "MM/dd HH:mm"
         return formatter.string(from: date)
+    }
+}
+
+struct QuotaShareCard: View {
+    let text: String
+    let feedback: String?
+    let copy: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("分享摘要").font(.subheadline.weight(.semibold))
+                Spacer()
+                Button(action: close) { Image(systemName: "xmark") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .accessibilityLabel("关闭分享摘要")
+            }
+            Text(verbatim: text)
+                .font(.callout.monospacedDigit()).lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.disabled)
+                .accessibilityIdentifier("recap.share.text")
+            Divider()
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    explanation
+                    Spacer(minLength: 6)
+                    copyButton
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    explanation
+                    copyButton
+                }
+            }
+        }
+        .padding(12)
+        .background(PanelStyle.secondarySurface, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var explanation: some View {
+        Text(feedback ?? "不含账号名和具体时间。分享前请核对用量。")
+            .font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var copyButton: some View {
+        Button(action: copy) { Label("复制摘要", systemImage: "doc.on.doc") }
+            .fixedSize()
+            .help("仅复制上面的纯文本到本机剪贴板")
     }
 }
 
