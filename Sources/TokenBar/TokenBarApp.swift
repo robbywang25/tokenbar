@@ -22,6 +22,13 @@ struct StatusItemInteraction {
 enum TokenBarMain {
     @MainActor private static var retainedDelegate: TokenBarDelegate?
     @MainActor static func main() {
+        let cliArgs = Array(CommandLine.arguments.dropFirst())
+        if cliArgs.first == "mcp" || cliArgs.contains("--mcp-stdio") {
+            let serverArgs = cliArgs.first == "mcp"
+                ? Array(cliArgs.dropFirst())
+                : cliArgs.filter { $0 != "--mcp-stdio" }
+            exit(TokenBarMCPServer.runCLI(arguments: serverArgs))
+        }
         let application = NSApplication.shared
         let delegate = TokenBarDelegate()
         retainedDelegate = delegate

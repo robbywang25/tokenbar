@@ -34,12 +34,13 @@ struct WindowAnalysisTarget: Hashable {
 }
 
 private enum DashboardDestination {
-    case settings, reminders
+    case settings, mcpSettings, reminders
     case windowAnalysis(WindowAnalysisTarget)
 
     var title: String {
         switch self {
         case .settings: return "设置"
+        case .mcpSettings: return "MCP 与 Agent 接入"
         case .reminders: return "提醒"
         case .windowAnalysis: return "用量分析"
         }
@@ -104,7 +105,7 @@ private struct ProfileDashboardView: View {
         let baseSize = selectedTab.panelSize(available: available)
         let presentedSize: CGSize = switch destination {
         case .windowAnalysis: DashboardSection.analysis.panelSize(available: available)
-        case .settings, .reminders: DashboardSection.accounts.panelSize(available: available)
+        case .settings, .mcpSettings, .reminders: DashboardSection.accounts.panelSize(available: available)
         case nil: baseSize
         }
         let backgroundSize = CGSize(width: min(baseSize.width, presentedSize.width), height: min(baseSize.height, presentedSize.height))
@@ -460,7 +461,12 @@ private struct ProfileDashboardView: View {
             ScrollView {
                 switch page {
                 case .settings:
-                    DashboardSettingsView(store: store, cloud: cloud) { sourcePendingDisconnect = $0 }
+                    DashboardSettingsView(store: store, cloud: cloud, onDisconnect: { sourcePendingDisconnect = $0 }, onOpenMCPSettings: {
+                        destination = .mcpSettings
+                    })
+                        .frame(maxWidth: 540).padding(14)
+                case .mcpSettings:
+                    TokenBarMCPSettingsView(store: store)
                         .frame(maxWidth: 540).padding(14)
                 case .reminders:
                     QuotaInsightsView(store: store).frame(maxWidth: 540).padding(14)
