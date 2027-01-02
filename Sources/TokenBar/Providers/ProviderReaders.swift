@@ -66,6 +66,42 @@ extension ProviderClient {
         guard let value = number(value), (0...100).contains(value) else { throw ProviderError.invalidData }
         return value
     }
+
+    // Convert the provider's decimal inputs before subtraction or division.
+    // Binary arithmetic alone makes 100 - 99.7 look smaller than 0.3, and
+    // 100 * 0.29 / 1 smaller than 29. Do not round supplied measurements.
+    private static func decimal(_ value: Double) -> Decimal? {
+        Decimal(string: String(value), locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    private static func derivedPercent(_ value: Decimal?, fallback: Double) -> Double {
+        // Only partial balances reach this helper. Decimal has a narrower
+        // exponent range than Double; a tiny nonzero reading is still partial.
+        let partial = min(100.0.nextDown, max(Double.leastNonzeroMagnitude, fallback))
+        guard let value, !value.isNaN, value > 0, value < 100,
+              let result = Double(value.description), result > 0, result < 100 else { return partial }
+        // Decimal-to-Double conversion may land exactly on a higher tenth.
+        if (result * 10).rounded() == result * 10, let converted = decimal(result), converted > value {
+            return result.nextDown
+        }
+        return result
+    }
+
+    static func remainingPercent(used raw: Any?) throws -> Double {
+        let used = try percentage(raw)
+        if used.rounded() == used { return 100 - used }
+        return derivedPercent(decimal(used).map { 100 - $0 }, fallback: 100 - used)
+    }
+
+    static func remainingPercent(remaining: Double, limit: Double) -> Double {
+        if remaining == 0 { return 0 }
+        if remaining == limit { return 100 }
+        let ratio = decimal(remaining).flatMap { amount in
+            decimal(limit).map { total in 100 * amount / total }
+        }
+        return derivedPercent(ratio, fallback: 100 * remaining / limit)
+    }
+
     static func nonnegativeInteger(_ value: Any?) -> Int? {
         guard let value = number(value), value >= 0, value < Double(Int.max), value.rounded() == value else { return nil }
         return Int(value)

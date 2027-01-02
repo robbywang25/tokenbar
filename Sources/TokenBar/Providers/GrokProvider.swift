@@ -26,7 +26,7 @@ extension ProviderClient {
         let period = config["currentPeriod"] as? [String: Any]
         let kind = period?["type"] as? String
         let id = kind == "USAGE_PERIOD_TYPE_WEEKLY" ? "weekly" : kind == "USAGE_PERIOD_TYPE_DAILY" ? "daily" : "primary"
-        let window = QuotaWindow(id: id, label: label(id), remainingPercent: 100 - (try percentage(config["creditUsagePercent"])), resetsAt: date(period?["end"] ?? config["billingPeriodEnd"]), startsAt: date(period?["start"]))
+        let window = QuotaWindow(id: id, label: label(id), remainingPercent: try remainingPercent(used: config["creditUsagePercent"]), resetsAt: date(period?["end"] ?? config["billingPeriodEnd"]), startsAt: date(period?["start"]))
         var reading = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: [window])
         reading.planName = safePlanName(object["subscription_tier"])
         return reading
@@ -45,7 +45,7 @@ extension ProviderClient {
         // A weekly window is exactly seven days. A monthly reset does not say
         // which day the cycle was anchored on, so its start stays unknown.
         let startsAt = id == "weekly" ? start(resetsAt, seconds: 604_800) : nil
-        let window = QuotaWindow(id: id, label: label(id), remainingPercent: 100 - (try percentage(object["usedPercent"])), resetsAt: resetsAt, startsAt: startsAt)
+        let window = QuotaWindow(id: id, label: label(id), remainingPercent: try remainingPercent(used: object["usedPercent"]), resetsAt: resetsAt, startsAt: startsAt)
         var reading = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: [window])
         reading.planName = safePlanName(object["plan"])
         return reading

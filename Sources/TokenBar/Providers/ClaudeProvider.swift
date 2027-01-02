@@ -52,7 +52,7 @@ extension ProviderClient {
         for id in ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps"] {
             guard let value = object[id] as? [String: Any] else { continue }
             let reset = date(value["resets_at"])
-            windows.append(QuotaWindow(id: id, label: label(id), remainingPercent: 100 - (try percentage(value["utilization"])), resetsAt: reset, startsAt: start(reset, seconds: id == "five_hour" ? 18_000 : 604_800)))
+            windows.append(QuotaWindow(id: id, label: label(id), remainingPercent: try remainingPercent(used: value["utilization"]), resetsAt: reset, startsAt: start(reset, seconds: id == "five_hour" ? 18_000 : 604_800)))
         }
         guard !windows.isEmpty else { throw ProviderError.invalidData }
         return AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: windows)

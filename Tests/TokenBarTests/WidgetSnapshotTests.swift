@@ -352,7 +352,7 @@ final class WidgetSnapshotTests: XCTestCase {
             (49.99, 0, "49.9%", "0"),
             (99.999, 0.01, "99.9%", "0.01"),
             (100, 0, "100%", "0"),
-            (12.34, 12.346, "12.3%", "12.35")
+            (12.34, 12.346, "12.3%", "12.34")
         ]
         for unit in ["tokens", "requests", "messages", "credits", "USD"] {
             for item in cases {
@@ -383,6 +383,27 @@ final class WidgetSnapshotTests: XCTestCase {
             snapshot.accounts[0].metrics[0].value = value
             XCTAssertThrowsError(try snapshot.validate(), value)
         }
+    }
+
+    @MainActor
+    func testWidgetAmountPrecisionMatchesRemainingCreditsWithoutGrouping() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        let config = account("Synthetic")
+        store.accounts = [config]
+        let reading = AccountReading(status: .connected, checkedAt: now, lastSuccessAt: now, windows: [
+            QuotaWindow(id: "weekly", label: "每周", remainingPercent: nil, remaining: 19.999, unit: "requests"),
+            QuotaWindow(id: "monthly", label: "每月", remainingPercent: nil, remaining: 0.0001, unit: "credits"),
+        ], credits: 1234.569)
+        store.readings[config.id] = reading
+        let snapshot = try XCTUnwrap(store.widgetSnapshot(at: now))
+        try snapshot.validate()
+        let values = snapshot.accounts[0].metrics.map(\.value)
+        XCTAssertTrue(values.contains("19.99 requests"), values.description)
+        XCTAssertTrue(values.contains("<0.01 credits"), values.description)
+        XCTAssertTrue(values.contains("1234.56 点"), values.description)
+        XCTAssertEqual(store.readings[config.id]?.credits, 1234.569)
     }
 
     @MainActor

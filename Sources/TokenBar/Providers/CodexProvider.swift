@@ -66,10 +66,10 @@ extension ProviderClient {
             guard let rate = value as? [String: Any] else { return }
             for (name, key) in [("primary", "primary_window"), ("secondary", "secondary_window")] {
                 guard let window = rate[key] as? [String: Any] else { continue }
-                let used = try percentage(window["used_percent"])
+                let remaining = try remainingPercent(used: window["used_percent"])
                 let seconds = number(window["limit_window_seconds"])
                 let reset = date(window["reset_at"])
-                result.windows.append(QuotaWindow(id: prefix + name, label: label(name, seconds: seconds), remainingPercent: 100 - used, resetsAt: reset, startsAt: start(reset, seconds: seconds), group: group, model: model))
+                result.windows.append(QuotaWindow(id: prefix + name, label: label(name, seconds: seconds), remainingPercent: remaining, resetsAt: reset, startsAt: start(reset, seconds: seconds), group: group, model: model))
             }
         }
         try add(object["rate_limit"])

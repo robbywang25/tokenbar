@@ -82,9 +82,9 @@ extension AppStore {
                 else if let remaining = window.remainingPercent, let label = QuotaDisplay.percent(remaining) {
                     value = label
                     percent = remaining
-                } else if let remaining = window.remaining, Self.widgetAmount(remaining),
+                } else if let label = window.remaining.flatMap(Self.widgetAmount),
                           ["tokens", "requests", "messages", "credits", "USD"].contains(window.unit) {
-                    value = Self.widgetNumber(remaining, digits: 2) + " " + window.unit
+                    value = label + " " + window.unit
                     percent = nil
                 } else { continue }
                 let title = window.title + (window.model.map { " · " + $0 } ?? "")
@@ -93,9 +93,9 @@ extension AppStore {
                 projected.append((TokenBarWidgetMetric(id: "window-\(index)", label: label, value: value, remainingPercent: percent, resetsAt: reset),
                                   selection.contains(MenuQuotaMetric.selectionID(accountID: account.id, windowID: window.id))))
             }
-            if reading.unlimitedCredits || reading.credits.map(Self.widgetAmount) == true {
+            let credits = reading.unlimitedCredits ? "∞" : reading.credits.flatMap(Self.widgetAmount).map { $0 + " 点" }
+            if let value = credits {
                 let selected = selection.contains(account.id.uuidString + "#credits")
-                let value = reading.unlimitedCredits ? "∞" : Self.widgetNumber(reading.credits!, digits: 2) + " 点"
                 projected.append((TokenBarWidgetMetric(id: "credits", label: "剩余点数", value: value, remainingPercent: nil), selected))
             }
             let cardAvailability = ResetCardAvailability(reading: reading, at: date)
@@ -124,8 +124,9 @@ extension AppStore {
         date.timeIntervalSince1970.isFinite && (1_577_836_800...4_102_444_800).contains(date.timeIntervalSince1970)
     }
 
-    private static func widgetAmount(_ value: Double) -> Bool {
-        value.isFinite && value >= 0 && value <= 9_007_199_254_740_991
+    private static func widgetAmount(_ value: Double) -> String? {
+        guard value <= 9_007_199_254_740_991 else { return nil }
+        return QuotaDisplay.amount(value, locale: Locale(identifier: "en_US_POSIX"), grouped: false)
     }
 
     private static func widgetText(_ value: String, maximum: Int) -> String? {
@@ -133,16 +134,5 @@ extension AppStore {
               value.range(of: "\\A[\\p{L}\\p{N} .·%()（）_+…-]+\\z", options: .regularExpression) != nil,
               value.range(of: "bearer|secret|eyJ|sk-", options: [.caseInsensitive, .regularExpression]) == nil else { return nil }
         return String(value.prefix(maximum))
-    }
-
-    private static func widgetNumber(_ number: Double, digits: Int) -> String {
-        let minimum = pow(10, -Double(digits))
-        if number > 0, number < minimum {
-            return "<" + String(format: "%.*f", locale: Locale(identifier: "en_US_POSIX"), digits, minimum)
-        }
-        var text = String(format: "%.*f", locale: Locale(identifier: "en_US_POSIX"), digits, number == 0 ? 0 : number)
-        while text.contains("."), text.hasSuffix("0") { text.removeLast() }
-        if text.hasSuffix(".") { text.removeLast() }
-        return text
     }
 }

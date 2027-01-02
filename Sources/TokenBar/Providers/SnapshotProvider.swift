@@ -253,7 +253,9 @@ extension ProviderClient {
         }
         let remaining = unlimited ? nil : try optionalAmount("remaining"), limit = unlimited ? nil : try optionalAmount("limit")
         if let remaining, let limit, remaining > limit { throw ProviderError.invalidData }
-        if percent == nil, let remaining, let limit, limit > 0 { percent = 100 * remaining / limit }
+        if percent == nil, let remaining, let limit, limit > 0 {
+            percent = remainingPercent(remaining: remaining, limit: limit)
+        }
         guard percent != nil || remaining != nil || unlimited else { throw ProviderError.invalidData }
         let id = identifier(value["id"]) ?? "window-\(index + 1)"
         let group = value["quotaGroup"] as? String ?? value["group"] as? String ?? "default"

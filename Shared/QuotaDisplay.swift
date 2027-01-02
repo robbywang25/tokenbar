@@ -10,15 +10,19 @@ public enum QuotaDisplay {
         if value < 0.1 { return "<0.1%" }
         // No integer boundary can be crossed, even one configured by the user.
         // Keep ASCII decimal points in the portable widget snapshot.
-        let whole = Int(value)
-        let tenths = min(9, max(0, Int(value * 10) - whole * 10))
+        // Just below 0.9, multiplication by ten can itself round up to 9.
+        // Compare the proposed label with the original, not its scaled value.
+        let scaled = Int(value * 10)
+        let lower = Double(scaled) / 10 > value ? scaled - 1 : scaled
+        let whole = lower / 10, tenths = lower % 10
         return tenths == 0 ? "\(whole)%" : "\(whole).\(tenths)%"
     }
 
-    public static func amount(_ value: Double?, locale: Locale = .autoupdatingCurrent) -> String? {
+    public static func amount(_ value: Double?, locale: Locale = .autoupdatingCurrent, grouped: Bool = true) -> String? {
         guard let value, value.isFinite, value >= 0 else { return nil }
         if value == 0 { return "0" }
         if value < 0.01 { return "<0.01" }
-        return value.formatted(.number.locale(locale).precision(.fractionLength(0...2)))
+        return value.formatted(.number.locale(locale).grouping(grouped ? .automatic : .never)
+            .precision(.fractionLength(0...2)).rounded(rule: .down))
     }
 }
